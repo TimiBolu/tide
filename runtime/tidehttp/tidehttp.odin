@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:net"
 import "core:strconv"
 import "core:strings"
+import "core:sync"
 import "core:time"
 
 // ============================================================================
@@ -44,13 +45,13 @@ Request_State :: struct {
 
 @(private)
 g_server: Server_State
-@(private)
+@(private, thread_local)
 g_req: Request_State
-@(private)
+@(private, thread_local)
 g_jb: strings.Builder
-@(private)
+@(private, thread_local)
 g_jb_needs_comma: [16]bool
-@(private)
+@(private, thread_local)
 g_jb_depth: int
 
 // ============================================================================
@@ -87,7 +88,7 @@ uptime_ms :: proc() -> i32 {
 }
 
 total_requests :: proc() -> i32 {
-	return g_server.req_count
+	return sync.atomic_load(&g_server.req_count)
 }
 
 // ============================================================================
@@ -112,7 +113,7 @@ next_request :: proc(server_id: i32) -> i32 {
 	}
 
 	raw := string(buf[:n])
-	g_server.req_count += 1
+	sync.atomic_add(&g_server.req_count, 1)
 
 	g_req = Request_State{
 		sock       = client,
@@ -330,6 +331,13 @@ res_json :: proc(req_id: i32, status: i32, body: string) {
 	g_req.status = status
 	g_req.resp_body = body
 	g_req.resp_ctype = "application/json"
+	g_req.sent = true
+}
+
+res_text :: proc(req_id: i32, status: i32, body: string) {
+	g_req.status = status
+	g_req.resp_body = body
+	g_req.resp_ctype = "text/plain"
 	g_req.sent = true
 }
 

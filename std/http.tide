@@ -1,6 +1,7 @@
 // Tide Standard Library — HTTP/1.1 Server & Router (backed by `runtime/tidehttp`)
 
 // Server lifecycle
+extern "tide:tidehttp" function serve(host: string, port: i32, shards: i32, handler: fn(i32): void): void as http_serve;
 extern "tide:tidehttp" function listen(host: string, port: i32): i32 as http_listen;
 extern "tide:tidehttp" function close_server(server: i32): void as http_close;
 extern "tide:tidehttp" function next_request(server: i32): i32 as http_next;
@@ -21,5 +22,6 @@ extern "tide:tidehttp" function req_json_has(req: i32, key: string): bool as req
 
 // Response writers
 extern "tide:tidehttp" function res_json(req: i32, status: i32, body: string): void as res_json;
+extern "tide:tidehttp" function res_text(req: i32, status: i32, body: string): void as res_text;
 extern "tide:tidehttp" function res_error(req: i32, status: i32, msg: string): void as res_error;
 extern "tide:tidehttp" function res_no_content(req: i32): void as res_no_content;

@@ -1,0 +1,36 @@
+// Tide + Tina Multi-Core HTTP/1.1 Server Benchmark
+// Runs on Tina's thread-per-core kqueue/io_uring/IOCP reactor with Keep-Alive & Grand Arena.
+import "std/http";
+
+function handle_request(req: i32): void {
+    if (req_match(req, "GET", "/plaintext")) {
+        res_text(req, 200, "Hello, Tide + Tina!");
+        return;
+    }
+
+    if (req_match(req, "GET", "/json")) {
+        res_json(req, 200, json {
+            message: "Hello, Tide + Tina!",
+            engine: "tina-reactor",
+            requests: http_total_requests(),
+            uptime_ms: http_uptime_ms(),
+        });
+        return;
+    }
+
+    if (req_match(req, "GET", "/users/:id")) {
+        let id = req_param_i32(req, "id");
+        res_json(req, 200, json {
+            id: id,
+            name: "User #${id}",
+            ok: true,
+        });
+        return;
+    }
+
+    res_error(req, 404, "not found");
+}
+
+function main(): void {
+    http_serve("127.0.0.1", 8085, 4, handle_request);
+}
