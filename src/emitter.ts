@@ -546,14 +546,16 @@ function emitStmt(
       const iterExpr = isStr ? `transmute([]u8)${rawIter}` : rawIter;
 
       if (stmt.indexVar) {
-        lines.push(`${indent}for ${stmt.itemVar}, _tide_idx in ${iterExpr} {`);
+        lines.push(`${indent}for _tide_item, _tide_idx in ${iterExpr} {`);
         lines.push(`${indent}    ${stmt.indexVar}: i32 = i32(_tide_idx)`);
+        lines.push(`${indent}    ${stmt.itemVar} := _tide_item`);
         lines.push(`${indent}    _ = ${stmt.indexVar}`);
         lines.push(`${indent}    _ = ${stmt.itemVar}`);
         emitBlock(stmt.body, ctx, indent + "    ", lines);
         lines.push(`${indent}}`);
       } else {
-        lines.push(`${indent}for ${stmt.itemVar} in ${iterExpr} {`);
+        lines.push(`${indent}for _tide_item in ${iterExpr} {`);
+        lines.push(`${indent}    ${stmt.itemVar} := _tide_item`);
         lines.push(`${indent}    _ = ${stmt.itemVar}`);
         emitBlock(stmt.body, ctx, indent + "    ", lines);
         lines.push(`${indent}}`);

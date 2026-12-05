@@ -36,9 +36,9 @@ function store_init(store: &mut TaskStore): void {
 // Saves all active tasks as JSONL (one TaskView JSON per line) to disk
 function store_save(store: &TaskStore, file_path: string): bool {
     var payload = "";
-    for (var i = 0; i < MAX_TASKS; i += 1) {
-        if (!store.items[i].active) { continue; }
-        let line = json(task_to_view(&store.items[i]));
+    for (let item of store.items) {
+        if (!item.active) { continue; }
+        let line = json(task_to_view(&item));
         payload = "${payload}${line}\n";
     }
     return io_write_file(file_path, payload);
@@ -84,8 +84,8 @@ function task_to_view(task: &Task): TaskView {
 }
 
 function store_find_index(store: &TaskStore, id: i32): i32 {
-    for (var i = 0; i < MAX_TASKS; i += 1) {
-        if (store.items[i].active && store.items[i].id == id) {
+    for (let i, item of store.items) {
+        if (item.active && item.id == id) {
             return i;
         }
     }
@@ -174,12 +174,12 @@ function render_task_list_json(store: &TaskStore, done_filter: string, query: st
         var views = alloc(tmp, TaskView, MAX_TASKS);
         var matched = 0;
 
-        for (var i = 0; i < MAX_TASKS; i += 1) {
-            if (!store.items[i].active) { continue; }
-            if (done_filter == "true" && !store.items[i].done)  { continue; }
-            if (done_filter == "false" && store.items[i].done)  { continue; }
+        for (let item of store.items) {
+            if (!item.active) { continue; }
+            if (done_filter == "true" && !item.done)  { continue; }
+            if (done_filter == "false" && item.done)  { continue; }
 
-            let view = task_to_view(&store.items[i]);
+            let view = task_to_view(&item);
             if (query.len > 0 && !str_contains(view.title, query)) { continue; }
 
             views[matched] = view;
