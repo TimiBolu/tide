@@ -217,6 +217,12 @@ function rewriteExpr(expr: Expr, fn: (e: Expr) => Expr): Expr {
     case "json_parse":
       e = { ...e, source: rewriteExpr(e.source, fn) };
       break;
+    case "interp":
+      e = {
+        ...e,
+        parts: e.parts.map((p) => (typeof p === "string" ? p : rewriteExpr(p, fn))),
+      };
+      break;
   }
   return fn(e);
 }
@@ -270,6 +276,12 @@ function rewriteStmts(stmts: Stmt[], fn: (e: Expr) => Expr): Stmt[] {
             target: rewriteLValue(s.step.target, fn),
             value: rewriteExpr(s.step.value, fn),
           },
+          body: rewriteStmts(s.body, fn),
+        };
+      case "for_of":
+        return {
+          ...s,
+          iterable: rewriteExpr(s.iterable, fn),
           body: rewriteStmts(s.body, fn),
         };
       case "match":

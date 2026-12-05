@@ -1,4 +1,5 @@
 import "std/http";
+import "std/io";
 import "std/strings";
 import "std/text";
 
@@ -30,6 +31,47 @@ function store_init(store: &mut TaskStore): void {
     store.next_id = 1;
     store.count = 0;
     store.completed_count = 0;
+}
+
+// Saves all active tasks as JSONL (one TaskView JSON per line) to disk
+function store_save(store: &TaskStore, file_path: string): bool {
+    var payload = "";
+    for (var i = 0; i < MAX_TASKS; i += 1) {
+        if (!store.items[i].active) { continue; }
+        let line = json(task_to_view(&store.items[i]));
+        payload = "${payload}${line}\n";
+    }
+    return io_write_file(file_path, payload);
+}
+
+// Loads persisted JSONL tasks from disk on server startup
+function store_load(store: &mut TaskStore, file_path: string): i32 {
+    if (!io_file_exists(file_path)) { return 0; }
+    let raw = io_read_file(file_path);
+    var loaded = 0;
+    var start = 0;
+
+    for (var i = 0; i <= raw.len; i += 1) {
+        let at_end = i == raw.len;
+        if (!at_end && raw[i] != '\n') { continue; }
+        if (i > start) {
+            let line = raw[start..i];
+            let v = json_parse(TaskView, line);
+            if (v.id > 0 && loaded < MAX_TASKS) {
+                store.items[loaded].id = v.id;
+                store.items[loaded].active = true;
+                store.items[loaded].done = v.done;
+                str64_set(&mut store.items[loaded].title, v.title);
+                str16_set(&mut store.items[loaded].priority, v.priority);
+                store.count += 1;
+                if (v.done) { store.completed_count += 1; }
+                if (v.id >= store.next_id) { store.next_id = v.id + 1; }
+                loaded += 1;
+            }
+        }
+        start = i + 1;
+    }
+    return loaded;
 }
 
 function task_to_view(task: &Task): TaskView {

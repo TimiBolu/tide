@@ -141,7 +141,7 @@ describe("Tide Language Server v1.3 (tide-lsp)", () => {
     const dotComp = out.find((m) => m.id === 9);
     expect(dotComp.result.map((c: any) => c.label)).toEqual(["id", "name"]);
 
-    // 11. Semantic tokens
+    // 11. Semantic tokens & document formatting
     lsp.handleMessage({
       jsonrpc: "2.0",
       method: "textDocument/didChange",
@@ -156,6 +156,20 @@ describe("Tide Language Server v1.3 (tide-lsp)", () => {
     const semToks = out.find((m) => m.id === 10);
     expect(semToks.result.data.length).toBeGreaterThan(50);
     expect(semToks.result.data.length % 5).toBe(0);
+
+    lsp.handleMessage({
+      jsonrpc: "2.0",
+      method: "textDocument/didChange",
+      params: { textDocument: { uri }, contentChanges: [{ text: "function main(): void {\nlet a = 1;\n}\n" }] },
+    });
+    lsp.handleMessage({
+      jsonrpc: "2.0",
+      id: 11,
+      method: "textDocument/formatting",
+      params: { textDocument: { uri } },
+    });
+    const fmtResp = out.find((m) => m.id === 11);
+    expect(fmtResp.result[0].newText).toBe("function main(): void {\n    let a = 1;\n}\n");
 
     // 12. Live error diagnostics (INV-2 mutation of `let`)
     const badSrc = "function main(): void {\n    let x = 10;\n    x = 20;\n}\n";

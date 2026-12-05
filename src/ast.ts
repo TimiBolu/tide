@@ -235,6 +235,14 @@ export type Stmt =
       span?: Span;
     }
   | {
+      kind: "for_of";
+      indexVar?: string;
+      itemVar: string;
+      iterable: Expr;
+      body: Stmt[];
+      span?: Span;
+    }
+  | {
       kind: "match";
       subject: Expr;
       arms: MatchArm[];
@@ -302,6 +310,7 @@ export type Expr =
   | { kind: "float"; value: number; raw?: string; span?: Span }
   | { kind: "char"; value: number; raw: string; span?: Span }
   | { kind: "string"; value: string; span?: Span }
+  | { kind: "interp"; parts: (string | Expr)[]; span?: Span }
   | { kind: "bool"; value: boolean; span?: Span }
   | { kind: "var"; name: string; span?: Span }
   | { kind: "borrow"; mut: boolean; target: LValue; span?: Span }

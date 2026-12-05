@@ -14,6 +14,7 @@ import {
   type TideType,
 } from "./ast";
 import { LexError, tokenize } from "./lexer";
+import { formatTideSource } from "./formatter";
 import { LoadError, loadProgramFromFile } from "./loader";
 import { ParseError, parseSource } from "./parser";
 import { VerificationError, verifyProgramCollect } from "./verifier";
@@ -310,6 +311,7 @@ export class TideLanguageServer {
             hoverProvider: true,
             definitionProvider: true,
             documentSymbolProvider: true,
+            documentFormattingProvider: true,
             signatureHelpProvider: {
               triggerCharacters: ["(", ","],
             },
@@ -405,6 +407,12 @@ export class TideLanguageServer {
 
     if (method === "textDocument/semanticTokens/full") {
       const result = this.handleSemanticTokens(params.textDocument.uri);
+      this.send({ jsonrpc: "2.0", id, result });
+      return;
+    }
+
+    if (method === "textDocument/formatting") {
+      const result = this.handleFormatting(params.textDocument.uri);
       this.send({ jsonrpc: "2.0", id, result });
       return;
     }
@@ -1274,6 +1282,29 @@ export class TideLanguageServer {
     }
 
     return { data };
+  }
+
+  private handleFormatting(uri: string): any[] {
+    const doc = this.docs.get(uri);
+    if (!doc) return [];
+    try {
+      const formatted = formatTideSource(doc.text);
+      if (formatted === doc.text) return [];
+      const lines = doc.text.split("\n");
+      const lastLine = Math.max(0, lines.length - 1);
+      const lastChar = (lines[lastLine] ?? "").length;
+      return [
+        {
+          range: {
+            start: { line: 0, character: 0 },
+            end: { line: lastLine, character: lastChar },
+          },
+          newText: formatted,
+        },
+      ];
+    } catch {
+      return [];
+    }
   }
 }
 

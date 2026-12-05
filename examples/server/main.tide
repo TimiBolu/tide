@@ -2,6 +2,7 @@
 // Clean layered architecture: models/task.tide + routes/{system,tasks}.tide + std/http
 
 import "std/http";
+import "std/io";
 import "models/task.tide";
 import "routes/system.tide";
 import "routes/tasks.tide";
@@ -9,7 +10,7 @@ import "routes/tasks.tide";
 const HOST: string = "127.0.0.1";
 const PORT: i32 = 8088;
 
-function dispatch(req: i32, store: &mut TaskStore): void {
+function dispatch(req: i32, store: &mut TaskStore, data_file: string): void {
     defer http_finish(req);
 
     if (req_method(req) == "OPTIONS") {
@@ -18,28 +19,38 @@ function dispatch(req: i32, store: &mut TaskStore): void {
     }
 
     if (route_system(req, &store)) { return; }
-    if (route_tasks(req, &mut store)) { return; }
+
+    let method = req_method(req);
+    if (route_tasks(req, &mut store)) {
+        if (method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE") {
+            store_save(&store, data_file);
+        }
+        return;
+    }
 
     res_error(req, 404, "route not found");
 }
 
 function main(): i32 {
-    let server: i32 = http_listen(HOST, PORT);
+    let data_file = io_env("TIDE_DATA_FILE", "/tmp/tide_tasks.jsonl");
+    let server = http_listen(HOST, PORT);
     if (server < 0) {
-        println("Failed to bind", HOST, PORT);
+        println("Failed to bind ${HOST}:${PORT}");
         return 1;
     }
     defer http_close(server);
 
     arena app(16384) {
-        var stores: TaskStore[] = alloc(app, TaskStore, 1);
-        var store: TaskStore = stores[0];
+        var stores = alloc(app, TaskStore, 1);
+        var store = stores[0];
         store_init(&mut store);
+        let restored = store_load(&mut store, data_file);
+        println("[tide/store] loaded ${restored} persisted task(s) from ${data_file}");
 
         while (true) {
-            let req: i32 = http_next(server);
+            let req = http_next(server);
             if (req < 0) { continue; }
-            dispatch(req, &mut store);
+            dispatch(req, &mut store, data_file);
         }
     }
 

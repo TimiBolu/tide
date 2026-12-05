@@ -232,6 +232,7 @@ export function tokenize(source: string): Token[] {
             case '"': value += '"'; break;
             case "\\": value += "\\"; break;
             case "0": value += "\0"; break;
+            case "$": value += "\u0000ESC_DOLLAR\u0000"; break;
             default:
               throw new LexError(span, `Unknown escape sequence '\\${esc}'`);
           }

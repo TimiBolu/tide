@@ -1,0 +1,7 @@
+// Tide Standard Library — Safe File I/O & Environment Variables (backed by `runtime/tideio`)
+
+extern "tide:tideio" function read_file(path: string): string as io_read_file;
+extern "tide:tideio" function write_file(path: string, content: string): bool as io_write_file;
+extern "tide:tideio" function file_exists(path: string): bool as io_file_exists;
+extern "tide:tideio" function delete_file(path: string): bool as io_delete_file;
+extern "tide:tideio" function get_env(key: string, fallback: string): string as io_env;

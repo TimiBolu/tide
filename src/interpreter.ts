@@ -459,6 +459,41 @@ export function interpretProgram(
         break;
       }
 
+      case "for_of": {
+        const iterable = evalExpr(stmt.iterable, env);
+        let items: RuntimeVal[];
+        if (typeof iterable === "string") {
+          items = Array.from({ length: iterable.length }, (_, k) => iterable.charCodeAt(k));
+        } else if (iterable && typeof iterable === "object" && iterable.__kind === "array") {
+          items = iterable.items;
+        } else if (iterable && typeof iterable === "object" && iterable.__kind === "slice") {
+          checkSliceAlive(iterable);
+          items = iterable.backing.slice(iterable.offset, iterable.offset + iterable.len);
+        } else {
+          throw new RuntimeError("Invalid iterable in for..of loop");
+        }
+        for (let idx = 0; idx < items.length; idx++) {
+          tick();
+          env.pushScope();
+          let broke = false;
+          try {
+            if (stmt.indexVar) env.define(stmt.indexVar, idx);
+            env.define(stmt.itemVar, cloneValue(items[idx]));
+            runBlock(stmt.body, env);
+          } catch (sig) {
+            if (sig instanceof BreakSignal) {
+              broke = true;
+            } else if (!(sig instanceof ContinueSignal)) {
+              throw sig;
+            }
+          } finally {
+            env.popScope();
+          }
+          if (broke) break;
+        }
+        break;
+      }
+
       case "match": {
         const subj = evalExpr(stmt.subject, env);
         let matched = false;
@@ -664,6 +699,14 @@ export function interpretProgram(
       case "string":
       case "bool":
         return expr.value;
+
+      case "interp": {
+        let out = "";
+        for (const p of expr.parts) {
+          out += typeof p === "string" ? p : formatRuntimeVal(evalExpr(p, env));
+        }
+        return out;
+      }
 
       case "var": {
         try {

@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { execSync } from "node:child_process";
-import { compileTideFile, formatDiagnostic, interpretProgram } from "./index";
+import { compileTideFile, formatDiagnostic, formatTideSource, interpretProgram } from "./index";
 import { startLspServer } from "./lsp";
 
 const VERSION = "1.2.0";
@@ -33,6 +33,7 @@ Usage:
   tide run   <file.tide>                  Verify & run in reference interpreter
   tide check <file.tide>                  Verify safety invariants & run 'odin check'
   tide emit  <file.tide> [-o <out.odin>]  Emit generated Odin source
+  tide fmt   <file.tide> [--write]        Format Tide source code
   tide lsp                                Start Tide Language Server (JSON-RPC / stdio)
   tide --version | --help
 
@@ -53,6 +54,23 @@ if (args[0] === "--version" || args[0] === "-v" || args[0] === "version") {
 }
 if (args[0] === "lsp") {
   startLspServer();
+} else if (args[0] === "fmt") {
+  const fmtTarget = args[1];
+  const writeInPlace = args.includes("--write") || args.includes("-w");
+  if (!fmtTarget) usage(1);
+  const raw = fs.readFileSync(fmtTarget, "utf8");
+  try {
+    const formatted = formatTideSource(raw);
+    if (writeInPlace) {
+      fs.writeFileSync(fmtTarget, formatted, "utf8");
+      console.log(`Formatted ${fmtTarget}`);
+    } else {
+      process.stdout.write(formatted);
+    }
+  } catch (err: any) {
+    console.error(formatDiagnostic(err, raw, fmtTarget));
+    process.exit(1);
+  }
 } else {
 
 let inputPath: string | undefined;

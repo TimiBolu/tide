@@ -207,7 +207,7 @@ function walkStmts(stmts: Stmt[], visitor: (s: Stmt) => boolean): boolean {
     if (s.kind === "if") {
       if (walkStmts(s.thenBranch, visitor)) return true;
       if (s.elseBranch && walkStmts(s.elseBranch, visitor)) return true;
-    } else if (s.kind === "while" || s.kind === "for" || s.kind === "arena" || s.kind === "defer") {
+    } else if (s.kind === "while" || s.kind === "for" || s.kind === "for_of" || s.kind === "arena" || s.kind === "defer") {
       if (walkStmts(s.body, visitor)) return true;
     } else if (s.kind === "match") {
       for (const arm of s.arms) {
@@ -255,6 +255,8 @@ function exprContainsCall(expr: Expr, names: Set<string>): boolean {
       return exprContainsCall(expr.value, names);
     case "json_parse":
       return exprContainsCall(expr.source, names);
+    case "interp":
+      return expr.parts.some((p) => typeof p !== "string" && exprContainsCall(p, names));
     default:
       return false;
   }
@@ -268,6 +270,8 @@ function exprHasJson(expr: Expr, mode: "encode" | "parse"): boolean {
       return mode === "encode" || exprHasJson(expr.value, mode);
     case "json_parse":
       return mode === "parse" || exprHasJson(expr.source, mode);
+    case "interp":
+      return expr.parts.some((p) => typeof p !== "string" && exprHasJson(p, mode));
     case "call":
       return expr.args.some((a) => exprHasJson(a, mode));
     case "member_call":
@@ -314,6 +318,7 @@ function programUsesJsonKind(prog: Program, mode: "encode" | "parse"): boolean {
           exprHasJson(s.step.value, mode)
         );
       }
+      if (s.kind === "for_of") return exprHasJson(s.iterable, mode);
       if (s.kind === "match") return exprHasJson(s.subject, mode);
       if (s.kind === "return" && s.value) return exprHasJson(s.value, mode);
       return false;
@@ -345,6 +350,7 @@ function programCallsFunc(prog: Program, name: string): boolean {
           exprContainsCall(s.step.value, names)
         );
       }
+      if (s.kind === "for_of") return exprContainsCall(s.iterable, names);
       if (s.kind === "match") return exprContainsCall(s.subject, names);
       if (s.kind === "return" && s.value) return exprContainsCall(s.value, names);
       return false;
@@ -352,8 +358,38 @@ function programCallsFunc(prog: Program, name: string): boolean {
   );
 }
 
+function exprHasInterp(expr: Expr): boolean {
+  switch (expr.kind) {
+    case "interp": return true;
+    case "unary": return exprHasInterp(expr.operand);
+    case "binary": return exprHasInterp(expr.left) || exprHasInterp(expr.right);
+    case "cast": return exprHasInterp(expr.expr);
+    case "field": return exprHasInterp(expr.target);
+    case "index": return exprHasInterp(expr.target) || exprHasInterp(expr.index);
+    case "slice_view": return exprHasInterp(expr.target) || exprHasInterp(expr.start) || exprHasInterp(expr.end);
+    case "call": return expr.args.some(exprHasInterp);
+    case "member_call": return exprHasInterp(expr.target) || expr.args.some(exprHasInterp);
+    case "array_lit": return expr.elements.some(exprHasInterp);
+    case "alloc": return exprHasInterp(expr.count);
+    case "struct_init": return expr.fields.some((f) => exprHasInterp(f.value));
+    case "json_obj": return expr.fields.some((f) => exprHasInterp(f.value));
+    case "json_encode": return exprHasInterp(expr.value);
+    case "json_parse": return exprHasInterp(expr.source);
+    default: return false;
+  }
+}
+
 function programUsesFmt(prog: Program): boolean {
-  return programCallsFunc(prog, "print") || programCallsFunc(prog, "println");
+  if (programCallsFunc(prog, "print") || programCallsFunc(prog, "println")) return true;
+  return prog.functions.some((f) =>
+    walkStmts(f.body, (s) => {
+      if (s.kind === "expr") return exprHasInterp(s.expr);
+      if (s.kind === "var") return exprHasInterp(s.init);
+      if (s.kind === "assign") return exprHasInterp(s.value);
+      if (s.kind === "return" && s.value) return exprHasInterp(s.value);
+      return false;
+    })
+  );
 }
 
 function emitValueType(t: ValueType): string {
@@ -494,6 +530,37 @@ function emitStmt(
       break;
     }
 
+    case "for_of": {
+      const iterType = guessExprType(stmt.iterable, ctx);
+      const isStr = iterType?.kind === "prim" && iterType.name === "string";
+      const elemType: TideType | undefined = isStr
+        ? { kind: "prim", name: "u8" }
+        : iterType?.kind === "slice" || iterType?.kind === "array"
+        ? iterType.elem
+        : undefined;
+      if (elemType) ctx.varTypes.set(stmt.itemVar, elemType);
+      if (stmt.indexVar) ctx.varTypes.set(stmt.indexVar, { kind: "prim", name: "i32" });
+
+      const isRef = stmt.iterable.kind === "var" && ctx.refParams.has(stmt.iterable.name);
+      const rawIter = `${emitExpr(stmt.iterable, ctx)}${isRef ? "^" : ""}`;
+      const iterExpr = isStr ? `transmute([]u8)${rawIter}` : rawIter;
+
+      if (stmt.indexVar) {
+        lines.push(`${indent}for ${stmt.itemVar}, _tide_idx in ${iterExpr} {`);
+        lines.push(`${indent}    ${stmt.indexVar}: i32 = i32(_tide_idx)`);
+        lines.push(`${indent}    _ = ${stmt.indexVar}`);
+        lines.push(`${indent}    _ = ${stmt.itemVar}`);
+        emitBlock(stmt.body, ctx, indent + "    ", lines);
+        lines.push(`${indent}}`);
+      } else {
+        lines.push(`${indent}for ${stmt.itemVar} in ${iterExpr} {`);
+        lines.push(`${indent}    _ = ${stmt.itemVar}`);
+        emitBlock(stmt.body, ctx, indent + "    ", lines);
+        lines.push(`${indent}}`);
+      }
+      break;
+    }
+
     case "match": {
       emitMatchStmt(stmt, ctx, indent, lines);
       break;
@@ -557,6 +624,7 @@ function guessExprType(expr: Expr, ctx: EmitCtx): TideType | undefined {
     case "char":
       return { kind: "prim", name: "u8" };
     case "string":
+    case "interp":
     case "json_obj":
     case "json_encode":
       return { kind: "prim", name: "string" };
@@ -730,6 +798,19 @@ function emitExpr(expr: Expr, ctx: EmitCtx, expected?: TideType): string {
       return `u8('${expr.raw}')`;
     case "string":
       return JSON.stringify(expr.value);
+    case "interp": {
+      let fmtStr = "";
+      const fmtArgs: string[] = [];
+      for (const p of expr.parts) {
+        if (typeof p === "string") {
+          fmtStr += p.replaceAll("%", "%%");
+        } else {
+          fmtStr += "%v";
+          fmtArgs.push(emitExpr(p, ctx));
+        }
+      }
+      return `fmt.aprintf(${JSON.stringify(fmtStr)}, ${fmtArgs.join(", ")}, allocator = context.temp_allocator)`;
+    }
     case "bool":
       return `${expr.value}`;
     case "var":

@@ -7,6 +7,7 @@ import {
   compileTideFile,
   emitOdin,
   formatDiagnostic,
+  formatTideSource,
   interpretProgram,
   LoadError,
   MultiVerificationError,
@@ -1411,4 +1412,40 @@ describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
       "INV-3"
     );
   }, 15_000);
+
+  test("for..of loops and string interpolation match between interpreter and native Odin", () => {
+    const src = `
+      function main(): void {
+        let nums: [4]i32 = [10, 20, 30, 40];
+        var sum = 0;
+        for (let i, n of nums) {
+          sum += n + i;
+        }
+        let name = "Tide";
+        let msg = "lang=\${name}, sum=\${sum}";
+        println(msg);
+      }
+    `;
+    const { ast, odin } = compileTide(src);
+    const interp = interpretProgram(ast);
+    expect(interp.stdout).toBe("lang=Tide, sum=106\n");
+
+    checkOdinOracle(odin, "for_of_interp");
+    if (ODIN_BIN) {
+      const outOdin = "/tmp/tide_for_of_interp.odin";
+      const outBin = "/tmp/tide_for_of_interp_bin";
+      fs.writeFileSync(outOdin, odin, "utf8");
+      execSync(`"${ODIN_BIN}" build "${outOdin}" -file -out:"${outBin}"`, { stdio: "pipe" });
+      const odinStdout = execSync(`"${outBin}"`, { encoding: "utf8" });
+      expect(odinStdout).toBe(interp.stdout);
+    }
+  }, 15_000);
+
+  test("tide fmt normalizes indentation while preserving comments", () => {
+    const messy = `// Header comment\nfunction main(): void {\nlet x = 10;\nif (x > 5) {\nprintln(x);\n}\n}\n`;
+    const formatted = formatTideSource(messy);
+    expect(formatted).toBe(
+      `// Header comment\nfunction main(): void {\n    let x = 10;\n    if (x > 5) {\n        println(x);\n    }\n}\n`
+    );
+  });
 });

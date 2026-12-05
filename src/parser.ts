@@ -549,6 +549,33 @@ class Parser {
     if (!this.check("kw_var") && !this.check("kw_let")) {
       throw new ParseError(this.peek().span, "Expected 'var' or 'let' initializer in 'for' loop");
     }
+
+    // Look ahead for `for (let item of expr)` or `for (let i, item of expr)`
+    if (
+      this.check("ident", 1) &&
+      ((this.check("ident", 2) && this.peek(2).lexeme === "of") ||
+        (this.check("comma", 2) &&
+          this.check("ident", 3) &&
+          this.check("ident", 4) &&
+          this.peek(4).lexeme === "of"))
+    ) {
+      this.advance(); // consume `let` / `var`
+      const first = this.expect("ident").lexeme;
+      let indexVar: string | undefined;
+      let itemVar: string;
+      if (this.match("comma")) {
+        indexVar = first;
+        itemVar = this.expect("ident", "Expected item variable name").lexeme;
+      } else {
+        itemVar = first;
+      }
+      this.expect("ident", "Expected 'of' in range for loop");
+      const iterable = this.parseExpr();
+      this.expect("rparen", "Expected ')' after range for header");
+      const body = this.parseBlock();
+      return { kind: "for_of", indexVar, itemVar, iterable, body, span: kw.span };
+    }
+
     const init = this.parseVarDecl();
     const cond = this.parseExpr();
     this.expect("semi", "Expected ';' after 'for' condition");
@@ -854,7 +881,7 @@ class Parser {
 
     if (tok.kind === "string") {
       this.advance();
-      return { kind: "string", value: tok.lexeme, span: tok.span };
+      return this.parseStringOrInterp(tok.lexeme, tok.span);
     }
 
     if (tok.kind === "kw_true") {
@@ -998,5 +1025,48 @@ class Parser {
     }
     this.expect("rbrace", "Expected '}' to close json object");
     return { kind: "json_obj", fields, span };
+  }
+
+  private parseStringOrInterp(raw: string, span: Span): Expr {
+    const restoreDollar = (s: string) => s.replaceAll("\u0000ESC_DOLLAR\u0000", "$");
+    if (!raw.includes("${")) {
+      return { kind: "string", value: restoreDollar(raw), span };
+    }
+
+    const parts: (string | Expr)[] = [];
+    let i = 0;
+    let lit = "";
+
+    while (i < raw.length) {
+      if (raw[i] === "$" && raw[i + 1] === "{") {
+        if (lit.length > 0) {
+          parts.push(restoreDollar(lit));
+          lit = "";
+        }
+        i += 2;
+        let depth = 1;
+        let exprSrc = "";
+        while (i < raw.length && depth > 0) {
+          const c = raw[i++]!;
+          if (c === "{") depth++;
+          else if (c === "}") {
+            depth--;
+            if (depth === 0) break;
+          }
+          exprSrc += c;
+        }
+        if (depth !== 0) {
+          throw new ParseError(span, "Unterminated '${...}' in string interpolation");
+        }
+        const innerExpr = new Parser(tokenize(restoreDollar(exprSrc))).parseExpr();
+        parts.push(innerExpr);
+      } else {
+        lit += raw[i++]!;
+      }
+    }
+    if (lit.length > 0) {
+      parts.push(restoreDollar(lit));
+    }
+    return { kind: "interp", parts, span };
   }
 }

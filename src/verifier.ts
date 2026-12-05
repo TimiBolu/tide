@@ -843,6 +843,51 @@ function verifyStmt(
       return false;
     }
 
+    case "for_of": {
+      const iterInfo = inferExpr(stmt.iterable, env, ctx);
+      const iterType = ctx.resolveReturnType(iterInfo.type);
+      let elemType: TideType;
+      if (iterType.kind === "slice" || iterType.kind === "array") {
+        elemType = ctx.resolveType(iterType.elem);
+      } else if (iterType.kind === "prim" && iterType.name === "string") {
+        elemType = { kind: "prim", name: "u8" };
+      } else {
+        throw new VerificationError(
+          "TYPE",
+          `Cannot iterate over type '${formatType(iterType)}' in 'for..of' loop (expected slice, array, or string)`,
+          stmt.span
+        );
+      }
+      env.pushScope();
+      if (stmt.indexVar) {
+        env.declare(
+          stmt.indexVar,
+          {
+            paramType: { kind: "value", type: { kind: "prim", name: "i32" } },
+            mutable: false,
+            declDepth: env.scopeDepth,
+            provenanceDepth: 0,
+          },
+          stmt.span
+        );
+      }
+      env.declare(
+        stmt.itemVar,
+        {
+          paramType: { kind: "value", type: elemType },
+          mutable: false,
+          declDepth: env.scopeDepth,
+          provenanceDepth: 0,
+        },
+        stmt.span
+      );
+      env.loopDepth++;
+      verifyBlock(stmt.body, fn, env, ctx);
+      env.loopDepth--;
+      env.popScope();
+      return false;
+    }
+
     case "match": {
       return verifyMatchStmt(stmt, fn, env, ctx);
     }
@@ -1222,6 +1267,21 @@ function inferExpr(
 
     case "string":
       return { type: { kind: "prim", name: "string" }, provenanceDepth: 0, isRef: false };
+
+    case "interp": {
+      for (const p of expr.parts) {
+        if (typeof p === "string") continue;
+        const pInfo = inferExpr(p, env, ctx);
+        if (pInfo.isRef || pInfo.type.kind === "void" || pInfo.type.kind === "arena") {
+          throw new VerificationError(
+            "TYPE",
+            `Cannot interpolate '${formatType(pInfo.type)}' in string`,
+            expr.span
+          );
+        }
+      }
+      return { type: { kind: "prim", name: "string" }, provenanceDepth: 0, isRef: false };
+    }
 
     case "bool":
       return { type: { kind: "prim", name: "bool" }, provenanceDepth: 0, isRef: false };
