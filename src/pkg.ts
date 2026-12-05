@@ -1,22 +1,44 @@
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { execSync } from "node:child_process";
+import type { Program } from "./ast";
+import { parseSource } from "./parser";
 
 // ============================================================================
-// Tide Package Manager (tide.json + tide.lock + tide_modules/)
-// Git-native, zero-registry-lock-in, reproducible package management.
+// Tide Package Manager v2 (Capability-Safe + Content-Addressed Global Store)
+//   - Per-package compile-time capabilities: pure by default, explicit `allow`
+//   - Global SHA-256 store (`~/.tide/store/<hash>`) with tamper verification
+//   - `tide audit` supply-chain transparency report
 // ============================================================================
+
+export type PackageCapability = "io" | "net" | "os" | "ffi";
+
+export const ALL_CAPABILITIES: readonly PackageCapability[] = [
+  "io",
+  "net",
+  "os",
+  "ffi",
+];
+
+export type DependencySpec =
+  | string
+  | {
+      source: string;
+      allow?: PackageCapability[];
+    };
 
 export interface TideManifest {
   name: string;
   version: string;
-  entry?: string; // defaults to "src/main.tide" for apps or "src/lib.tide" for libs
-  dependencies?: Record<string, string>;
+  entry?: string;
+  dependencies?: Record<string, DependencySpec>;
 }
 
 export interface LockEntry {
   source: string;
-  resolved: string; // git commit SHA or canonical local path
+  resolved: string;  // git commit SHA or canonical local path
+  integrity: string; // "sha256-<hex>"
 }
 
 export interface TideLockfile {
@@ -24,10 +46,44 @@ export interface TideLockfile {
   packages: Record<string, LockEntry>;
 }
 
+export interface AuditRow {
+  name: string;
+  integrityOk: boolean;
+  integrityHash: string;
+  granted: PackageCapability[];
+  used: PackageCapability[];
+  unauthorized: PackageCapability[];
+  ok: boolean;
+}
+
 export class PackageError extends Error {
   constructor(message: string) {
     super(`[PKG] ${message}`);
   }
+}
+
+export class CapabilityError extends Error {
+  constructor(
+    public readonly pkgName: string,
+    public readonly capability: PackageCapability,
+    message: string
+  ) {
+    super(`[CAP] ${message}`);
+  }
+}
+
+export function getGlobalStoreDir(): string {
+  return process.env.TIDE_STORE_DIR ?? path.join(process.env.HOME ?? "/tmp", ".tide", "store");
+}
+
+export function normalizeDepSpec(spec: DependencySpec): {
+  source: string;
+  allow: PackageCapability[];
+} {
+  if (typeof spec === "string") {
+    return { source: spec, allow: [] };
+  }
+  return { source: spec.source, allow: spec.allow ?? [] };
 }
 
 export function findProjectRoot(startDir: string): string | undefined {
@@ -76,10 +132,114 @@ export function writeLockfile(projectRoot: string, lock: TideLockfile): void {
   fs.writeFileSync(file, JSON.stringify(lock, null, 2) + "\n", "utf8");
 }
 
+// ============================================================================
+// Content-Addressed SHA-256 Hashing
+// ============================================================================
+
+export function hashDirectory(dirPath: string): string {
+  const hash = crypto.createHash("sha256");
+  const files: string[] = [];
+
+  const walk = (cur: string) => {
+    const entries = fs.readdirSync(cur, { withFileTypes: true }).sort((a, b) =>
+      a.name.localeCompare(b.name)
+    );
+    for (const entry of entries) {
+      if (entry.name === ".git" || entry.name === "tide_modules") continue;
+      const full = path.join(cur, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile()) {
+        files.push(full);
+      }
+    }
+  };
+
+  walk(dirPath);
+  for (const file of files) {
+    const rel = path.relative(dirPath, file).replace(/\\/g, "/");
+    hash.update(`FILE:${rel}\0`);
+    hash.update(fs.readFileSync(file));
+    hash.update("\0");
+  }
+  return `sha256-${hash.digest("hex")}`;
+}
+
+// ============================================================================
+// Static Capability Detection (Compile-Time Supply-Chain Sandbox)
+// ============================================================================
+
+const PURE_ODIN_PKGS = new Set(["core:math", "core:strings"]);
+
+export function detectProgramCapabilities(prog: Program): {
+  cap: PackageCapability;
+  reason: string;
+}[] {
+  const found: { cap: PackageCapability; reason: string }[] = [];
+
+  for (const imp of prog.imports ?? []) {
+    const norm = imp.path.replace(/\.tide$/, "");
+    if (norm === "std/io") {
+      found.push({ cap: "io", reason: `import "${imp.path}"` });
+    } else if (norm === "std/net" || norm === "std/http") {
+      found.push({ cap: "net", reason: `import "${imp.path}"` });
+    } else if (norm === "std/os") {
+      found.push({ cap: "os", reason: `import "${imp.path}"` });
+    }
+  }
+
+  for (const ex of prog.externs ?? []) {
+    if (!ex.odinPkg) {
+      found.push({ cap: "ffi", reason: `extern function ${ex.name}` });
+    } else if (ex.odinPkg === "tide:tideio") {
+      found.push({ cap: "io", reason: `extern "${ex.odinPkg}" function ${ex.name}` });
+    } else if (
+      ex.odinPkg === "core:net" ||
+      ex.odinPkg === "tide:tidenet" ||
+      ex.odinPkg === "tide:tidehttp"
+    ) {
+      found.push({ cap: "net", reason: `extern "${ex.odinPkg}" function ${ex.name}` });
+    } else if (ex.odinPkg === "core:os") {
+      found.push({ cap: "os", reason: `extern "${ex.odinPkg}" function ${ex.name}` });
+    } else if (!PURE_ODIN_PKGS.has(ex.odinPkg)) {
+      found.push({ cap: "ffi", reason: `extern "${ex.odinPkg}" function ${ex.name}` });
+    }
+  }
+
+  return found;
+}
+
 /**
- * Resolves a package import like `import "slug";` or `import "slug/extra";`
- * by walking up from `fromDir` to find `tide_modules/<pkgName>`.
+ * Given a file path, determines if it belongs to an installed package under
+ * `<root>/tide_modules/<pkgName>/` and returns its granted capabilities from `tide.json`.
  */
+export function getPackageContextForFile(
+  filePath: string
+): { pkgName: string; projectRoot: string; allow: PackageCapability[] } | undefined {
+  const abs = path.resolve(filePath);
+  const marker = `${path.sep}tide_modules${path.sep}`;
+  const idx = abs.lastIndexOf(marker);
+  if (idx === -1) return undefined;
+
+  const projectRoot = abs.slice(0, idx);
+  const rest = abs.slice(idx + marker.length);
+  const pkgName = rest.split(path.sep)[0];
+  if (!pkgName) return undefined;
+
+  const manifestPath = path.join(projectRoot, "tide.json");
+  if (!fs.existsSync(manifestPath)) {
+    return { pkgName, projectRoot, allow: [] };
+  }
+  const manifest = readManifest(projectRoot);
+  const dep = manifest.dependencies?.[pkgName];
+  const allow = dep ? normalizeDepSpec(dep).allow : [];
+  return { pkgName, projectRoot, allow };
+}
+
+// ============================================================================
+// Package Resolution & Odin Collection Discovery
+// ============================================================================
+
 export function resolvePackageImport(
   fromDir: string,
   importSpec: string
@@ -103,7 +263,6 @@ export function resolvePackageImport(
     return candidate;
   }
 
-  // Entry point from package's tide.json, or fallback to src/lib.tide / index.tide
   const pkgManifestPath = path.join(pkgDir, "tide.json");
   if (fs.existsSync(pkgManifestPath)) {
     const m = readManifest(pkgDir);
@@ -117,10 +276,6 @@ export function resolvePackageImport(
   return undefined;
 }
 
-/**
- * Collects Odin `-collection:<pkg>=<pkg>/runtime` flags for any installed packages
- * that ship native Odin runtime bindings under `tide_modules/<pkg>/runtime/`.
- */
 export function collectPackageOdinCollections(fromDir: string): string[] {
   const root = findProjectRoot(fromDir);
   if (!root) return [];
@@ -139,9 +294,10 @@ export function collectPackageOdinCollections(fromDir: string): string[] {
   return flags;
 }
 
-/**
- * Scaffolds a new Tide project in `targetDir`.
- */
+// ============================================================================
+// Project Scaffolding & Dependency Installation
+// ============================================================================
+
 export function initProject(targetDir: string, name?: string, isLib = false): void {
   const absDir = path.resolve(targetDir);
   fs.mkdirSync(path.join(absDir, "src"), { recursive: true });
@@ -171,10 +327,6 @@ export function initProject(targetDir: string, name?: string, isLib = false): vo
   }
 }
 
-/**
- * Parses a dependency spec (`file:../foo`, `github:owner/repo@ref`, `https://...git@ref`)
- * and infers a default package name if not explicitly provided.
- */
 export function parseDepSpec(spec: string): {
   kind: "file" | "git";
   urlOrPath: string;
@@ -196,7 +348,7 @@ export function parseDepSpec(spec: string): {
   }
 
   if (raw.startsWith("github:")) {
-    const slug = raw.slice(7); // owner/repo
+    const slug = raw.slice(7);
     const parts = slug.split("/");
     if (parts.length !== 2 || !parts[0] || !parts[1]) {
       throw new PackageError(`Invalid github spec '${spec}'; expected github:owner/repo[@ref]`);
@@ -221,66 +373,86 @@ export function parseDepSpec(spec: string): {
 }
 
 /**
- * Installs a single dependency into `tide_modules/<name>` and returns its lock entry.
+ * Fetches a package into a staging folder, computes its SHA-256 content hash,
+ * stores it once in `~/.tide/store/<sha256>`, and symlinks `tide_modules/<name>`.
  */
 function installOne(
   projectRoot: string,
   name: string,
-  spec: string,
+  sourceSpec: string,
   locked?: LockEntry
 ): LockEntry {
+  const storeRoot = getGlobalStoreDir();
+  fs.mkdirSync(storeRoot, { recursive: true });
+
   const modsDir = path.join(projectRoot, "tide_modules");
   fs.mkdirSync(modsDir, { recursive: true });
-  const destDir = path.join(modsDir, name);
+  const linkPath = path.join(modsDir, name);
 
-  const parsed = parseDepSpec(spec);
+  const parsed = parseDepSpec(sourceSpec);
+  const stageDir = path.join(storeRoot, `.stage_${name}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);
+  fs.mkdirSync(stageDir, { recursive: true });
 
-  if (parsed.kind === "file") {
-    const srcAbs = path.resolve(projectRoot, parsed.urlOrPath);
-    if (!fs.existsSync(srcAbs)) {
-      throw new PackageError(`Local package '${name}' not found at '${srcAbs}'`);
-    }
-    fs.rmSync(destDir, { recursive: true, force: true });
-    fs.cpSync(srcAbs, destDir, {
-      recursive: true,
-      filter: (s) => !s.includes("tide_modules") && !s.includes(".git"),
-    });
-    return { source: spec, resolved: srcAbs };
-  }
-
-  // Git dependency
-  fs.rmSync(destDir, { recursive: true, force: true });
-  const targetRef = locked?.resolved ?? parsed.ref;
+  let resolvedRef: string;
   try {
-    execSync(`git clone --quiet "${parsed.urlOrPath}" "${destDir}"`, { stdio: "pipe" });
-    if (targetRef) {
-      execSync(`git -C "${destDir}" checkout --quiet "${targetRef}"`, { stdio: "pipe" });
+    if (parsed.kind === "file") {
+      const srcAbs = path.resolve(projectRoot, parsed.urlOrPath);
+      if (!fs.existsSync(srcAbs)) {
+        throw new PackageError(`Local package '${name}' not found at '${srcAbs}'`);
+      }
+      fs.cpSync(srcAbs, stageDir, {
+        recursive: true,
+        filter: (s) => !s.includes("tide_modules") && !s.includes(".git"),
+      });
+      resolvedRef = srcAbs;
+    } else {
+      const targetRef = locked?.resolved ?? parsed.ref;
+      execSync(`git clone --quiet "${parsed.urlOrPath}" "${stageDir}"`, { stdio: "pipe" });
+      if (targetRef) {
+        execSync(`git -C "${stageDir}" checkout --quiet "${targetRef}"`, { stdio: "pipe" });
+      }
+      resolvedRef = execSync(`git -C "${stageDir}" rev-parse HEAD`, { encoding: "utf8" }).trim();
+      fs.rmSync(path.join(stageDir, ".git"), { recursive: true, force: true });
     }
-    const sha = execSync(`git -C "${destDir}" rev-parse HEAD`, { encoding: "utf8" }).trim();
-    // Clean .git metadata inside tide_modules
-    fs.rmSync(path.join(destDir, ".git"), { recursive: true, force: true });
-    return { source: spec, resolved: sha };
-  } catch (err: any) {
-    throw new PackageError(
-      `Failed to install git package '${name}' (${spec}): ${err?.stderr?.toString() ?? err?.message}`
-    );
+
+    const integrity = hashDirectory(stageDir);
+    if (locked?.integrity && locked.integrity !== integrity) {
+      throw new PackageError(
+        `Integrity mismatch for '${name}': lockfile expects ${locked.integrity}, got ${integrity}`
+      );
+    }
+
+    const storeSlot = path.join(storeRoot, integrity.replace("sha256-", ""));
+    if (!fs.existsSync(storeSlot)) {
+      fs.renameSync(stageDir, storeSlot);
+    } else {
+      fs.rmSync(stageDir, { recursive: true, force: true });
+    }
+
+    // Link tide_modules/<name> -> ~/.tide/store/<hash> (0 bytes duplicated!)
+    fs.rmSync(linkPath, { recursive: true, force: true });
+    fs.symlinkSync(storeSlot, linkPath, "dir");
+
+    return { source: sourceSpec, resolved: resolvedRef, integrity };
+  } catch (err) {
+    fs.rmSync(stageDir, { recursive: true, force: true });
+    throw err;
   }
 }
 
-/**
- * Adds a dependency to `tide.json`, installs it into `tide_modules/`, and updates `tide.lock`.
- */
 export function addDependency(
   projectRoot: string,
   spec: string,
-  aliasName?: string
+  aliasName?: string,
+  allow: PackageCapability[] = []
 ): { name: string; lock: LockEntry } {
   const manifest = readManifest(projectRoot);
   const parsed = parseDepSpec(spec);
   const name = aliasName ?? parsed.defaultName;
 
   manifest.dependencies = manifest.dependencies ?? {};
-  manifest.dependencies[name] = spec;
+  manifest.dependencies[name] =
+    allow.length > 0 ? { source: spec, allow } : spec;
   writeManifest(projectRoot, manifest);
 
   const lock = readLockfile(projectRoot);
@@ -291,22 +463,87 @@ export function addDependency(
   return { name, lock: entry };
 }
 
-/**
- * Installs all dependencies declared in `tide.json` (honoring `tide.lock` pins when present).
- */
 export function installDependencies(projectRoot: string): string[] {
   const manifest = readManifest(projectRoot);
   const deps = manifest.dependencies ?? {};
   const lock = readLockfile(projectRoot);
   const installed: string[] = [];
 
-  for (const [name, spec] of Object.entries(deps)) {
-    const existingLock = lock.packages[name]?.source === spec ? lock.packages[name] : undefined;
-    const entry = installOne(projectRoot, name, spec, existingLock);
+  for (const [name, rawSpec] of Object.entries(deps)) {
+    const { source } = normalizeDepSpec(rawSpec);
+    const existingLock = lock.packages[name]?.source === source ? lock.packages[name] : undefined;
+    const entry = installOne(projectRoot, name, source, existingLock);
     lock.packages[name] = entry;
     installed.push(name);
   }
 
   writeLockfile(projectRoot, lock);
   return installed;
+}
+
+// ============================================================================
+// Supply-Chain Audit (`tide audit`)
+// ============================================================================
+
+export function auditProject(projectRoot: string): AuditRow[] {
+  const manifest = readManifest(projectRoot);
+  const lock = readLockfile(projectRoot);
+  const deps = manifest.dependencies ?? {};
+  const rows: AuditRow[] = [];
+
+  for (const [name, rawSpec] of Object.entries(deps)) {
+    const { allow } = normalizeDepSpec(rawSpec);
+    const pkgDir = path.join(projectRoot, "tide_modules", name);
+    const lockEntry = lock.packages[name];
+
+    if (!fs.existsSync(pkgDir)) {
+      rows.push({
+        name,
+        integrityOk: false,
+        integrityHash: "MISSING",
+        granted: allow,
+        used: [],
+        unauthorized: [],
+        ok: false,
+      });
+      continue;
+    }
+
+    const realDir = fs.realpathSync(pkgDir);
+    const actualHash = hashDirectory(realDir);
+    const integrityOk = !lockEntry?.integrity || lockEntry.integrity === actualHash;
+
+    // Scan every .tide file in the package for required capabilities
+    const usedSet = new Set<PackageCapability>();
+    const scanDir = (cur: string) => {
+      for (const entry of fs.readdirSync(cur, { withFileTypes: true })) {
+        if (entry.name === ".git" || entry.name === "tide_modules") continue;
+        const full = path.join(cur, entry.name);
+        if (entry.isDirectory()) scanDir(full);
+        else if (entry.isFile() && entry.name.endsWith(".tide")) {
+          const prog = parseSource(fs.readFileSync(full, "utf8"));
+          for (const req of detectProgramCapabilities(prog)) {
+            usedSet.add(req.cap);
+          }
+        }
+      }
+    };
+    scanDir(realDir);
+
+    const used = [...usedSet];
+    const allowSet = new Set(allow);
+    const unauthorized = used.filter((c) => !allowSet.has(c));
+
+    rows.push({
+      name,
+      integrityOk,
+      integrityHash: actualHash.slice(0, 19),
+      granted: allow,
+      used,
+      unauthorized,
+      ok: integrityOk && unauthorized.length === 0,
+    });
+  }
+
+  return rows;
 }

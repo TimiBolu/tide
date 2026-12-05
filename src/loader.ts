@@ -2,7 +2,12 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Expr, LValue, Program, Stmt } from "./ast";
 import { parseSource } from "./parser";
-import { resolvePackageImport } from "./pkg";
+import {
+  CapabilityError,
+  detectProgramCapabilities,
+  getPackageContextForFile,
+  resolvePackageImport,
+} from "./pkg";
 
 export class LoadError extends Error {
   constructor(message: string) {
@@ -75,6 +80,21 @@ export function loadProgramFromFile(entryPath: string): Program {
     const source = fs.readFileSync(resolved, "utf8");
     const prog = parseSource(source);
     const dir = path.dirname(resolved);
+
+    // Compile-time per-package capability sandbox (pure by default!)
+    const pkgCtx = getPackageContextForFile(resolved);
+    if (pkgCtx) {
+      const allowed = new Set(pkgCtx.allow);
+      for (const req of detectProgramCapabilities(prog)) {
+        if (!allowed.has(req.cap)) {
+          throw new CapabilityError(
+            pkgCtx.pkgName,
+            req.cap,
+            `Package '${pkgCtx.pkgName}' requires capability '${req.cap}' (${req.reason}), which is not granted in tide.json. Add "allow": ["${req.cap}"] to permit it.`
+          );
+        }
+      }
+    }
 
     const aliasMap = new Map<string, { prefix: string; targetPath: string }>(); // local alias -> target info
     const flatImports: string[] = [];

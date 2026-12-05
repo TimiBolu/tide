@@ -3,6 +3,8 @@ import * as path from "node:path";
 import { execSync } from "node:child_process";
 import {
   addDependency,
+  ALL_CAPABILITIES,
+  auditProject,
   collectPackageOdinCollections,
   compileTideFile,
   findProjectRoot,
@@ -12,6 +14,7 @@ import {
   installDependencies,
   interpretProgram,
   readManifest,
+  type PackageCapability,
 } from "./index";
 import { startLspServer } from "./lsp";
 
@@ -40,10 +43,11 @@ function usage(exitCode = 1): never {
   out(`Tide Compiler & Package Manager v${VERSION}
 
 Usage:
-  tide init  [name] [--lib]               Scaffold a new Tide project (tide.json + src/)
-  tide add   <spec> [--as <name>]         Add & install package (file:../pkg | github:user/repo[@ref])
-  tide install                            Install dependencies from tide.json / tide.lock
-  tide build [file.tide] [-o <binary>]    Compile to native binary via Odin (defaults to tide.json entry)
+  tide init  [name] [--lib]                    Scaffold a new Tide project (tide.json + src/)
+  tide add   <spec> [--as name] [--allow ...]  Add package (pure by default; --allow io,net,os,ffi)
+  tide install                                 Install & SHA-256 verify packages from tide.json
+  tide audit                                   Audit dependency integrity & static capabilities
+  tide build [file.tide] [-o <binary>]         Compile to native binary via Odin
   tide run   [file.tide]                  Verify & run in reference interpreter
   tide check [file.tide]                  Verify safety invariants & run 'odin check'
   tide emit  [file.tide] [-o <out.odin>]  Emit generated Odin source
@@ -82,10 +86,59 @@ if (args[0] === "lsp") {
   let alias: string | undefined;
   const asIdx = args.indexOf("--as");
   if (asIdx !== -1) alias = args[asIdx + 1];
+
+  const allow: PackageCapability[] = [];
+  const allowIdx = args.indexOf("--allow");
+  if (allowIdx !== -1 && args[allowIdx + 1]) {
+    for (const rawCap of args[allowIdx + 1]!.split(",")) {
+      const c = rawCap.trim() as PackageCapability;
+      if (!ALL_CAPABILITIES.includes(c)) {
+        console.error(`[PKG] Unknown capability '${c}'. Valid: ${ALL_CAPABILITIES.join(", ")}`);
+        process.exit(1);
+      }
+      allow.push(c);
+    }
+  }
+
   try {
     const root = findProjectRoot(process.cwd()) ?? process.cwd();
-    const { name, lock } = addDependency(root, spec, alias);
-    console.log(`Added '${name}' (${lock.source}) -> ${lock.resolved}`);
+    const { name, lock } = addDependency(root, spec, alias, allow);
+    const capStr = allow.length > 0 ? allow.join(",") : "pure";
+    console.log(`Added '${name}' (${capStr}) [${lock.integrity.slice(0, 19)}]`);
+  } catch (err: any) {
+    console.error(err?.message ?? String(err));
+    process.exit(1);
+  }
+} else if (args[0] === "audit") {
+  try {
+    const root = findProjectRoot(process.cwd());
+    if (!root) {
+      console.error("[PKG] No tide.json found in current or parent directories.");
+      process.exit(1);
+    }
+    const rows = auditProject(root);
+    if (rows.length === 0) {
+      console.log("Tide Supply-Chain Audit: 0 dependencies (100% pure)");
+      process.exit(0);
+    }
+    console.log(`Tide Supply-Chain Audit (${rows.length} package${rows.length === 1 ? "" : "s"}):`);
+    console.log("PACKAGE".padEnd(18) + "INTEGRITY".padEnd(14) + "GRANTED".padEnd(14) + "USED".padEnd(14) + "STATUS");
+    let anyFail = false;
+    for (const r of rows) {
+      if (!r.ok) anyFail = true;
+      const integ = r.integrityOk ? "sha256 OK" : "MISMATCH!";
+      const granted = r.granted.length > 0 ? r.granted.join(",") : "pure";
+      const used = r.used.length > 0 ? r.used.join(",") : "pure";
+      const status = r.ok
+        ? "PASS"
+        : r.unauthorized.length > 0
+        ? `FAIL (unauthorized: ${r.unauthorized.join(",")})`
+        : "FAIL (integrity)";
+      console.log(
+        r.name.padEnd(18) + integ.padEnd(14) + granted.padEnd(14) + used.padEnd(14) + status
+      );
+    }
+    if (anyFail) process.exit(1);
   } catch (err: any) {
     console.error(err?.message ?? String(err));
     process.exit(1);

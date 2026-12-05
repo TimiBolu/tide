@@ -23,14 +23,27 @@ export {
   initProject,
   addDependency,
   installDependencies,
+  auditProject,
   findProjectRoot,
   readManifest,
   readLockfile,
   resolvePackageImport,
   collectPackageOdinCollections,
+  detectProgramCapabilities,
+  hashDirectory,
+  getGlobalStoreDir,
   PackageError,
+  CapabilityError,
+  ALL_CAPABILITIES,
 } from "./pkg";
-export type { TideManifest, TideLockfile, LockEntry } from "./pkg";
+export type {
+  TideManifest,
+  TideLockfile,
+  LockEntry,
+  PackageCapability,
+  DependencySpec,
+  AuditRow,
+} from "./pkg";
 export type { InterpretOptions, InterpretResult } from "./interpreter";
 
 export interface CompileResult {

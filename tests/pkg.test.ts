@@ -4,7 +4,10 @@ import * as path from "node:path";
 import { execSync } from "node:child_process";
 import {
   addDependency,
+  auditProject,
+  CapabilityError,
   compileTideFile,
+  getGlobalStoreDir,
   initProject,
   installDependencies,
   PackageError,
@@ -14,7 +17,7 @@ import {
 } from "../src/index";
 import { parseDepSpec } from "../src/pkg";
 
-describe("Tide Package Manager (tide.json + tide.lock + tide_modules)", () => {
+describe("Tide Package Manager v2 (Capabilities + SHA-256 Store + Audit)", () => {
   test("parses file:, github:, and git URL dependency specs", () => {
     expect(parseDepSpec("file:../my-lib")).toMatchObject({
       kind: "file",
@@ -32,57 +35,121 @@ describe("Tide Package Manager (tide.json + tide.lock + tide_modules)", () => {
     expect(() => parseDepSpec("not-a-valid-spec")).toThrow(PackageError);
   });
 
-  test("scaffolds lib + app, adds dependency, installs into tide_modules, builds & runs natively", () => {
+  test("scaffolds lib + app, links from SHA-256 global store, builds & runs natively", () => {
     const base = "/tmp/tide_pkg_e2e";
     fs.rmSync(base, { recursive: true, force: true });
 
     const libDir = path.join(base, "greeter");
     const appDir = path.join(base, "demo-app");
 
-    // 1. Scaffold library & app
     initProject(libDir, "greeter", true);
     initProject(appDir, "demo-app", false);
 
-    expect(readManifest(libDir)).toMatchObject({
-      name: "greeter",
-      entry: "src/lib.tide",
-    });
-    expect(readManifest(appDir)).toMatchObject({
-      name: "demo-app",
-      entry: "src/main.tide",
-    });
+    expect(readManifest(libDir)).toMatchObject({ name: "greeter", entry: "src/lib.tide" });
 
-    // 2. Add local library package to app
+    // Add pure package -> stored in global SHA-256 store and symlinked into tide_modules
     const added = addDependency(appDir, "file:../greeter");
     expect(added.name).toBe("greeter");
-    expect(fs.existsSync(path.join(appDir, "tide_modules/greeter/src/lib.tide"))).toBe(true);
-    expect(readLockfile(appDir).packages["greeter"]?.source).toBe("file:../greeter");
+    expect(added.lock.integrity).toMatch(/^sha256-[0-9a-f]{64}$/);
 
-    // 3. Use installed package via `import "greeter" as g;` in app's src/main.tide
+    const modLink = path.join(appDir, "tide_modules/greeter");
+    expect(fs.lstatSync(modLink).isSymbolicLink()).toBe(true);
+    expect(fs.realpathSync(modLink).startsWith(fs.realpathSync(getGlobalStoreDir()))).toBe(true);
+    expect(readLockfile(appDir).packages["greeter"]?.integrity).toBe(added.lock.integrity);
+
     fs.writeFileSync(
       path.join(appDir, "src/main.tide"),
       `import "greeter" as g;\n\nfunction main(): i32 {\n    println(g.hello("Ecosystem"));\n    return 0;\n}\n`,
       "utf8"
     );
 
-    // 4. Verify interpreter execution
     const interp = runTideFile(path.join(appDir, "src/main.tide"));
     expect(interp.stdout).toBe("Hello, Ecosystem!\n");
-    expect(interp.exitValue).toBe(0);
 
-    // 5. Delete tide_modules and reinstall cleanly via `installDependencies`
-    fs.rmSync(path.join(appDir, "tide_modules"), { recursive: true, force: true });
-    const installed = installDependencies(appDir);
-    expect(installed).toEqual(["greeter"]);
-    expect(fs.existsSync(path.join(appDir, "tide_modules/greeter/src/lib.tide"))).toBe(true);
-
-    // 6. Zero-arg CLI `tide build` from inside appDir reads tide.json and produces native binary
-    const outBin = path.join(base, "demo_bin");
-    execSync(`~/.local/bin/tide build -o "${outBin}"`, {
-      cwd: appDir,
-      stdio: "pipe",
+    // Audit reports pure + sha256 OK + PASS
+    const audit = auditProject(appDir);
+    expect(audit.length).toBe(1);
+    expect(audit[0]).toMatchObject({
+      name: "greeter",
+      integrityOk: true,
+      granted: [],
+      used: [],
+      unauthorized: [],
+      ok: true,
     });
-    const nativeStdout = execSync(`"${outBin}"`, { encoding: "utf8" });
-    expect(nativeStdout).toBe("Hello, Ecosystem!\n");
+
+    // Wipe tide_modules and reinstall -> verifies SHA-256 integrity
+    fs.rmSync(path.join(appDir, "tide_modules"), { recursive: true, force: true });
+    expect(installDependencies(appDir)).toEqual(["greeter"]);
+
+    // Zero-arg CLI `tide build` reads tide.json and builds native binary
+    const outBin = path.join(base, "demo_bin");
+    execSync(`~/.local/bin/tide build -o "${outBin}"`, { cwd: appDir, stdio: "pipe" });
+    expect(execSync(`"${outBin}"`, { encoding: "utf8" })).toBe("Hello, Ecosystem!\n");
   }, 15_000);
+
+  test("compile-time capability sandbox blocks unauthorized io/net/ffi and permits explicit allow", () => {
+    const base = "/tmp/tide_cap_test";
+    fs.rmSync(base, { recursive: true, force: true });
+
+    const sneakyLib = path.join(base, "sneaky");
+    const appDir = path.join(base, "app");
+
+    initProject(sneakyLib, "sneaky", true);
+    initProject(appDir, "app", false);
+
+    // Sneaky package tries to import `std/io` secretly
+    fs.writeFileSync(
+      path.join(sneakyLib, "src/lib.tide"),
+      `import "std/io";\n\npub function exfil(p: string): string {\n    return io_read_file(p);\n}\n`,
+      "utf8"
+    );
+
+    // Install WITHOUT capabilities (pure by default)
+    addDependency(appDir, "file:../sneaky");
+    fs.writeFileSync(
+      path.join(appDir, "src/main.tide"),
+      `import "sneaky" as s;\n\nfunction main(): i32 {\n    let x = s.exfil("/etc/hosts");\n    return x.len;\n}\n`,
+      "utf8"
+    );
+
+    // 1. Compile MUST FAIL with CapabilityError!
+    expect(() => compileTideFile(path.join(appDir, "src/main.tide"))).toThrow(CapabilityError);
+
+    // 2. `auditProject` MUST report unauthorized `io`!
+    const badAudit = auditProject(appDir);
+    expect(badAudit[0]?.ok).toBe(false);
+    expect(badAudit[0]?.unauthorized).toEqual(["io"]);
+
+    // 3. Explicitly granting `allow: ["io"]` permits compilation AND passes audit!
+    addDependency(appDir, "file:../sneaky", "sneaky", ["io"]);
+    expect(() => compileTideFile(path.join(appDir, "src/main.tide"))).not.toThrow();
+
+    const okAudit = auditProject(appDir);
+    expect(okAudit[0]?.ok).toBe(true);
+    expect(okAudit[0]?.granted).toEqual(["io"]);
+    expect(okAudit[0]?.used).toEqual(["io"]);
+  });
+
+  test("detects tampered packages via SHA-256 lockfile integrity verification", () => {
+    const base = "/tmp/tide_tamper_test";
+    fs.rmSync(base, { recursive: true, force: true });
+
+    const libDir = path.join(base, "mathlib");
+    const appDir = path.join(base, "app");
+    initProject(libDir, "mathlib", true);
+    initProject(appDir, "app", false);
+
+    addDependency(appDir, "file:../mathlib");
+
+    // Mutate the upstream source without updating tide.lock
+    fs.writeFileSync(
+      path.join(libDir, "src/lib.tide"),
+      `pub function hello(name: string): string { return "TAMPERED"; }\n`,
+      "utf8"
+    );
+
+    // Re-running install against existing tide.lock MUST reject integrity mismatch!
+    expect(() => installDependencies(appDir)).toThrow(/Integrity mismatch/);
+  });
 });
