@@ -3,3 +3,5 @@ node_modules/
 *.odin
 !runtime/**/*.odin
 tide_notes_*.txt
+editors/zed/target/
+editors/zed/Cargo.lock
