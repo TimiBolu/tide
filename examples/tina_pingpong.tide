@@ -1,0 +1,57 @@
+// Tide + Tina Concurrency Benchmark
+// Zero-allocation post-boot, thread-per-core Shard, generational handles, lock-free mailboxes.
+import "std/tina";
+
+const TYPE_PINGER: i32 = 0;
+const TYPE_PONGER: i32 = 1;
+
+const TAG_PING: i32 = 1;
+const TAG_PONG: i32 = 2;
+
+const TOTAL_ROUNDS: i64 = 100000;
+
+// ---- Ponger Isolate ----
+function ponger_init(arg: i64): i32 {
+    return TINA_WAIT;
+}
+
+function ponger_handler(sender: i64, tag: i32, payload: i64, self_h: i64): i32 {
+    if (tag == TAG_PING) {
+        tina_send(sender, TAG_PONG, payload + 1);
+    }
+    return TINA_WAIT;
+}
+
+// ---- Pinger Isolate ----
+function pinger_init(arg: i64): i32 {
+    let ponger = tina_spawn(TYPE_PONGER, 0);
+    let start_ns = tina_now_ns();
+    tina_state_set(0, ponger);
+    tina_state_set(1, start_ns);
+    println("[Tide+Tina] Booted shard. Starting 100,000 lock-free ping-pong rounds...");
+    tina_send(ponger, TAG_PING, 0);
+    return TINA_WAIT;
+}
+
+function pinger_handler(sender: i64, tag: i32, payload: i64, self_h: i64): i32 {
+    if (tag == TAG_PONG) {
+        if (payload >= TOTAL_ROUNDS) {
+            let start_ns = tina_state_get(1);
+            let elapsed_ns = tina_now_ns() - start_ns;
+            let elapsed_ms = elapsed_ns / 1000000;
+            println("[Tide+Tina] Completed", payload, "rounds (200,000 messages) in", elapsed_ms, "ms!");
+            tina_exit(0);
+            return TINA_DONE;
+        }
+        let ponger = tina_state_get(0);
+        tina_send(ponger, TAG_PING, payload);
+    }
+    return TINA_WAIT;
+}
+
+function main(): void {
+    tina_register(TYPE_PINGER, 4, pinger_init, pinger_handler);
+    tina_register(TYPE_PONGER, 4, ponger_init, ponger_handler);
+    tina_boot_child(TYPE_PINGER);
+    tina_start(1);
+}

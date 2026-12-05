@@ -1,0 +1,24 @@
+// Tide Standard Library — Thread-per-Core Concurrency (powered by Tina)
+// Shared-nothing Shards, Grand Arena, Isolates, Generational Handles, Lock-Free Mailboxes
+
+const TINA_WAIT: i32 = 0;
+const TINA_DONE: i32 = 1;
+const TINA_CRASH: i32 = 2;
+
+extern "tide:tidetina" function tina_register(
+    type_id: i32,
+    max_slots: i32,
+    init_fn: fn(i64): i32,
+    handler_fn: fn(i64, i32, i64, i64): i32
+): void as tina_register;
+
+extern "tide:tidetina" function tina_boot_child(type_id: i32): void as tina_boot_child;
+extern "tide:tidetina" function tina_start(shard_count: i32): void as tina_start;
+extern "tide:tidetina" function tina_self(): i64 as tina_self;
+extern "tide:tidetina" function tina_spawn(type_id: i32, arg: i64): i64 as tina_spawn;
+extern "tide:tidetina" function tina_send(target: i64, tag: i32, payload: i64): i32 as tina_send;
+extern "tide:tidetina" function tina_timer_ms(delay_ms: i32, tag: i32): void as tina_timer_ms;
+extern "tide:tidetina" function tina_now_ns(): i64 as tina_now_ns;
+extern "tide:tidetina" function tina_state_get(slot: i32): i64 as tina_state_get;
+extern "tide:tidetina" function tina_state_set(slot: i32, val: i64): void as tina_state_set;
+extern "tide:tidetina" function tina_exit(code: i32): void as tina_exit;
