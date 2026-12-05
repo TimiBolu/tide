@@ -21,6 +21,7 @@ import {
   type Span,
   type Stmt,
   type StructDecl,
+  type TestDecl,
   type TideType,
   type TypeAliasDecl,
   type UnionDecl,
@@ -113,11 +114,17 @@ class Parser {
     const unions: UnionDecl[] = [];
     const externs: ExternFuncDecl[] = [];
     const functions: FuncDecl[] = [];
+    const tests: TestDecl[] = [];
 
     while (!this.check("eof")) {
       const exported = Boolean(this.match("kw_pub"));
       const tok = this.peek();
-      if (tok.kind === "kw_import") {
+      if (tok.kind === "kw_test") {
+        if (exported) {
+          throw new ParseError(tok.span, "'pub' cannot be applied to 'test'");
+        }
+        tests.push(this.parseTestDecl());
+      } else if (tok.kind === "kw_import") {
         if (exported) {
           throw new ParseError(tok.span, "'pub' cannot be applied to 'import'");
         }
@@ -158,7 +165,14 @@ class Parser {
       }
     }
 
-    return { imports, consts, typeAliases, structs, enums, unions, externs, functions };
+    return { imports, consts, typeAliases, structs, enums, unions, externs, functions, tests };
+  }
+
+  private parseTestDecl(): TestDecl {
+    const kw = this.expect("kw_test");
+    const nameTok = this.expect("string", "Expected test name string after 'test'");
+    const body = this.parseBlock();
+    return { name: nameTok.lexeme, body, span: kw.span };
   }
 
   private parseImportDecl(): ImportDecl {

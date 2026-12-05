@@ -14,6 +14,7 @@ import {
   installDependencies,
   interpretProgram,
   readManifest,
+  runTideTestsFile,
   type PackageCapability,
 } from "./index";
 import { startLspServer } from "./lsp";
@@ -49,6 +50,7 @@ Usage:
   tide audit                                   Audit dependency integrity & static capabilities
   tide build [file.tide] [-o <binary>]         Compile to native binary via Odin
   tide run   [file.tide]                  Verify & run in reference interpreter
+  tide test  [path]                       Run native \`test "..."\` blocks (*_test.tide)
   tide check [file.tide]                  Verify safety invariants & run 'odin check'
   tide emit  [file.tide] [-o <out.odin>]  Emit generated Odin source
   tide fmt   <file.tide> [--write]        Format Tide source code
@@ -160,6 +162,80 @@ if (args[0] === "lsp") {
     console.error(err?.message ?? String(err));
     process.exit(1);
   }
+} else if (args[0] === "test") {
+  const targetArg = args[1] && !args[1].startsWith("-") ? args[1] : ".";
+  const absTarget = path.resolve(targetArg);
+
+  function discoverTestFiles(dirOrFile: string): string[] {
+    if (!fs.existsSync(dirOrFile)) {
+      console.error(`Error: path not found: ${dirOrFile}`);
+      process.exit(1);
+    }
+    const stat = fs.statSync(dirOrFile);
+    if (stat.isFile()) return [dirOrFile];
+    const found: string[] = [];
+    const walk = (d: string) => {
+      for (const entry of fs.readdirSync(d, { withFileTypes: true })) {
+        if (
+          entry.name === ".git" ||
+          entry.name === "node_modules" ||
+          entry.name === "tide_modules" ||
+          entry.name === "target"
+        ) {
+          continue;
+        }
+        const full = path.join(d, entry.name);
+        if (entry.isDirectory()) walk(full);
+        else if (entry.name.endsWith("_test.tide")) found.push(full);
+      }
+    };
+    walk(dirOrFile);
+    return found.sort();
+  }
+
+  const testFiles = discoverTestFiles(absTarget);
+  if (testFiles.length === 0) {
+    console.log("No *_test.tide files found.");
+    process.exit(0);
+  }
+
+  let totalPassed = 0;
+  let totalFailed = 0;
+  const totalStart = performance.now();
+
+  for (const file of testFiles) {
+    const rel = path.relative(process.cwd(), file) || path.basename(file);
+    console.log(`\n${rel}:`);
+    try {
+      const results = runTideTestsFile(file);
+      if (results.length === 0) {
+        console.log("  (no test blocks)");
+        continue;
+      }
+      for (const r of results) {
+        const ms = r.durationMs.toFixed(2);
+        if (r.passed) {
+          totalPassed++;
+          console.log(`  ✓ ${r.name} [${ms}ms]`);
+        } else {
+          totalFailed++;
+          console.error(`  ✗ ${r.name} [${ms}ms]`);
+          if (r.error) console.error(`      ${r.error}`);
+        }
+      }
+    } catch (err: any) {
+      totalFailed++;
+      const src = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+      const rendered = src ? formatDiagnostic(err, src, rel) : err?.message ?? String(err);
+      console.error(`  ✗ (compile/verify error)\n${rendered}`);
+    }
+  }
+
+  const totalMs = (performance.now() - totalStart).toFixed(2);
+  console.log(
+    `\n${totalPassed} pass, ${totalFailed} fail (${testFiles.length} file${testFiles.length === 1 ? "" : "s"}) [${totalMs}ms]`
+  );
+  if (totalFailed > 0) process.exit(1);
 } else if (args[0] === "fmt") {
   const fmtTarget = args[1];
   const writeInPlace = args.includes("--write") || args.includes("-w");

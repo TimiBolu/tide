@@ -149,6 +149,12 @@ export interface FuncDecl {
   span?: Span;
 }
 
+export interface TestDecl {
+  name: string;
+  body: Stmt[];
+  span?: Span;
+}
+
 export interface Program {
   imports?: ImportDecl[];
   consts?: ConstDecl[];
@@ -158,6 +164,7 @@ export interface Program {
   unions?: UnionDecl[];
   externs?: ExternFuncDecl[];
   functions: FuncDecl[];
+  tests?: TestDecl[];
 }
 
 // ============================================================================

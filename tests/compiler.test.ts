@@ -11,8 +11,10 @@ import {
   interpretProgram,
   LoadError,
   MultiVerificationError,
+  runProgramTests,
   runTide,
   runTideFile,
+  runTideTestsFile,
   RuntimeError,
   verifyProgram,
   verifyProgramCollect,
@@ -1447,5 +1449,36 @@ describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
     expect(formatted).toBe(
       `// Header comment\nfunction main(): void {\n    let x = 10;\n    if (x > 5) {\n        println(x);\n    }\n}\n`
     );
+  });
+
+  test("native test blocks and assert() built-in execute in isolation", () => {
+    const src = `
+      function add(a: i32, b: i32): i32 {
+        return a + b;
+      }
+
+      test "addition passes" {
+        assert(add(2, 3) == 5, "2 + 3 should be 5");
+      }
+
+      test "intentional failure reports message" {
+        assert(add(2, 2) == 5, "expected 5");
+      }
+    `;
+    const { ast } = compileTide(src);
+    const results = runProgramTests(ast);
+    expect(results.length).toBe(2);
+    expect(results[0]!.name).toBe("addition passes");
+    expect(results[0]!.passed).toBe(true);
+    expect(results[1]!.name).toBe("intentional failure reports message");
+    expect(results[1]!.passed).toBe(false);
+    expect(results[1]!.error).toContain("expected 5");
+
+    // Also run the full examples/stdlib_test.tide suite
+    const stdlibResults = runTideTestsFile(
+      path.resolve(import.meta.dir, "../examples/stdlib_test.tide")
+    );
+    expect(stdlibResults.length).toBe(5);
+    expect(stdlibResults.every((r) => r.passed)).toBe(true);
   });
 });

@@ -1,0 +1,10 @@
+<svg width="128" height="128" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="tide-ocean" x1="8" y1="12" x2="56" y2="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+  </defs>
+  <path d="M10 21 C18 11, 26 11, 32 19 C38 27, 46 27, 54 17" stroke="url(#tide-ocean)" stroke-width="6.5" stroke-linecap="round"/>
+  <path d="M32 22 L32 52" stroke="url(#tide-ocean)" stroke-width="6.5" stroke-linecap="round"/>
+</svg>

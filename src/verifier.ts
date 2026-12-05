@@ -144,6 +144,7 @@ class ScopeEnv {
 }
 
 const BUILTIN_PRINT_FUNCS = new Set(["print", "println"]);
+const RESERVED_BUILTINS = new Set(["print", "println", "assert"]);
 
 // ============================================================================
 // Public Entry Point (Trusted Computing Base)
@@ -370,7 +371,7 @@ export function verifyProgram(prog: Program): void {
 
   // 6. Register and validate extern + regular function signatures
   const registerFunc = (name: string, sig: FuncSig) => {
-    if (BUILTIN_PRINT_FUNCS.has(name)) {
+    if (RESERVED_BUILTINS.has(name)) {
       throw new VerificationError("TYPE", `Cannot redefine built-in '${name}'`, sig.span);
     }
     if (funcs.has(name)) {
@@ -415,10 +416,17 @@ export function verifyProgram(prog: Program): void {
     registerFunc(fn.name, { params: fn.params, returnType: fn.returnType, span: fn.span });
   }
 
-  // 7. Verify function bodies (collecting all diagnostics across functions & statements)
+  // 7. Verify function bodies & test blocks (collecting all diagnostics)
   const errors: VerificationError[] = [];
   for (const fn of prog.functions) {
     verifyFunction(fn, ctx, errors);
+  }
+  for (const t of prog.tests ?? []) {
+    verifyFunction(
+      { name: `test "${t.name}"`, params: [], returnType: { kind: "void" }, body: t.body, span: t.span },
+      ctx,
+      errors
+    );
   }
   if (errors.length === 1) {
     throw errors[0]!;
@@ -1841,6 +1849,36 @@ function inferExpr(
     }
 
     case "call": {
+      // Built-in assert(cond: bool, msg?: string): void
+      if (expr.func === "assert") {
+        if (expr.args.length < 1 || expr.args.length > 2) {
+          throw new VerificationError(
+            "TYPE",
+            `'assert' expects 1 or 2 arguments (cond: bool, msg?: string), got ${expr.args.length}`,
+            expr.span
+          );
+        }
+        const condInfo = inferExpr(expr.args[0]!, env, ctx, { kind: "prim", name: "bool" });
+        if (condInfo.isRef || !typesEqual(condInfo.type, { kind: "prim", name: "bool" })) {
+          throw new VerificationError(
+            "TYPE",
+            `'assert' condition must be 'bool', got '${formatType(condInfo.type)}'`,
+            expr.span
+          );
+        }
+        if (expr.args.length === 2) {
+          const msgInfo = inferExpr(expr.args[1]!, env, ctx, { kind: "prim", name: "string" });
+          if (msgInfo.isRef || !typesEqual(msgInfo.type, { kind: "prim", name: "string" })) {
+            throw new VerificationError(
+              "TYPE",
+              `'assert' message must be 'string', got '${formatType(msgInfo.type)}'`,
+              expr.span
+            );
+          }
+        }
+        return { type: { kind: "void" }, provenanceDepth: 0, isRef: false };
+      }
+
       // Built-in print / println
       if (BUILTIN_PRINT_FUNCS.has(expr.func)) {
         for (const arg of expr.args) {

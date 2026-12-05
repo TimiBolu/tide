@@ -895,6 +895,7 @@ function emitExpr(expr: Expr, ctx: EmitCtx, expected?: TideType): string {
     }
     case "call": {
       const args = expr.args.map((a) => emitExpr(a, ctx)).join(", ");
+      if (expr.func === "assert") return `assert(${args})`;
       if (expr.func === "print") return `fmt.print(${args})`;
       if (expr.func === "println") return `fmt.println(${args})`;
       const odinQualified = ctx.global.odinExternCalls.get(expr.func);

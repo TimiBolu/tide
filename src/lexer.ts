@@ -32,6 +32,7 @@ export type TokenKind =
   | "kw_fn"
   | "kw_json"
   | "kw_json_parse"
+  | "kw_test"
   | "ident"
   | "int"
   | "float"
@@ -125,6 +126,7 @@ const KEYWORDS: Record<string, TokenKind> = {
   fn: "kw_fn",
   json: "kw_json",
   json_parse: "kw_json_parse",
+  test: "kw_test",
 };
 
 export function tokenize(source: string): Token[] {

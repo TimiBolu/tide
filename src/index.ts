@@ -2,7 +2,13 @@ import { parseSource } from "./parser";
 import { loadProgramFromFile } from "./loader";
 import { verifyProgram } from "./verifier";
 import { emitOdin } from "./emitter";
-import { interpretProgram, type InterpretOptions, type InterpretResult } from "./interpreter";
+import {
+  interpretProgram,
+  runProgramTests,
+  type InterpretOptions,
+  type InterpretResult,
+  type TestRunResult,
+} from "./interpreter";
 import type { Program } from "./ast";
 
 export * from "./ast";
@@ -16,7 +22,7 @@ export {
   MultiVerificationError,
 } from "./verifier";
 export { emitOdin } from "./emitter";
-export { interpretProgram, RuntimeError } from "./interpreter";
+export { interpretProgram, runProgramTests, RuntimeError } from "./interpreter";
 export { formatDiagnostic } from "./diagnostics";
 export { formatTideSource } from "./formatter";
 export {
@@ -44,7 +50,7 @@ export type {
   DependencySpec,
   AuditRow,
 } from "./pkg";
-export type { InterpretOptions, InterpretResult } from "./interpreter";
+export type { InterpretOptions, InterpretResult, TestRunResult } from "./interpreter";
 
 export interface CompileResult {
   ast: Program;
@@ -86,4 +92,16 @@ export function runTide(source: string, opts?: InterpretOptions): InterpretResul
 export function runTideFile(entryPath: string, opts?: InterpretOptions): InterpretResult {
   const { ast } = compileTideFile(entryPath);
   return interpretProgram(ast, opts);
+}
+
+/**
+ * Load, verify, and run all `test "..."` blocks in a Tide file.
+ */
+export function runTideTestsFile(
+  entryPath: string,
+  opts?: InterpretOptions
+): TestRunResult[] {
+  const ast = loadProgramFromFile(entryPath);
+  verifyProgram(ast);
+  return runProgramTests(ast, opts);
 }

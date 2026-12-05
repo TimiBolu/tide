@@ -926,6 +926,17 @@ export function interpretProgram(
       }
 
       case "call": {
+        if (expr.func === "assert") {
+          const ok = evalExpr(expr.args[0]!, env) as boolean;
+          if (!ok) {
+            const msg =
+              expr.args.length > 1
+                ? String(evalExpr(expr.args[1]!, env))
+                : "Assertion failed";
+            throw new RuntimeError(`Assertion failed: ${msg}`);
+          }
+          return undefined;
+        }
         if (expr.func === "print" || expr.func === "println") {
           const rendered = expr.args.map((a) => formatRuntimeVal(evalExpr(a, env))).join(" ");
           stdoutChunks.push(expr.func === "println" ? rendered + "\n" : rendered);
@@ -1006,4 +1017,61 @@ export function interpretProgram(
   }
 
   return { exitValue, stdout: stdoutChunks.join("") };
+}
+
+export interface TestRunResult {
+  name: string;
+  passed: boolean;
+  error?: string;
+  stdout: string;
+  durationMs: number;
+}
+
+/**
+ * Execute all `test "name" { ... }` blocks in a verified Tide program,
+ * each in an isolated interpreter environment with timing and stdout capture.
+ */
+export function runProgramTests(
+  prog: Program,
+  opts: InterpretOptions = {}
+): TestRunResult[] {
+  const tests = prog.tests ?? [];
+  const baseFuncs = prog.functions.filter((f) => f.name !== "main");
+  const results: TestRunResult[] = [];
+
+  for (const t of tests) {
+    const start = performance.now();
+    const testProg: Program = {
+      ...prog,
+      functions: [
+        ...baseFuncs,
+        {
+          name: "main",
+          params: [],
+          returnType: { kind: "void" },
+          body: t.body,
+          span: t.span,
+        },
+      ],
+    };
+    try {
+      const res = interpretProgram(testProg, opts);
+      results.push({
+        name: t.name,
+        passed: true,
+        stdout: res.stdout,
+        durationMs: performance.now() - start,
+      });
+    } catch (err) {
+      results.push({
+        name: t.name,
+        passed: false,
+        error: err instanceof Error ? err.message : String(err),
+        stdout: "",
+        durationMs: performance.now() - start,
+      });
+    }
+  }
+
+  return results;
 }

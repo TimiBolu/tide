@@ -169,6 +169,7 @@ export function loadProgramFromFile(entryPath: string): Program {
     unions: [],
     externs: [],
     functions: [],
+    tests: [],
   };
 
   for (const mod of ordered) {
@@ -179,6 +180,7 @@ export function loadProgramFromFile(entryPath: string): Program {
     merged.unions!.push(...(mod.unions ?? []));
     merged.externs!.push(...(mod.externs ?? []));
     merged.functions.push(...mod.functions);
+    merged.tests!.push(...(mod.tests ?? []));
   }
 
   return merged;
@@ -399,6 +401,9 @@ function rewriteQualifiedRefs(
   for (const fn of prog.functions) {
     fn.body = rewriteStmts(fn.body, transform);
   }
+  for (const t of prog.tests ?? []) {
+    t.body = rewriteStmts(t.body, transform);
+  }
 }
 
 function mangleModuleSymbols(prog: Program, prefix: string): void {
@@ -435,5 +440,8 @@ function mangleModuleSymbols(prog: Program, prefix: string): void {
   }
   for (const fn of prog.functions) {
     fn.body = rewriteStmts(fn.body, transform);
+  }
+  for (const t of prog.tests ?? []) {
+    t.body = rewriteStmts(t.body, transform);
   }
 }
