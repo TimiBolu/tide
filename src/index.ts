@@ -19,6 +19,18 @@ export { emitOdin } from "./emitter";
 export { interpretProgram, RuntimeError } from "./interpreter";
 export { formatDiagnostic } from "./diagnostics";
 export { formatTideSource } from "./formatter";
+export {
+  initProject,
+  addDependency,
+  installDependencies,
+  findProjectRoot,
+  readManifest,
+  readLockfile,
+  resolvePackageImport,
+  collectPackageOdinCollections,
+  PackageError,
+} from "./pkg";
+export type { TideManifest, TideLockfile, LockEntry } from "./pkg";
 export type { InterpretOptions, InterpretResult } from "./interpreter";
 
 export interface CompileResult {

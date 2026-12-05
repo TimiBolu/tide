@@ -17,6 +17,7 @@ import { LexError, tokenize } from "./lexer";
 import { formatTideSource } from "./formatter";
 import { LoadError, loadProgramFromFile } from "./loader";
 import { ParseError, parseSource } from "./parser";
+import { resolvePackageImport } from "./pkg";
 import { VerificationError, verifyProgramCollect } from "./verifier";
 
 // ============================================================================
@@ -503,9 +504,19 @@ export class TideLanguageServer {
     };
 
     for (const imp of liveAst.imports ?? []) {
-      const target = imp.path.startsWith("std/")
-        ? path.resolve(stdDir, imp.path.endsWith(".tide") ? imp.path.slice(4) : `${imp.path.slice(4)}.tide`)
-        : path.resolve(dir, imp.path.endsWith(".tide") ? imp.path : `${imp.path}.tide`);
+      let target: string;
+      if (imp.path.startsWith("std/")) {
+        target = path.resolve(
+          stdDir,
+          imp.path.endsWith(".tide") ? imp.path.slice(4) : `${imp.path.slice(4)}.tide`
+        );
+      } else {
+        const rel = path.resolve(dir, imp.path.endsWith(".tide") ? imp.path : `${imp.path}.tide`);
+        target =
+          imp.path.startsWith("./") || imp.path.startsWith("../") || fs.existsSync(rel)
+            ? rel
+            : resolvePackageImport(dir, imp.path) ?? rel;
+      }
       if (visited.has(target) || !fs.existsSync(target)) continue;
       visited.add(target);
 

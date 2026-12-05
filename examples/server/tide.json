@@ -1,0 +1,6 @@
+{
+  "name": "tide-task-api",
+  "version": "1.3.0",
+  "entry": "main.tide",
+  "dependencies": {}
+}

@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Expr, LValue, Program, Stmt } from "./ast";
 import { parseSource } from "./parser";
+import { resolvePackageImport } from "./pkg";
 
 export class LoadError extends Error {
   constructor(message: string) {
@@ -18,8 +19,21 @@ function resolveImportPath(fromDir: string, importSpec: string): string {
       : `${importSpec.slice(4)}.tide`;
     return path.resolve(STD_DIR, rel);
   }
+
+  // Relative file import (`./foo.tide`, `../bar.tide`, or local sibling file)
   const withExt = importSpec.endsWith(".tide") ? importSpec : `${importSpec}.tide`;
-  return path.resolve(fromDir, withExt);
+  const relCandidate = path.resolve(fromDir, withExt);
+  if (importSpec.startsWith("./") || importSpec.startsWith("../") || fs.existsSync(relCandidate)) {
+    return relCandidate;
+  }
+
+  // Installed package in `tide_modules/<pkg>`
+  const pkgResolved = resolvePackageImport(fromDir, importSpec);
+  if (pkgResolved) {
+    return pkgResolved;
+  }
+
+  return relCandidate;
 }
 
 /**
