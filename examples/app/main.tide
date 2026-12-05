@@ -1,0 +1,12 @@
+import "math.tide";
+
+function main(): i32 {
+    defer println("cleanup: done");
+    defer println("cleanup: closing");
+
+    let a: Vec2i = Vec2i { x: 10, y: 20 };
+    let b: Vec2i = Vec2i { x: 5, y: -3 };
+    let sum: Vec2i = add_vec(&a, &b);
+    println("sum:", sum.x, sum.y);
+    return 0;
+}

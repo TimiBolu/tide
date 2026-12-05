@@ -1,0 +1,9 @@
+// Tide Standard Library — Strings (backed directly by Odin's `core:strings`)
+
+extern "core:strings" function contains(s: string, substr: string): bool as str_contains;
+extern "core:strings" function has_prefix(s: string, prefix: string): bool as str_has_prefix;
+extern "core:strings" function has_suffix(s: string, suffix: string): bool as str_has_suffix;
+extern "core:strings" function index(s: string, substr: string): int as str_index;
+extern "core:strings" function compare(lhs: string, rhs: string): int as str_compare;
+extern "core:strings" function equal_fold(a: string, b: string): bool as str_equal_fold;
+extern "core:strings" function count(s: string, substr: string): int as str_count;

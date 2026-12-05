@@ -1,0 +1,393 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+import type { Expr, LValue, Program, Stmt } from "./ast";
+import { parseSource } from "./parser";
+
+export class LoadError extends Error {
+  constructor(message: string) {
+    super(`[LOAD] ${message}`);
+  }
+}
+
+const STD_DIR = path.resolve(import.meta.dir, "../std");
+
+function resolveImportPath(fromDir: string, importSpec: string): string {
+  if (importSpec.startsWith("std/")) {
+    const rel = importSpec.endsWith(".tide")
+      ? importSpec.slice(4)
+      : `${importSpec.slice(4)}.tide`;
+    return path.resolve(STD_DIR, rel);
+  }
+  const withExt = importSpec.endsWith(".tide") ? importSpec : `${importSpec}.tide`;
+  return path.resolve(fromDir, withExt);
+}
+
+/**
+ * Recursively loads a Tide entry file and all its `import "..."` / `import "..." as alias;`
+ * dependencies in topological order, detecting circular imports, deduplicating diamond
+ * imports, and applying module namespace qualification for aliased imports.
+ */
+export function loadProgramFromFile(entryPath: string): Program {
+  const absEntry = path.resolve(entryPath);
+  const visited = new Set<string>();
+  const visiting = new Set<string>();
+  const ordered: Program[] = [];
+  const modulePrefixes = new Map<string, string>(); // resolvedPath -> prefix (if aliased)
+  const modulePrivateSymbols = new Map<string, Set<string>>(); // resolvedPath -> private symbol names (when module uses `pub`)
+  let nextModId = 0;
+
+  function getOrAssignPrefix(resolved: string, alias: string): string {
+    const existing = modulePrefixes.get(resolved);
+    if (existing) return existing;
+    const slug = alias.replace(/[^A-Za-z0-9_]/g, "_");
+    const prefix = `${slug}_${nextModId++}__`;
+    modulePrefixes.set(resolved, prefix);
+    return prefix;
+  }
+
+  function visit(filePath: string, chain: string[], prefix?: string): void {
+    const resolved = path.resolve(filePath);
+    if (visiting.has(resolved)) {
+      const cycle = [...chain, resolved].map((p) => path.basename(p)).join(" -> ");
+      throw new LoadError(`Circular import detected: ${cycle}`);
+    }
+    if (visited.has(resolved)) return;
+
+    if (!fs.existsSync(resolved)) {
+      throw new LoadError(`Imported file not found: '${resolved}'`);
+    }
+
+    visiting.add(resolved);
+    const source = fs.readFileSync(resolved, "utf8");
+    const prog = parseSource(source);
+    const dir = path.dirname(resolved);
+
+    const aliasMap = new Map<string, { prefix: string; targetPath: string }>(); // local alias -> target info
+    const flatImports: string[] = [];
+
+    for (const imp of prog.imports ?? []) {
+      const target = resolveImportPath(dir, imp.path);
+      if (imp.alias) {
+        if (aliasMap.has(imp.alias)) {
+          throw new LoadError(`Duplicate import alias '${imp.alias}' in '${path.basename(resolved)}'`);
+        }
+        const targetPrefix = getOrAssignPrefix(target, imp.alias);
+        aliasMap.set(imp.alias, { prefix: targetPrefix, targetPath: target });
+        visit(target, [...chain, resolved], targetPrefix);
+      } else {
+        flatImports.push(target);
+        visit(target, [...chain, resolved]);
+      }
+    }
+
+    // Enforce `pub` visibility for flat imports that opt into `pub`
+    for (const target of flatImports) {
+      const privates = modulePrivateSymbols.get(target);
+      if (privates && privates.size > 0) {
+        checkNoPrivateAccess(prog, privates, path.basename(target));
+      }
+    }
+
+    // Rewrite `alias.fn(...)` and `alias.CONST` in this module (enforcing `pub` visibility)
+    if (aliasMap.size > 0) {
+      rewriteQualifiedRefs(prog, aliasMap, modulePrivateSymbols);
+    }
+
+    // Record private symbols if this module uses `pub` on at least one declaration
+    const allDecls: { name: string; exported?: boolean }[] = [
+      ...(prog.consts ?? []),
+      ...(prog.externs ?? []),
+      ...prog.functions,
+    ];
+    const hasAnyPub =
+      allDecls.some((d) => d.exported) ||
+      (prog.typeAliases ?? []).some((d) => d.exported) ||
+      prog.structs.some((d) => d.exported) ||
+      (prog.enums ?? []).some((d) => d.exported) ||
+      (prog.unions ?? []).some((d) => d.exported);
+    if (hasAnyPub) {
+      const privSet = new Set<string>();
+      for (const d of allDecls) {
+        if (!d.exported && d.name !== "main") privSet.add(d.name);
+      }
+      modulePrivateSymbols.set(resolved, privSet);
+    }
+
+    // If this module was imported under a namespace prefix, mangle its top-level functions, externs, and consts
+    if (prefix) {
+      mangleModuleSymbols(prog, prefix);
+    }
+
+    visiting.delete(resolved);
+    visited.add(resolved);
+    ordered.push(prog);
+  }
+
+  visit(absEntry, []);
+
+  // Merge all modules in dependency-first topological order
+  const merged: Program = {
+    imports: [],
+    consts: [],
+    typeAliases: [],
+    structs: [],
+    enums: [],
+    unions: [],
+    externs: [],
+    functions: [],
+  };
+
+  for (const mod of ordered) {
+    merged.consts!.push(...(mod.consts ?? []));
+    merged.typeAliases!.push(...(mod.typeAliases ?? []));
+    merged.structs.push(...mod.structs);
+    merged.enums!.push(...(mod.enums ?? []));
+    merged.unions!.push(...(mod.unions ?? []));
+    merged.externs!.push(...(mod.externs ?? []));
+    merged.functions.push(...mod.functions);
+  }
+
+  return merged;
+}
+
+// ============================================================================
+// AST Rewriters for Module Namespacing
+// ============================================================================
+
+function rewriteExpr(expr: Expr, fn: (e: Expr) => Expr): Expr {
+  let e = expr;
+  switch (e.kind) {
+    case "unary":
+      e = { ...e, operand: rewriteExpr(e.operand, fn) };
+      break;
+    case "borrow":
+      e = { ...e, target: rewriteLValue(e.target, fn) };
+      break;
+    case "binary":
+      e = { ...e, left: rewriteExpr(e.left, fn), right: rewriteExpr(e.right, fn) };
+      break;
+    case "cast":
+      e = { ...e, expr: rewriteExpr(e.expr, fn) };
+      break;
+    case "field":
+      e = { ...e, target: rewriteExpr(e.target, fn) };
+      break;
+    case "index":
+      e = { ...e, target: rewriteExpr(e.target, fn), index: rewriteExpr(e.index, fn) };
+      break;
+    case "slice_view":
+      e = {
+        ...e,
+        target: rewriteExpr(e.target, fn),
+        start: rewriteExpr(e.start, fn),
+        end: rewriteExpr(e.end, fn),
+      };
+      break;
+    case "call":
+      e = { ...e, args: e.args.map((a) => rewriteExpr(a, fn)) };
+      break;
+    case "member_call":
+      e = {
+        ...e,
+        target: rewriteExpr(e.target, fn),
+        args: e.args.map((a) => rewriteExpr(a, fn)),
+      };
+      break;
+    case "array_lit":
+      e = { ...e, elements: e.elements.map((el) => rewriteExpr(el, fn)) };
+      break;
+    case "alloc":
+      e = { ...e, count: rewriteExpr(e.count, fn) };
+      break;
+    case "struct_init":
+      e = {
+        ...e,
+        fields: e.fields.map((f) => ({ ...f, value: rewriteExpr(f.value, fn) })),
+      };
+      break;
+    case "json_obj":
+      e = {
+        ...e,
+        fields: e.fields.map((f) => ({ ...f, value: rewriteExpr(f.value, fn) })),
+      };
+      break;
+    case "json_encode":
+      e = { ...e, value: rewriteExpr(e.value, fn) };
+      break;
+    case "json_parse":
+      e = { ...e, source: rewriteExpr(e.source, fn) };
+      break;
+  }
+  return fn(e);
+}
+
+function rewriteLValue(lv: LValue, fn: (e: Expr) => Expr): LValue {
+  switch (lv.kind) {
+    case "var":
+      return lv;
+    case "field":
+      return { ...lv, target: rewriteLValue(lv.target, fn) };
+    case "index":
+      return {
+        ...lv,
+        target: rewriteLValue(lv.target, fn),
+        index: rewriteExpr(lv.index, fn),
+      };
+  }
+}
+
+function rewriteStmts(stmts: Stmt[], fn: (e: Expr) => Expr): Stmt[] {
+  return stmts.map((s): Stmt => {
+    switch (s.kind) {
+      case "var":
+        return { ...s, init: rewriteExpr(s.init, fn) };
+      case "assign":
+        return {
+          ...s,
+          target: rewriteLValue(s.target, fn),
+          value: rewriteExpr(s.value, fn),
+        };
+      case "if":
+        return {
+          ...s,
+          cond: rewriteExpr(s.cond, fn),
+          thenBranch: rewriteStmts(s.thenBranch, fn),
+          elseBranch: s.elseBranch ? rewriteStmts(s.elseBranch, fn) : undefined,
+        };
+      case "while":
+        return {
+          ...s,
+          cond: rewriteExpr(s.cond, fn),
+          body: rewriteStmts(s.body, fn),
+        };
+      case "for":
+        return {
+          ...s,
+          init: { ...s.init, init: rewriteExpr(s.init.init, fn) },
+          cond: rewriteExpr(s.cond, fn),
+          step: {
+            ...s.step,
+            target: rewriteLValue(s.step.target, fn),
+            value: rewriteExpr(s.step.value, fn),
+          },
+          body: rewriteStmts(s.body, fn),
+        };
+      case "match":
+        return {
+          ...s,
+          subject: rewriteExpr(s.subject, fn),
+          arms: s.arms.map((arm) => ({ ...arm, body: rewriteStmts(arm.body, fn) })),
+        };
+      case "arena":
+        return { ...s, body: rewriteStmts(s.body, fn) };
+      case "defer":
+        return { ...s, body: rewriteStmts(s.body, fn) };
+      case "return":
+        return { ...s, value: s.value ? rewriteExpr(s.value, fn) : undefined };
+      case "expr":
+        return { ...s, expr: rewriteExpr(s.expr, fn) };
+      default:
+        return s;
+    }
+  });
+}
+
+function checkNoPrivateAccess(
+  prog: Program,
+  privates: Set<string>,
+  targetFile: string
+): void {
+  const inspect = (e: Expr): Expr => {
+    if (e.kind === "call" && privates.has(e.func)) {
+      throw new LoadError(
+        `Symbol '${e.func}' in '${targetFile}' is private; mark it 'pub' to export`
+      );
+    }
+    if (e.kind === "var" && privates.has(e.name)) {
+      throw new LoadError(
+        `Symbol '${e.name}' in '${targetFile}' is private; mark it 'pub' to export`
+      );
+    }
+    return e;
+  };
+  for (const c of prog.consts ?? []) rewriteExpr(c.value, inspect);
+  for (const fn of prog.functions) rewriteStmts(fn.body, inspect);
+}
+
+function rewriteQualifiedRefs(
+  prog: Program,
+  aliasMap: Map<string, { prefix: string; targetPath: string }>,
+  modulePrivateSymbols: Map<string, Set<string>>
+): void {
+  const transform = (e: Expr): Expr => {
+    if (e.kind === "member_call" && e.target.kind === "var") {
+      const info = aliasMap.get(e.target.name);
+      if (info) {
+        const privs = modulePrivateSymbols.get(info.targetPath);
+        if (privs?.has(e.member)) {
+          throw new LoadError(
+            `Symbol '${e.member}' in '${path.basename(info.targetPath)}' is private; mark it 'pub' to export`
+          );
+        }
+        return { kind: "call", func: `${info.prefix}${e.member}`, args: e.args, span: e.span };
+      }
+    }
+    if (e.kind === "field" && e.target.kind === "var") {
+      const info = aliasMap.get(e.target.name);
+      if (info) {
+        const privs = modulePrivateSymbols.get(info.targetPath);
+        if (privs?.has(e.field)) {
+          throw new LoadError(
+            `Symbol '${e.field}' in '${path.basename(info.targetPath)}' is private; mark it 'pub' to export`
+          );
+        }
+        return { kind: "var", name: `${info.prefix}${e.field}`, span: e.span };
+      }
+    }
+    return e;
+  };
+
+  for (const c of prog.consts ?? []) {
+    c.value = rewriteExpr(c.value, transform);
+  }
+  for (const fn of prog.functions) {
+    fn.body = rewriteStmts(fn.body, transform);
+  }
+}
+
+function mangleModuleSymbols(prog: Program, prefix: string): void {
+  const renamedFuncs = new Set<string>();
+  const renamedConsts = new Set<string>();
+
+  for (const c of prog.consts ?? []) {
+    renamedConsts.add(c.name);
+    c.name = `${prefix}${c.name}`;
+  }
+  for (const ex of prog.externs ?? []) {
+    renamedFuncs.add(ex.name);
+    ex.name = `${prefix}${ex.name}`;
+  }
+  for (const fn of prog.functions) {
+    if (fn.name !== "main") {
+      renamedFuncs.add(fn.name);
+      fn.name = `${prefix}${fn.name}`;
+    }
+  }
+
+  const transform = (e: Expr): Expr => {
+    if (e.kind === "call" && renamedFuncs.has(e.func)) {
+      return { ...e, func: `${prefix}${e.func}` };
+    }
+    if (e.kind === "var" && renamedConsts.has(e.name)) {
+      return { ...e, name: `${prefix}${e.name}` };
+    }
+    return e;
+  };
+
+  for (const c of prog.consts ?? []) {
+    c.value = rewriteExpr(c.value, transform);
+  }
+  for (const fn of prog.functions) {
+    fn.body = rewriteStmts(fn.body, transform);
+  }
+}

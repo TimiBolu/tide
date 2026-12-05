@@ -1,0 +1,137 @@
+import "std/http";
+import "../models/task.tide";
+
+struct CreateTaskBody {
+    title: string;
+    priority: string;
+}
+
+struct UpdateTaskBody {
+    title: string;
+    priority: string;
+    done: bool;
+}
+
+function handle_list_tasks(req: i32, store: &TaskStore): void {
+    let done_filter: string = req_query(req, "done");
+    let query: string = req_query(req, "q");
+    res_json(req, 200, render_task_list_json(&store, done_filter, query));
+}
+
+function handle_get_task(req: i32, store: &TaskStore): void {
+    let id: i32 = req_param_i32(req, "id");
+    if (id <= 0) {
+        res_error(req, 400, "invalid task id");
+        return;
+    }
+    let idx: i32 = store_find_index(&store, id);
+    if (idx < 0) {
+        res_error(req, 404, "task not found");
+        return;
+    }
+    res_json(req, 200, render_single_task_json(&store, idx));
+}
+
+function handle_create_task(req: i32, store: &mut TaskStore): void {
+    let input: CreateTaskBody = json_parse(CreateTaskBody, req_body(req));
+    var title: string = input.title;
+    if (title.len == 0) {
+        title = req_body(req);
+    }
+    if (title.len == 0) {
+        res_error(req, 400, "title is required");
+        return;
+    }
+
+    var prio: string = input.priority;
+    if (prio.len == 0) {
+        prio = "normal";
+    }
+
+    let id: i32 = store_create(&mut store, title, prio);
+    if (id < 0) {
+        res_error(req, 507, "task store is full");
+        return;
+    }
+    let idx: i32 = store_find_index(&store, id);
+    res_json(req, 201, render_single_task_json(&store, idx));
+}
+
+function handle_update_task(req: i32, store: &mut TaskStore): void {
+    let id: i32 = req_param_i32(req, "id");
+    if (id <= 0) {
+        res_error(req, 400, "invalid task id");
+        return;
+    }
+
+    let input: UpdateTaskBody = json_parse(UpdateTaskBody, req_body(req));
+    let has_title: bool = req_json_has(req, "title");
+    let has_done: bool = req_json_has(req, "done");
+    let has_prio: bool = req_json_has(req, "priority");
+
+    let idx: i32 = store_update(
+        &mut store,
+        id,
+        has_title,
+        input.title,
+        has_done,
+        input.done,
+        has_prio,
+        input.priority
+    );
+    if (idx < 0) {
+        res_error(req, 404, "task not found");
+        return;
+    }
+    res_json(req, 200, render_single_task_json(&store, idx));
+}
+
+function handle_toggle_task(req: i32, store: &mut TaskStore): void {
+    let id: i32 = req_param_i32(req, "id");
+    if (id <= 0) {
+        res_error(req, 400, "invalid task id");
+        return;
+    }
+    let idx: i32 = store_toggle(&mut store, id);
+    if (idx < 0) {
+        res_error(req, 404, "task not found");
+        return;
+    }
+    res_json(req, 200, render_single_task_json(&store, idx));
+}
+
+function handle_delete_task(req: i32, store: &mut TaskStore): void {
+    let id: i32 = req_param_i32(req, "id");
+    if (id <= 0) {
+        res_error(req, 400, "invalid task id");
+        return;
+    }
+    if (!store_delete(&mut store, id)) {
+        res_error(req, 404, "task not found");
+        return;
+    }
+    res_json(req, 200, json {
+        deleted: true,
+        id: id,
+    });
+}
+
+function handle_clear_tasks(req: i32, store: &mut TaskStore): void {
+    let completed_only: bool = req_query(req, "completed") == "true";
+    let removed: i32 = store_clear(&mut store, completed_only);
+    res_json(req, 200, json {
+        removed: removed,
+        remaining: store.count,
+    });
+}
+
+function route_tasks(req: i32, store: &mut TaskStore): bool {
+    if (req_match(req, "GET", "/tasks"))              { handle_list_tasks(req, &store); return true; }
+    if (req_match(req, "GET", "/tasks/:id"))          { handle_get_task(req, &store); return true; }
+    if (req_match(req, "POST", "/tasks"))             { handle_create_task(req, &mut store); return true; }
+    if (req_match(req, "PUT", "/tasks/:id"))          { handle_update_task(req, &mut store); return true; }
+    if (req_match(req, "PATCH", "/tasks/:id/toggle")) { handle_toggle_task(req, &mut store); return true; }
+    if (req_match(req, "DELETE", "/tasks/:id"))       { handle_delete_task(req, &mut store); return true; }
+    if (req_match(req, "DELETE", "/tasks"))           { handle_clear_tasks(req, &mut store); return true; }
+    return false;
+}

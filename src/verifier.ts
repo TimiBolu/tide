@@ -1,0 +1,1944 @@
+import {
+  formatParamType,
+  formatType,
+  isFloatType,
+  isIntType,
+  isNumericType,
+  lvalueRootName,
+  typesEqual,
+  type ArraySize,
+  type EnumDecl,
+  type Expr,
+  type FuncDecl,
+  type LValue,
+  type ParamDecl,
+  type ParamType,
+  type Program,
+  type ReturnType,
+  type Span,
+  type Stmt,
+  type StructDecl,
+  type TideType,
+  type TypeAliasDecl,
+  type UnionDecl,
+  type ValueType,
+} from "./ast";
+
+export type InvariantCode =
+  | "INV-1"
+  | "INV-2"
+  | "INV-3"
+  | "INV-4"
+  | "INV-5"
+  | "SCOPE"
+  | "TYPE";
+
+export class VerificationError extends Error {
+  constructor(
+    public readonly invariant: InvariantCode,
+    message: string,
+    public readonly span?: Span
+  ) {
+    const loc = span ? ` ${span.line}:${span.col}` : "";
+    super(`[${invariant}${loc}] ${message}`);
+  }
+}
+
+export class MultiVerificationError extends Error {
+  constructor(public readonly errors: VerificationError[]) {
+    super(errors.map((e) => e.message).join("\n"));
+  }
+}
+
+interface ConstEntry {
+  type: ValueType;
+  intValue?: number;
+}
+
+interface FuncSig {
+  params: ParamDecl[];
+  returnType: ReturnType;
+  span?: Span;
+}
+
+interface ProgramCtx {
+  consts: Map<string, ConstEntry>;
+  typeAliases: Map<string, TypeAliasDecl>;
+  structs: Map<string, StructDecl>;
+  enums: Map<string, EnumDecl>;
+  unions: Map<string, UnionDecl>;
+  funcs: Map<string, FuncSig>;
+  resolveSize: (s: ArraySize) => number | undefined;
+  resolveType: (t: TideType) => TideType;
+  resolveValueType: (t: ValueType) => ValueType;
+  resolveReturnType: (t: ReturnType) => ReturnType;
+}
+
+interface VarEntry {
+  paramType: ParamType;
+  mutable: boolean;
+  declDepth: number;
+  provenanceDepth: number;
+}
+
+interface ExprInfo {
+  type: ReturnType;
+  provenanceDepth: number;
+  isRef: boolean;
+}
+
+class ScopeEnv {
+  private scopes: Map<string, VarEntry>[] = [new Map()];
+  private arenas = new Map<string, number>();
+  public scopeDepth = 0;
+  public loopDepth = 0;
+  public inDefer = false;
+
+  pushScope(): void {
+    this.scopeDepth++;
+    this.scopes.push(new Map());
+  }
+
+  popScope(): void {
+    this.scopes.pop();
+    this.scopeDepth--;
+  }
+
+  declare(name: string, entry: VarEntry, span?: Span): void {
+    const top = this.scopes[this.scopes.length - 1]!;
+    if (top.has(name)) {
+      throw new VerificationError("SCOPE", `Duplicate variable '${name}' in scope`, span);
+    }
+    top.set(name, entry);
+  }
+
+  lookup(name: string): VarEntry | undefined {
+    for (let i = this.scopes.length - 1; i >= 0; i--) {
+      const found = this.scopes[i]!.get(name);
+      if (found) return found;
+    }
+    return undefined;
+  }
+
+  enterArena(name: string, span?: Span): number {
+    if (this.arenas.has(name)) {
+      throw new VerificationError("SCOPE", `Duplicate active arena '${name}'`, span);
+    }
+    this.pushScope();
+    this.arenas.set(name, this.scopeDepth);
+    return this.scopeDepth;
+  }
+
+  exitArena(name: string): void {
+    this.arenas.delete(name);
+    this.popScope();
+  }
+
+  lookupArena(name: string): number | undefined {
+    return this.arenas.get(name);
+  }
+
+  registerArenaParam(name: string): void {
+    this.arenas.set(name, 1);
+  }
+}
+
+const BUILTIN_PRINT_FUNCS = new Set(["print", "println"]);
+
+// ============================================================================
+// Public Entry Point (Trusted Computing Base)
+// ============================================================================
+
+export function verifyProgramCollect(prog: Program): VerificationError[] {
+  try {
+    verifyProgram(prog);
+    return [];
+  } catch (err) {
+    if (err instanceof MultiVerificationError) return err.errors;
+    if (err instanceof VerificationError) return [err];
+    throw err;
+  }
+}
+
+export function verifyProgram(prog: Program): void {
+  const consts = new Map<string, ConstEntry>();
+  const typeAliases = new Map<string, TypeAliasDecl>();
+  const structs = new Map<string, StructDecl>();
+  const enums = new Map<string, EnumDecl>();
+  const unions = new Map<string, UnionDecl>();
+  const funcs = new Map<string, FuncSig>();
+  const typeNames = new Set<string>();
+
+  const registerTypeName = (name: string, span?: Span) => {
+    if (typeNames.has(name)) {
+      throw new VerificationError("TYPE", `Duplicate type name '${name}'`, span);
+    }
+    typeNames.add(name);
+  };
+
+  for (const a of prog.typeAliases ?? []) {
+    registerTypeName(a.name, a.span);
+    if (a.target.kind === "slice" || a.target.kind === "arena") {
+      throw new VerificationError(
+        "INV-1",
+        `Type alias '${a.name}' cannot alias '${formatType(a.target)}'`,
+        a.span
+      );
+    }
+    typeAliases.set(a.name, a);
+  }
+  for (const s of prog.structs) {
+    registerTypeName(s.name, s.span);
+    structs.set(s.name, s);
+  }
+  for (const e of prog.enums ?? []) {
+    registerTypeName(e.name, e.span);
+    enums.set(e.name, e);
+  }
+  for (const u of prog.unions ?? []) {
+    registerTypeName(u.name, u.span);
+    unions.set(u.name, u);
+  }
+
+  const resolveSize = (s: ArraySize): number | undefined => {
+    if (typeof s === "number") return s;
+    return consts.get(s)?.intValue;
+  };
+
+  // Detect cyclic type aliases
+  const resolveValueType = (t: ValueType, seen = new Set<string>()): ValueType => {
+    if (t.kind === "named") {
+      const alias = typeAliases.get(t.name);
+      if (alias) {
+        if (seen.has(t.name)) {
+          throw new VerificationError("TYPE", `Cyclic type alias '${t.name}'`, alias.span);
+        }
+        seen.add(t.name);
+        return resolveValueType(alias.target as ValueType, seen);
+      }
+      return t;
+    }
+    if (t.kind === "array") {
+      return { kind: "array", size: t.size, elem: resolveValueType(t.elem, seen) };
+    }
+    if (t.kind === "fn") {
+      return {
+        kind: "fn",
+        params: t.params.map((p) => resolveValueType(p, seen)),
+        returnType: t.returnType.kind === "void" ? t.returnType : resolveType(t.returnType),
+      };
+    }
+    return t;
+  };
+
+  const resolveType = (t: TideType): TideType => {
+    if (t.kind === "slice") {
+      return { kind: "slice", elem: resolveValueType(t.elem) };
+    }
+    if (t.kind === "arena") {
+      return t;
+    }
+    return resolveValueType(t);
+  };
+
+  const resolveReturnType = (t: ReturnType): ReturnType => {
+    if (t.kind === "void") return t;
+    return resolveType(t);
+  };
+
+  const ctx: ProgramCtx = {
+    consts,
+    typeAliases,
+    structs,
+    enums,
+    unions,
+    funcs,
+    resolveSize,
+    resolveType,
+    resolveValueType,
+    resolveReturnType,
+  };
+
+  // Validate type alias targets (cycle check + known targets)
+  for (const a of prog.typeAliases ?? []) {
+    resolveValueType(a.target as ValueType);
+  }
+
+  // 1. Validate top-level const declarations first (so array sizes can reference them)
+  for (const c of prog.consts ?? []) {
+    if (consts.has(c.name) || typeNames.has(c.name)) {
+      throw new VerificationError("SCOPE", `Duplicate constant name '${c.name}'`, c.span);
+    }
+    if (c.type.kind === "slice" || c.type.kind === "arena") {
+      throw new VerificationError(
+        "INV-1",
+        `Constant '${c.name}' cannot have type '${formatType(c.type)}'`,
+        c.span
+      );
+    }
+    validateValueType(c.type, ctx, c.span);
+    const resolvedConstType = ctx.resolveValueType(c.type);
+    const emptyEnv = new ScopeEnv();
+    const valInfo = inferExpr(c.value, emptyEnv, ctx, resolvedConstType);
+    if (!typesEqual(ctx.resolveReturnType(valInfo.type), resolvedConstType, ctx.resolveSize)) {
+      throw new VerificationError(
+        "TYPE",
+        `Constant '${c.name}' declared as '${formatType(c.type)}' but initialized with '${formatType(valInfo.type)}'`,
+        c.span
+      );
+    }
+    const intValue = isIntType(resolvedConstType) ? evalConstInt(c.value, consts) : undefined;
+    consts.set(c.name, { type: resolvedConstType, intValue });
+  }
+
+  // Validate type alias targets after consts are known (in case alias targets [CONST]T)
+  for (const a of prog.typeAliases ?? []) {
+    validateValueType(a.target as ValueType, ctx, a.span);
+  }
+
+  // 2. Validate structs
+  for (const s of prog.structs) {
+    const seenFields = new Set<string>();
+    for (const f of s.fields) {
+      if (seenFields.has(f.name)) {
+        throw new VerificationError(
+          "TYPE",
+          `Duplicate field '${f.name}' in struct '${s.name}'`,
+          f.span
+        );
+      }
+      seenFields.add(f.name);
+      if (f.type.kind === "slice" || f.type.kind === "arena") {
+        throw new VerificationError(
+          "INV-1",
+          `Struct '${s.name}' field '${f.name}' cannot have type '${formatType(f.type)}'`,
+          f.span
+        );
+      }
+      validateValueType(f.type, ctx, f.span);
+    }
+  }
+
+  // 3. Validate enums
+  for (const e of prog.enums ?? []) {
+    if (e.variants.length === 0) {
+      throw new VerificationError("TYPE", `Enum '${e.name}' must have at least one variant`, e.span);
+    }
+    const seen = new Set<string>();
+    for (const v of e.variants) {
+      if (seen.has(v.name)) {
+        throw new VerificationError(
+          "TYPE",
+          `Duplicate variant '${v.name}' in enum '${e.name}'`,
+          v.span
+        );
+      }
+      seen.add(v.name);
+    }
+  }
+
+  // 4. Validate unions
+  for (const u of prog.unions ?? []) {
+    if (u.variants.length === 0) {
+      throw new VerificationError("TYPE", `Union '${u.name}' must have at least one variant`, u.span);
+    }
+    const seen = new Set<string>();
+    for (const v of u.variants) {
+      if (seen.has(v.name)) {
+        throw new VerificationError(
+          "TYPE",
+          `Duplicate variant '${v.name}' in union '${u.name}'`,
+          v.span
+        );
+      }
+      seen.add(v.name);
+      if (v.payload) {
+        if (v.payload.kind === "slice" || v.payload.kind === "arena") {
+          throw new VerificationError(
+            "INV-1",
+            `Union '${u.name}' variant '${v.name}' cannot hold type '${formatType(v.payload)}'`,
+            v.span
+          );
+        }
+        validateValueType(v.payload, ctx, v.span);
+      }
+    }
+  }
+
+  // 5. Check for cyclic value types (infinite size)
+  checkTypeCycles(ctx);
+
+  // 6. Register and validate extern + regular function signatures
+  const registerFunc = (name: string, sig: FuncSig) => {
+    if (BUILTIN_PRINT_FUNCS.has(name)) {
+      throw new VerificationError("TYPE", `Cannot redefine built-in '${name}'`, sig.span);
+    }
+    if (funcs.has(name)) {
+      throw new VerificationError("TYPE", `Duplicate function '${name}'`, sig.span);
+    }
+    if (sig.returnType.kind === "slice" || sig.returnType.kind === "arena") {
+      throw new VerificationError(
+        "INV-1",
+        `Function '${name}' cannot return type '${formatType(sig.returnType)}'`,
+        sig.span
+      );
+    }
+    if (sig.returnType.kind !== "void") {
+      validateValueType(sig.returnType, ctx, sig.span);
+    }
+    const seenParams = new Set<string>();
+    for (const p of sig.params) {
+      if (seenParams.has(p.name)) {
+        throw new VerificationError(
+          "TYPE",
+          `Duplicate parameter '${p.name}' in function '${name}'`,
+          p.span
+        );
+      }
+      seenParams.add(p.name);
+      if (p.type.type.kind === "arena" && (p.type.kind !== "ref" || !p.type.mut)) {
+        throw new VerificationError(
+          "INV-1",
+          `Arena parameter '${p.name}' must be passed as '&mut Arena'`,
+          p.span
+        );
+      }
+      validateTideType(p.type.type, ctx, p.span);
+    }
+    funcs.set(name, sig);
+  };
+
+  for (const ex of prog.externs ?? []) {
+    registerFunc(ex.name, { params: ex.params, returnType: ex.returnType, span: ex.span });
+  }
+  for (const fn of prog.functions) {
+    registerFunc(fn.name, { params: fn.params, returnType: fn.returnType, span: fn.span });
+  }
+
+  // 7. Verify function bodies (collecting all diagnostics across functions & statements)
+  const errors: VerificationError[] = [];
+  for (const fn of prog.functions) {
+    verifyFunction(fn, ctx, errors);
+  }
+  if (errors.length === 1) {
+    throw errors[0]!;
+  }
+  if (errors.length > 1) {
+    throw new MultiVerificationError(errors);
+  }
+}
+
+function evalConstInt(expr: Expr, consts: Map<string, ConstEntry>): number | undefined {
+  switch (expr.kind) {
+    case "int":
+      return expr.value;
+    case "var":
+      return consts.get(expr.name)?.intValue;
+    case "unary": {
+      const v = evalConstInt(expr.operand, consts);
+      if (v === undefined) return undefined;
+      if (expr.op === "-") return -v;
+      if (expr.op === "~") return ~v;
+      return undefined;
+    }
+    case "binary": {
+      const l = evalConstInt(expr.left, consts);
+      const r = evalConstInt(expr.right, consts);
+      if (l === undefined || r === undefined) return undefined;
+      switch (expr.op) {
+        case "+": return l + r;
+        case "-": return l - r;
+        case "*": return l * r;
+        case "/": return r !== 0 ? Math.trunc(l / r) : undefined;
+        case "%": return r !== 0 ? l % r : undefined;
+        case "<<": return l << r;
+        case ">>": return l >> r;
+        case "&": return l & r;
+        case "|": return l | r;
+        case "^": return l ^ r;
+        default: return undefined;
+      }
+    }
+    default:
+      return undefined;
+  }
+}
+
+function checkTypeCycles(ctx: ProgramCtx): void {
+  const state = new Map<string, "visiting" | "done">();
+
+  const visitType = (t: TideType, span?: Span): void => {
+    if (t.kind === "named") {
+      dfs(t.name, span);
+    } else if (t.kind === "array") {
+      visitType(t.elem, span);
+    }
+  };
+
+  const dfs = (name: string, span?: Span): void => {
+    const st = state.get(name);
+    if (st === "visiting") {
+      throw new VerificationError("TYPE", `Recursive value type '${name}' has infinite size`, span);
+    }
+    if (st === "done") return;
+    state.set(name, "visiting");
+
+    const s = ctx.structs.get(name);
+    if (s) {
+      for (const f of s.fields) visitType(f.type, f.span);
+    }
+    const u = ctx.unions.get(name);
+    if (u) {
+      for (const v of u.variants) {
+        if (v.payload) visitType(v.payload, v.span);
+      }
+    }
+    state.set(name, "done");
+  };
+
+  for (const [name, s] of ctx.structs) dfs(name, s.span);
+  for (const [name, u] of ctx.unions) dfs(name, u.span);
+}
+
+function validateValueType(t: ValueType, ctx: ProgramCtx, span?: Span): void {
+  if (t.kind === "named") {
+    if (
+      !ctx.structs.has(t.name) &&
+      !ctx.enums.has(t.name) &&
+      !ctx.unions.has(t.name) &&
+      !ctx.typeAliases.has(t.name)
+    ) {
+      throw new VerificationError("TYPE", `Unknown type '${t.name}'`, span);
+    }
+  } else if (t.kind === "array") {
+    const resolved = ctx.resolveSize(t.size);
+    if (resolved === undefined || !Number.isInteger(resolved) || resolved <= 0) {
+      throw new VerificationError(
+        "TYPE",
+        `Array size '${t.size}' must be a positive integer constant`,
+        span
+      );
+    }
+    validateValueType(t.elem, ctx, span);
+  } else if (t.kind === "fn") {
+    for (const p of t.params) validateValueType(p, ctx, span);
+    if (t.returnType.kind === "slice" || t.returnType.kind === "arena") {
+      throw new VerificationError(
+        "INV-1",
+        `Function pointer cannot return '${formatType(t.returnType)}'`,
+        span
+      );
+    }
+    if (t.returnType.kind !== "void") {
+      validateValueType(t.returnType, ctx, span);
+    }
+  }
+}
+
+function validateTideType(t: TideType, ctx: ProgramCtx, span?: Span): void {
+  if (t.kind === "slice") {
+    validateValueType(t.elem, ctx, span);
+  } else if (t.kind === "arena") {
+    return;
+  } else {
+    validateValueType(t, ctx, span);
+  }
+}
+
+// ============================================================================
+// Function & Statement Verification
+// ============================================================================
+
+function verifyFunction(
+  fn: FuncDecl,
+  ctx: ProgramCtx,
+  errors: VerificationError[]
+): void {
+  const env = new ScopeEnv();
+
+  // Parameters live at scopeDepth 0
+  for (const p of fn.params) {
+    const isMut = p.type.kind === "ref" ? p.type.mut : false;
+    const resolvedParam: ParamType =
+      p.type.kind === "ref"
+        ? { kind: "ref", mut: p.type.mut, type: ctx.resolveType(p.type.type) }
+        : { kind: "value", type: ctx.resolveType(p.type.type) };
+    env.declare(
+      p.name,
+      {
+        paramType: resolvedParam,
+        mutable: isMut,
+        declDepth: 0,
+        provenanceDepth: 0,
+      },
+      p.span
+    );
+    if (resolvedParam.type.kind === "arena") {
+      // Arena param has provenance depth 1 (> param declDepth 0) so slices cannot escape into &mut T[] params
+      env.registerArenaParam(p.name);
+    }
+  }
+
+  // Function body lives at scopeDepth 1
+  env.pushScope();
+  const alwaysReturns = verifyBlock(fn.body, fn, env, ctx, errors);
+  env.popScope();
+
+  if (fn.returnType.kind !== "void" && !alwaysReturns) {
+    errors.push(
+      new VerificationError(
+        "INV-5",
+        `Function '${fn.name}' must return a value of type '${formatType(fn.returnType)}' on all paths`,
+        fn.span
+      )
+    );
+  }
+}
+
+function verifyBlock(
+  stmts: Stmt[],
+  fn: FuncDecl,
+  env: ScopeEnv,
+  ctx: ProgramCtx,
+  errors?: VerificationError[]
+): boolean {
+  let returned = false;
+  for (const stmt of stmts) {
+    if (errors) {
+      try {
+        if (verifyStmt(stmt, fn, env, ctx)) {
+          returned = true;
+        }
+      } catch (err) {
+        if (err instanceof VerificationError) {
+          errors.push(err);
+          // Prevent cascading "Undefined variable" errors when a var initializer fails
+          if (stmt.kind === "var" && !env.lookup(stmt.name) && stmt.type) {
+            env.declare(stmt.name, {
+              paramType: { kind: "value", type: ctx.resolveType(stmt.type) },
+              mutable: stmt.mutable,
+              declDepth: env.scopeDepth,
+              provenanceDepth: 0,
+            });
+          }
+        } else {
+          throw err;
+        }
+      }
+    } else {
+      if (verifyStmt(stmt, fn, env, ctx)) {
+        returned = true;
+      }
+    }
+  }
+  return returned;
+}
+
+function verifyStmt(
+  stmt: Stmt,
+  fn: FuncDecl,
+  env: ScopeEnv,
+  ctx: ProgramCtx
+): boolean {
+  switch (stmt.kind) {
+    case "var": {
+      let resolvedVarType: TideType;
+      let initInfo: ExprInfo;
+      if (stmt.type) {
+        if (stmt.type.kind === "arena") {
+          throw new VerificationError(
+            "INV-1",
+            `Cannot store 'Arena' in a variable; use 'arena name { ... }' or '&mut Arena' parameter`,
+            stmt.span
+          );
+        }
+        validateTideType(stmt.type, ctx, stmt.span);
+        resolvedVarType = ctx.resolveType(stmt.type);
+        initInfo = inferExpr(stmt.init, env, ctx, resolvedVarType);
+        if (initInfo.isRef) {
+          throw new VerificationError(
+            "INV-1",
+            `Cannot copy borrowed reference into variable '${stmt.name}'`,
+            stmt.span
+          );
+        }
+        if (!typesEqual(ctx.resolveReturnType(initInfo.type), resolvedVarType, ctx.resolveSize)) {
+          throw new VerificationError(
+            "TYPE",
+            `Variable '${stmt.name}' declared as '${formatType(stmt.type)}' but initialized with '${formatType(initInfo.type)}'`,
+            stmt.span
+          );
+        }
+      } else {
+        // Type inference from initializer
+        initInfo = inferExpr(stmt.init, env, ctx);
+        if (initInfo.isRef) {
+          throw new VerificationError(
+            "INV-1",
+            `Cannot copy borrowed reference into variable '${stmt.name}'`,
+            stmt.span
+          );
+        }
+        if (initInfo.type.kind === "void" || initInfo.type.kind === "arena") {
+          throw new VerificationError(
+            "TYPE",
+            `Cannot infer variable '${stmt.name}' type from '${formatType(initInfo.type)}'`,
+            stmt.span
+          );
+        }
+        resolvedVarType = ctx.resolveType(initInfo.type);
+      }
+      if (env.scopeDepth < initInfo.provenanceDepth) {
+        throw new VerificationError(
+          "INV-4",
+          `Slice from inner scope (depth ${initInfo.provenanceDepth}) cannot initialize variable '${stmt.name}' at depth ${env.scopeDepth}`,
+          stmt.span
+        );
+      }
+      env.declare(
+        stmt.name,
+        {
+          paramType: { kind: "value", type: resolvedVarType },
+          mutable: stmt.mutable,
+          declDepth: env.scopeDepth,
+          provenanceDepth: initInfo.provenanceDepth,
+        },
+        stmt.span
+      );
+      return false;
+    }
+
+    case "assign": {
+      const rootName = lvalueRootName(stmt.target);
+      const rootEntry = env.lookup(rootName);
+      if (!rootEntry) {
+        if (ctx.consts.has(rootName)) {
+          throw new VerificationError(
+            "INV-2",
+            `Cannot assign to immutable constant '${rootName}'`,
+            stmt.span
+          );
+        }
+        throw new VerificationError("SCOPE", `Undefined variable '${rootName}'`, stmt.span);
+      }
+      // INV-2: Immutability by default
+      if (!rootEntry.mutable) {
+        throw new VerificationError(
+          "INV-2",
+          `Cannot mutate immutable binding '${rootName}'`,
+          stmt.span
+        );
+      }
+
+      const targetType = resolveLValueType(stmt.target, env, ctx);
+      const valInfo = inferExpr(stmt.value, env, ctx, targetType);
+      if (valInfo.isRef) {
+        throw new VerificationError(
+          "INV-1",
+          `Cannot assign borrowed reference directly to '${rootName}'`,
+          stmt.span
+        );
+      }
+
+      const op = stmt.op ?? "=";
+      if (op !== "=") {
+        const isIntOnlyOp =
+          op === "%=" || op === "&=" || op === "|=" || op === "^=" || op === "<<=" || op === ">>=";
+        if (isIntOnlyOp && !isIntType(targetType)) {
+          throw new VerificationError(
+            "TYPE",
+            `Compound assignment '${op}' requires integer target, got '${formatType(targetType)}'`,
+            stmt.span
+          );
+        }
+        if (!isIntOnlyOp && !isNumericType(targetType)) {
+          throw new VerificationError(
+            "TYPE",
+            `Compound assignment '${op}' requires numeric target, got '${formatType(targetType)}'`,
+            stmt.span
+          );
+        }
+      }
+      if (!typesEqual(targetType, valInfo.type, ctx.resolveSize)) {
+        throw new VerificationError(
+          "TYPE",
+          `Type mismatch in assignment: expected '${formatType(targetType)}', got '${formatType(valInfo.type)}'`,
+          stmt.span
+        );
+      }
+
+      // INV-4: No dangling arena or stack-view memory when assigning slices
+      if (stmt.target.kind === "var" && targetType.kind === "slice") {
+        if (rootEntry.declDepth < valInfo.provenanceDepth) {
+          throw new VerificationError(
+            "INV-4",
+            `Dangling slice: cannot assign slice from depth ${valInfo.provenanceDepth} to '${rootName}' declared at depth ${rootEntry.declDepth}`,
+            stmt.span
+          );
+        }
+        rootEntry.provenanceDepth = Math.max(
+          rootEntry.provenanceDepth,
+          valInfo.provenanceDepth
+        );
+      }
+
+      return false;
+    }
+
+    case "if": {
+      const condInfo = inferExpr(stmt.cond, env, ctx, { kind: "prim", name: "bool" });
+      if (condInfo.isRef || !typesEqual(condInfo.type, { kind: "prim", name: "bool" })) {
+        throw new VerificationError(
+          "TYPE",
+          `Condition in 'if' must be 'bool', got '${formatType(condInfo.type)}'`,
+          stmt.span
+        );
+      }
+      env.pushScope();
+      const thenRet = verifyBlock(stmt.thenBranch, fn, env, ctx);
+      env.popScope();
+
+      let elseRet = false;
+      if (stmt.elseBranch) {
+        env.pushScope();
+        elseRet = verifyBlock(stmt.elseBranch, fn, env, ctx);
+        env.popScope();
+      }
+      return thenRet && elseRet;
+    }
+
+    case "while": {
+      const condInfo = inferExpr(stmt.cond, env, ctx, { kind: "prim", name: "bool" });
+      if (condInfo.isRef || !typesEqual(condInfo.type, { kind: "prim", name: "bool" })) {
+        throw new VerificationError(
+          "TYPE",
+          `Condition in 'while' must be 'bool', got '${formatType(condInfo.type)}'`,
+          stmt.span
+        );
+      }
+      env.pushScope();
+      env.loopDepth++;
+      verifyBlock(stmt.body, fn, env, ctx);
+      env.loopDepth--;
+      env.popScope();
+      return false;
+    }
+
+    case "for": {
+      env.pushScope();
+      verifyStmt(stmt.init, fn, env, ctx);
+      const condInfo = inferExpr(stmt.cond, env, ctx, { kind: "prim", name: "bool" });
+      if (condInfo.isRef || !typesEqual(condInfo.type, { kind: "prim", name: "bool" })) {
+        throw new VerificationError(
+          "TYPE",
+          `Condition in 'for' must be 'bool', got '${formatType(condInfo.type)}'`,
+          stmt.span
+        );
+      }
+      verifyStmt(stmt.step, fn, env, ctx);
+      env.loopDepth++;
+      verifyBlock(stmt.body, fn, env, ctx);
+      env.loopDepth--;
+      env.popScope();
+      return false;
+    }
+
+    case "match": {
+      return verifyMatchStmt(stmt, fn, env, ctx);
+    }
+
+    case "arena": {
+      if (stmt.sizeBytes !== undefined && stmt.sizeBytes <= 0) {
+        throw new VerificationError(
+          "TYPE",
+          `Arena '${stmt.name}' size must be positive`,
+          stmt.span
+        );
+      }
+      env.enterArena(stmt.name, stmt.span);
+      const bodyReturns = verifyBlock(stmt.body, fn, env, ctx);
+      env.exitArena(stmt.name);
+      return bodyReturns;
+    }
+
+    case "defer": {
+      const prevDefer = env.inDefer;
+      env.inDefer = true;
+      env.pushScope();
+      verifyBlock(stmt.body, fn, env, ctx);
+      env.popScope();
+      env.inDefer = prevDefer;
+      return false;
+    }
+
+    case "break":
+    case "continue": {
+      if (env.inDefer) {
+        throw new VerificationError(
+          "INV-5",
+          `'${stmt.kind}' is forbidden inside a 'defer' block`,
+          stmt.span
+        );
+      }
+      if (env.loopDepth === 0) {
+        throw new VerificationError(
+          "INV-5",
+          `'${stmt.kind}' is only allowed inside a 'while' or 'for' loop`,
+          stmt.span
+        );
+      }
+      return false;
+    }
+
+    case "return": {
+      if (env.inDefer) {
+        throw new VerificationError(
+          "INV-5",
+          `'return' is forbidden inside a 'defer' block`,
+          stmt.span
+        );
+      }
+      const resolvedRetType = ctx.resolveReturnType(fn.returnType);
+      if (stmt.value) {
+        if (resolvedRetType.kind === "void") {
+          throw new VerificationError(
+            "TYPE",
+            `Void function '${fn.name}' cannot return a value`,
+            stmt.span
+          );
+        }
+        const retInfo = inferExpr(stmt.value, env, ctx, resolvedRetType);
+        if (retInfo.isRef) {
+          throw new VerificationError(
+            "INV-1",
+            `Cannot return borrowed reference from '${fn.name}'`,
+            stmt.span
+          );
+        }
+        if (!typesEqual(ctx.resolveReturnType(retInfo.type), resolvedRetType, ctx.resolveSize)) {
+          throw new VerificationError(
+            "TYPE",
+            `Return type mismatch in '${fn.name}': expected '${formatType(fn.returnType)}', got '${formatType(retInfo.type)}'`,
+            stmt.span
+          );
+        }
+      } else if (resolvedRetType.kind !== "void") {
+        throw new VerificationError(
+          "TYPE",
+          `Missing return value in '${fn.name}' (expected '${formatType(fn.returnType)}')`,
+          stmt.span
+        );
+      }
+      return true;
+    }
+
+    case "expr": {
+      inferExpr(stmt.expr, env, ctx);
+      return false;
+    }
+  }
+}
+
+function verifyMatchStmt(
+  stmt: Extract<Stmt, { kind: "match" }>,
+  fn: FuncDecl,
+  env: ScopeEnv,
+  ctx: ProgramCtx
+): boolean {
+  const subjInfo = inferExpr(stmt.subject, env, ctx);
+  const subjType = ctx.resolveReturnType(subjInfo.type);
+
+  // Primitive match (i32, u8, int, string, bool, etc.)
+  if (subjType.kind === "prim") {
+    const seenKeys = new Set<string>();
+    let hasDefault = false;
+    let allReturn = stmt.arms.length > 0;
+
+    for (const arm of stmt.arms) {
+      if (arm.kind === "default") {
+        if (hasDefault) {
+          throw new VerificationError("INV-5", "Duplicate 'default' arm in match", arm.span);
+        }
+        hasDefault = true;
+        env.pushScope();
+        const r = verifyBlock(arm.body, fn, env, ctx);
+        env.popScope();
+        if (!r) allReturn = false;
+        continue;
+      }
+
+      if (!arm.literal) {
+        throw new VerificationError(
+          "TYPE",
+          `Expected literal case in match on primitive '${formatType(subjType)}'`,
+          arm.span
+        );
+      }
+
+      const lit = arm.literal;
+      const matchesType =
+        (lit.kind === "int" && isIntType(subjType)) ||
+        (lit.kind === "char" && subjType.name === "u8") ||
+        (lit.kind === "string" && subjType.name === "string") ||
+        (lit.kind === "bool" && subjType.name === "bool");
+      if (!matchesType) {
+        throw new VerificationError(
+          "TYPE",
+          `Match case literal '${lit.kind}' does not match subject type '${formatType(subjType)}'`,
+          arm.span
+        );
+      }
+
+      const key = `${lit.kind}:${String(lit.value)}`;
+      if (seenKeys.has(key)) {
+        throw new VerificationError("INV-5", `Duplicate match case '${lit.value}'`, arm.span);
+      }
+      seenKeys.add(key);
+
+      env.pushScope();
+      const r = verifyBlock(arm.body, fn, env, ctx);
+      env.popScope();
+      if (!r) allReturn = false;
+    }
+
+    // INV-5: Exhaustiveness for primitives
+    const boolComplete =
+      subjType.name === "bool" && seenKeys.has("bool:true") && seenKeys.has("bool:false");
+    if (!hasDefault && !boolComplete) {
+      throw new VerificationError(
+        "INV-5",
+        `Non-exhaustive match on '${formatType(subjType)}': add a 'default' arm`,
+        stmt.span
+      );
+    }
+
+    return allReturn;
+  }
+
+  if (subjType.kind !== "named") {
+    throw new VerificationError(
+      "TYPE",
+      `'match' subject must be a union, enum, or primitive type, got '${formatType(subjType)}'`,
+      stmt.span
+    );
+  }
+
+  const unionDecl = ctx.unions.get(subjType.name);
+  const enumDecl = ctx.enums.get(subjType.name);
+  if (!unionDecl && !enumDecl) {
+    throw new VerificationError(
+      "TYPE",
+      `'match' subject '${subjType.name}' is not a union, enum, or primitive`,
+      stmt.span
+    );
+  }
+
+  const covered = new Set<string>();
+  let hasDefault = false;
+  let allReturn = stmt.arms.length > 0;
+
+  for (const arm of stmt.arms) {
+    if (arm.kind === "default") {
+      if (hasDefault) {
+        throw new VerificationError("INV-5", "Duplicate 'default' arm in match", arm.span);
+      }
+      hasDefault = true;
+      env.pushScope();
+      const r = verifyBlock(arm.body, fn, env, ctx);
+      env.popScope();
+      if (!r) allReturn = false;
+      continue;
+    }
+
+    const vName = arm.variant!;
+    if (covered.has(vName)) {
+      throw new VerificationError("INV-5", `Duplicate match arm for variant '${vName}'`, arm.span);
+    }
+
+    if (unionDecl) {
+      const variant = unionDecl.variants.find((v) => v.name === vName);
+      if (!variant) {
+        throw new VerificationError(
+          "TYPE",
+          `Union '${unionDecl.name}' has no variant '${vName}'`,
+          arm.span
+        );
+      }
+      covered.add(vName);
+      env.pushScope();
+      if (arm.binding) {
+        if (!variant.payload) {
+          throw new VerificationError(
+            "TYPE",
+            `Unit variant '${unionDecl.name}.${vName}' has no payload to bind`,
+            arm.span
+          );
+        }
+        env.declare(
+          arm.binding,
+          {
+            paramType: { kind: "value", type: ctx.resolveType(variant.payload) },
+            mutable: false, // INV-2: match bindings are immutable
+            declDepth: env.scopeDepth,
+            provenanceDepth: 0,
+          },
+          arm.span
+        );
+      }
+      const r = verifyBlock(arm.body, fn, env, ctx);
+      env.popScope();
+      if (!r) allReturn = false;
+    } else if (enumDecl) {
+      const variant = enumDecl.variants.find((v) => v.name === vName);
+      if (!variant) {
+        throw new VerificationError(
+          "TYPE",
+          `Enum '${enumDecl.name}' has no variant '${vName}'`,
+          arm.span
+        );
+      }
+      if (arm.binding) {
+        throw new VerificationError(
+          "TYPE",
+          `Enum variant '${enumDecl.name}.${vName}' cannot have a payload binding`,
+          arm.span
+        );
+      }
+      covered.add(vName);
+      env.pushScope();
+      const r = verifyBlock(arm.body, fn, env, ctx);
+      env.popScope();
+      if (!r) allReturn = false;
+    }
+  }
+
+  // INV-5: Exhaustiveness check
+  if (!hasDefault) {
+    const allVariants = unionDecl
+      ? unionDecl.variants.map((v) => v.name)
+      : enumDecl!.variants.map((v) => v.name);
+    const missing = allVariants.filter((v) => !covered.has(v));
+    if (missing.length > 0) {
+      throw new VerificationError(
+        "INV-5",
+        `Non-exhaustive match on '${subjInfo.type.name}': missing case(s) ${missing.map((m) => `'${m}'`).join(", ")}`,
+        stmt.span
+      );
+    }
+  }
+
+  return allReturn;
+}
+
+function resolveLValueType(
+  lv: LValue,
+  env: ScopeEnv,
+  ctx: ProgramCtx
+): TideType {
+  switch (lv.kind) {
+    case "var": {
+      const entry = env.lookup(lv.name);
+      if (!entry) {
+        throw new VerificationError("SCOPE", `Undefined variable '${lv.name}'`, lv.span);
+      }
+      return entry.paramType.type;
+    }
+    case "field": {
+      const baseType = resolveLValueType(lv.target, env, ctx);
+      if ((baseType.kind === "slice" || baseType.kind === "array") && lv.field === "len") {
+        throw new VerificationError(
+          "INV-2",
+          `Cannot assign to immutable length '.len'`,
+          lv.span
+        );
+      }
+      if (baseType.kind !== "named" || !ctx.structs.has(baseType.name)) {
+        throw new VerificationError(
+          "TYPE",
+          `Cannot access field '${lv.field}' on non-struct type '${formatType(baseType)}'`,
+          lv.span
+        );
+      }
+      const s = ctx.structs.get(baseType.name)!;
+      const field = s.fields.find((f) => f.name === lv.field);
+      if (!field) {
+        throw new VerificationError(
+          "TYPE",
+          `Struct '${s.name}' has no field '${lv.field}'`,
+          lv.span
+        );
+      }
+      return ctx.resolveType(field.type);
+    }
+    case "index": {
+      const baseType = resolveLValueType(lv.target, env, ctx);
+      if (baseType.kind !== "slice" && baseType.kind !== "array") {
+        throw new VerificationError(
+          "TYPE",
+          `Cannot index non-slice/non-array type '${formatType(baseType)}'`,
+          lv.span
+        );
+      }
+      const idxInfo = inferExpr(lv.index, env, ctx, { kind: "prim", name: "i32" });
+      if (idxInfo.isRef || !isIntType(idxInfo.type)) {
+        throw new VerificationError(
+          "TYPE",
+          `Index must be an integer type, got '${formatType(idxInfo.type)}'`,
+          lv.span
+        );
+      }
+      return baseType.elem;
+    }
+  }
+}
+
+// ============================================================================
+// Expression Type & Borrow Checking
+// ============================================================================
+
+function inferExpr(
+  expr: Expr,
+  env: ScopeEnv,
+  ctx: ProgramCtx,
+  expected?: TideType
+): ExprInfo {
+  switch (expr.kind) {
+    case "int": {
+      if (expected && isIntType(expected)) {
+        return { type: expected, provenanceDepth: 0, isRef: false };
+      }
+      return { type: { kind: "prim", name: "i32" }, provenanceDepth: 0, isRef: false };
+    }
+
+    case "float": {
+      if (expected && isFloatType(expected)) {
+        return { type: expected, provenanceDepth: 0, isRef: false };
+      }
+      return { type: { kind: "prim", name: "f64" }, provenanceDepth: 0, isRef: false };
+    }
+
+    case "char":
+      return { type: { kind: "prim", name: "u8" }, provenanceDepth: 0, isRef: false };
+
+    case "string":
+      return { type: { kind: "prim", name: "string" }, provenanceDepth: 0, isRef: false };
+
+    case "bool":
+      return { type: { kind: "prim", name: "bool" }, provenanceDepth: 0, isRef: false };
+
+    case "var": {
+      const entry = env.lookup(expr.name);
+      if (entry) {
+        return {
+          type: entry.paramType.type,
+          provenanceDepth: entry.provenanceDepth,
+          isRef: entry.paramType.kind === "ref",
+        };
+      }
+      const constEntry = ctx.consts.get(expr.name);
+      if (constEntry) {
+        return {
+          type: constEntry.type,
+          provenanceDepth: 0,
+          isRef: false,
+        };
+      }
+      // Pure function reference -> fn(T1, T2): R
+      const fnSig = ctx.funcs.get(expr.name);
+      if (fnSig) {
+        const valueParams: ValueType[] = [];
+        for (const p of fnSig.params) {
+          if (p.type.kind !== "value" || p.type.type.kind === "slice" || p.type.type.kind === "arena") {
+            throw new VerificationError(
+              "TYPE",
+              `Function '${expr.name}' cannot be used as a function pointer because parameter '${p.name}' is not a plain value type`,
+              expr.span
+            );
+          }
+          valueParams.push(ctx.resolveValueType(p.type.type));
+        }
+        return {
+          type: {
+            kind: "fn",
+            params: valueParams,
+            returnType: ctx.resolveReturnType(fnSig.returnType),
+          },
+          provenanceDepth: 0,
+          isRef: false,
+        };
+      }
+      throw new VerificationError("SCOPE", `Undefined variable '${expr.name}'`, expr.span);
+    }
+
+    case "borrow":
+      throw new VerificationError(
+        "INV-1",
+        `Borrow expression '${expr.mut ? "&mut " : "&"}${lvalueRootName(expr.target)}' is only allowed as a direct function call argument`,
+        expr.span
+      );
+
+    case "unary": {
+      const opInfo = inferExpr(expr.operand, env, ctx, expected);
+      if (opInfo.isRef) {
+        throw new VerificationError(
+          "INV-1",
+          "Cannot apply unary operator directly to borrowed reference",
+          expr.span
+        );
+      }
+      if (expr.op === "-") {
+        if (!isNumericType(opInfo.type)) {
+          throw new VerificationError(
+            "TYPE",
+            `Unary '-' requires numeric type, got '${formatType(opInfo.type)}'`,
+            expr.span
+          );
+        }
+        return { type: opInfo.type, provenanceDepth: 0, isRef: false };
+      } else if (expr.op === "~") {
+        if (!isIntType(opInfo.type)) {
+          throw new VerificationError(
+            "TYPE",
+            `Bitwise '~' requires integer type, got '${formatType(opInfo.type)}'`,
+            expr.span
+          );
+        }
+        return { type: opInfo.type, provenanceDepth: 0, isRef: false };
+      } else {
+        if (!typesEqual(opInfo.type, { kind: "prim", name: "bool" })) {
+          throw new VerificationError(
+            "TYPE",
+            `Unary '!' requires 'bool', got '${formatType(opInfo.type)}'`,
+            expr.span
+          );
+        }
+        return { type: { kind: "prim", name: "bool" }, provenanceDepth: 0, isRef: false };
+      }
+    }
+
+    case "binary": {
+      const isCmp =
+        expr.op === "==" ||
+        expr.op === "!=" ||
+        expr.op === "<" ||
+        expr.op === "<=" ||
+        expr.op === ">" ||
+        expr.op === ">=";
+      const isLogic = expr.op === "&&" || expr.op === "||";
+      const operandExpected = isCmp || isLogic ? undefined : expected;
+
+      const left = inferExpr(expr.left, env, ctx, operandExpected);
+      const rightHint =
+        left.type.kind !== "void" && !isLogic ? left.type : operandExpected;
+      const right = inferExpr(expr.right, env, ctx, rightHint);
+
+      if (left.isRef || right.isRef) {
+        throw new VerificationError(
+          "INV-1",
+          "Cannot apply binary operator directly to borrowed reference",
+          expr.span
+        );
+      }
+
+      switch (expr.op) {
+        case "+":
+        case "-":
+        case "*":
+        case "/": {
+          if (!isNumericType(left.type) || !typesEqual(left.type, right.type)) {
+            throw new VerificationError(
+              "TYPE",
+              `Operator '${expr.op}' requires matching numeric types, got '${formatType(left.type)}' and '${formatType(right.type)}'`,
+              expr.span
+            );
+          }
+          return { type: left.type, provenanceDepth: 0, isRef: false };
+        }
+        case "%":
+        case "&":
+        case "|":
+        case "^":
+        case "<<":
+        case ">>": {
+          if (!isIntType(left.type) || !typesEqual(left.type, right.type)) {
+            throw new VerificationError(
+              "TYPE",
+              `Operator '${expr.op}' requires matching integer types, got '${formatType(left.type)}' and '${formatType(right.type)}'`,
+              expr.span
+            );
+          }
+          return { type: left.type, provenanceDepth: 0, isRef: false };
+        }
+        case "<":
+        case "<=":
+        case ">":
+        case ">=": {
+          if (!isNumericType(left.type) || !typesEqual(left.type, right.type)) {
+            throw new VerificationError(
+              "TYPE",
+              `Operator '${expr.op}' requires matching numeric types, got '${formatType(left.type)}' and '${formatType(right.type)}'`,
+              expr.span
+            );
+          }
+          return { type: { kind: "prim", name: "bool" }, provenanceDepth: 0, isRef: false };
+        }
+        case "==":
+        case "!=": {
+          const leftIsEnum = left.type.kind === "named" && ctx.enums.has(left.type.name);
+          if (
+            (left.type.kind !== "prim" && !leftIsEnum) ||
+            !typesEqual(left.type, right.type)
+          ) {
+            throw new VerificationError(
+              "TYPE",
+              `Operator '${expr.op}' requires matching primitive or enum types, got '${formatType(left.type)}' and '${formatType(right.type)}'`,
+              expr.span
+            );
+          }
+          return { type: { kind: "prim", name: "bool" }, provenanceDepth: 0, isRef: false };
+        }
+        case "&&":
+        case "||": {
+          const boolT: TideType = { kind: "prim", name: "bool" };
+          if (!typesEqual(left.type, boolT) || !typesEqual(right.type, boolT)) {
+            throw new VerificationError(
+              "TYPE",
+              `Operator '${expr.op}' requires 'bool' operands`,
+              expr.span
+            );
+          }
+          return { type: boolT, provenanceDepth: 0, isRef: false };
+        }
+      }
+    }
+
+    case "cast": {
+      validateValueType(expr.targetType, ctx, expr.span);
+      const resolvedTarget = ctx.resolveValueType(expr.targetType);
+      const srcInfo = inferExpr(expr.expr, env, ctx);
+      if (srcInfo.isRef) {
+        throw new VerificationError("INV-1", "Cannot cast a borrowed reference", expr.span);
+      }
+      const resolvedSrc = ctx.resolveReturnType(srcInfo.type);
+      const srcIsEnum = resolvedSrc.kind === "named" && ctx.enums.has(resolvedSrc.name);
+      const dstIsEnum = resolvedTarget.kind === "named" && ctx.enums.has(resolvedTarget.name);
+      const valid =
+        typesEqual(resolvedSrc, resolvedTarget, ctx.resolveSize) ||
+        (isNumericType(resolvedSrc) && isNumericType(resolvedTarget)) ||
+        (srcIsEnum && isIntType(resolvedTarget)) ||
+        (isIntType(resolvedSrc) && dstIsEnum);
+
+      if (!valid) {
+        throw new VerificationError(
+          "TYPE",
+          `Invalid cast from '${formatType(srcInfo.type)}' to '${formatType(expr.targetType)}'`,
+          expr.span
+        );
+      }
+      return { type: resolvedTarget, provenanceDepth: 0, isRef: false };
+    }
+
+    case "field": {
+      // Check for Enum.Variant or Union.UnitVariant
+      if (expr.target.kind === "var") {
+        const enumDecl = ctx.enums.get(expr.target.name);
+        if (enumDecl) {
+          if (!enumDecl.variants.some((v) => v.name === expr.field)) {
+            throw new VerificationError(
+              "TYPE",
+              `Enum '${enumDecl.name}' has no variant '${expr.field}'`,
+              expr.span
+            );
+          }
+          return { type: { kind: "named", name: enumDecl.name }, provenanceDepth: 0, isRef: false };
+        }
+        const unionDecl = ctx.unions.get(expr.target.name);
+        if (unionDecl) {
+          const variant = unionDecl.variants.find((v) => v.name === expr.field);
+          if (!variant) {
+            throw new VerificationError(
+              "TYPE",
+              `Union '${unionDecl.name}' has no variant '${expr.field}'`,
+              expr.span
+            );
+          }
+          if (variant.payload) {
+            throw new VerificationError(
+              "TYPE",
+              `Union variant '${unionDecl.name}.${expr.field}' requires a payload argument of type '${formatType(variant.payload)}'`,
+              expr.span
+            );
+          }
+          return { type: { kind: "named", name: unionDecl.name }, provenanceDepth: 0, isRef: false };
+        }
+      }
+
+      const targetInfo = inferExpr(expr.target, env, ctx);
+      if (
+        (targetInfo.type.kind === "slice" ||
+          targetInfo.type.kind === "array" ||
+          (targetInfo.type.kind === "prim" && targetInfo.type.name === "string")) &&
+        expr.field === "len"
+      ) {
+        return { type: { kind: "prim", name: "i32" }, provenanceDepth: 0, isRef: false };
+      }
+      if (targetInfo.type.kind !== "named" || !ctx.structs.has(targetInfo.type.name)) {
+        throw new VerificationError(
+          "TYPE",
+          `Cannot access field '${expr.field}' on type '${formatType(targetInfo.type)}'`,
+          expr.span
+        );
+      }
+      const s = ctx.structs.get(targetInfo.type.name)!;
+      const field = s.fields.find((f) => f.name === expr.field);
+      if (!field) {
+        throw new VerificationError(
+          "TYPE",
+          `Struct '${s.name}' has no field '${expr.field}'`,
+          expr.span
+        );
+      }
+      return { type: ctx.resolveType(field.type), provenanceDepth: 0, isRef: false };
+    }
+
+    case "member_call": {
+      // Union.Variant(payload) constructor
+      if (expr.target.kind === "var") {
+        const unionDecl = ctx.unions.get(expr.target.name);
+        if (unionDecl) {
+          const variant = unionDecl.variants.find((v) => v.name === expr.member);
+          if (!variant) {
+            throw new VerificationError(
+              "TYPE",
+              `Union '${unionDecl.name}' has no variant '${expr.member}'`,
+              expr.span
+            );
+          }
+          if (!variant.payload) {
+            throw new VerificationError(
+              "TYPE",
+              `Unit variant '${unionDecl.name}.${expr.member}' takes no arguments`,
+              expr.span
+            );
+          }
+          if (expr.args.length !== 1) {
+            throw new VerificationError(
+              "TYPE",
+              `Union variant '${unionDecl.name}.${expr.member}' expects 1 argument, got ${expr.args.length}`,
+              expr.span
+            );
+          }
+          const expectedPayload = ctx.resolveType(variant.payload);
+          const argInfo = inferExpr(expr.args[0]!, env, ctx, expectedPayload);
+          if (argInfo.isRef) {
+            throw new VerificationError(
+              "INV-1",
+              `Cannot store borrowed reference inside union '${unionDecl.name}'`,
+              expr.span
+            );
+          }
+          if (!typesEqual(ctx.resolveReturnType(argInfo.type), expectedPayload, ctx.resolveSize)) {
+            throw new VerificationError(
+              "TYPE",
+              `Variant '${unionDecl.name}.${expr.member}' expects '${formatType(variant.payload)}', got '${formatType(argInfo.type)}'`,
+              expr.span
+            );
+          }
+          return {
+            type: { kind: "named", name: unionDecl.name },
+            provenanceDepth: 0,
+            isRef: false,
+          };
+        }
+      }
+      throw new VerificationError(
+        "TYPE",
+        `Unknown member call '.${expr.member}(...)' (Tide has no methods; only union constructors)`,
+        expr.span
+      );
+    }
+
+    case "index": {
+      const targetInfo = inferExpr(expr.target, env, ctx);
+      const isStr = targetInfo.type.kind === "prim" && targetInfo.type.name === "string";
+      if (targetInfo.type.kind !== "slice" && targetInfo.type.kind !== "array" && !isStr) {
+        throw new VerificationError(
+          "TYPE",
+          `Cannot index type '${formatType(targetInfo.type)}'`,
+          expr.span
+        );
+      }
+      const idxInfo = inferExpr(expr.index, env, ctx, { kind: "prim", name: "i32" });
+      if (idxInfo.isRef || !isIntType(idxInfo.type)) {
+        throw new VerificationError(
+          "TYPE",
+          `Index must be an integer type, got '${formatType(idxInfo.type)}'`,
+          expr.span
+        );
+      }
+      if (isStr) {
+        return { type: { kind: "prim", name: "u8" }, provenanceDepth: 0, isRef: false };
+      }
+      return { type: (targetInfo.type as { elem: ValueType }).elem, provenanceDepth: 0, isRef: false };
+    }
+
+    case "slice_view": {
+      const targetInfo = inferExpr(expr.target, env, ctx);
+      const isStr = targetInfo.type.kind === "prim" && targetInfo.type.name === "string";
+      if (targetInfo.type.kind !== "slice" && targetInfo.type.kind !== "array" && !isStr) {
+        throw new VerificationError(
+          "TYPE",
+          `Cannot sub-slice type '${formatType(targetInfo.type)}'`,
+          expr.span
+        );
+      }
+      const startInfo = inferExpr(expr.start, env, ctx, { kind: "prim", name: "i32" });
+      const endInfo = inferExpr(expr.end, env, ctx, { kind: "prim", name: "i32" });
+      if (startInfo.isRef || !isIntType(startInfo.type) || endInfo.isRef || !isIntType(endInfo.type)) {
+        throw new VerificationError(
+          "TYPE",
+          `Slice range bounds must be integer types`,
+          expr.span
+        );
+      }
+      if (isStr) {
+        return { type: { kind: "prim", name: "string" }, provenanceDepth: 0, isRef: false };
+      }
+      // Compute provenance depth:
+      // - For a slice, inherit its provenanceDepth
+      // - For a stack array variable, use its declDepth so stack-views cannot escape their block!
+      let provDepth = targetInfo.provenanceDepth;
+      if (targetInfo.type.kind === "array") {
+        if (expr.target.kind === "var") {
+          const entry = env.lookup(expr.target.name);
+          provDepth = entry ? entry.declDepth : env.scopeDepth;
+        } else {
+          provDepth = env.scopeDepth;
+        }
+      }
+      return {
+        type: { kind: "slice", elem: (targetInfo.type as { elem: ValueType }).elem },
+        provenanceDepth: provDepth,
+        isRef: false,
+      };
+    }
+
+    case "array_lit": {
+      if (expr.elements.length === 0) {
+        throw new VerificationError("TYPE", "Empty array literal is not allowed", expr.span);
+      }
+      const expectedElem = expected?.kind === "array" ? expected.elem : undefined;
+      const firstInfo = inferExpr(expr.elements[0]!, env, ctx, expectedElem);
+      if (firstInfo.isRef || firstInfo.type.kind === "void" || firstInfo.type.kind === "slice") {
+        throw new VerificationError(
+          "INV-1",
+          `Array literal elements must be value types, got '${formatType(firstInfo.type)}'`,
+          expr.span
+        );
+      }
+      for (let i = 1; i < expr.elements.length; i++) {
+        const elInfo = inferExpr(expr.elements[i]!, env, ctx, firstInfo.type);
+        if (elInfo.isRef || !typesEqual(elInfo.type, firstInfo.type, ctx.resolveSize)) {
+          throw new VerificationError(
+            "TYPE",
+            `Array literal element ${i} has type '${formatType(elInfo.type)}', expected '${formatType(firstInfo.type)}'`,
+            expr.span
+          );
+        }
+      }
+      return {
+        type: { kind: "array", size: expr.elements.length, elem: firstInfo.type },
+        provenanceDepth: 0,
+        isRef: false,
+      };
+    }
+
+    case "alloc": {
+      const depth = env.lookupArena(expr.arena);
+      if (depth === undefined) {
+        throw new VerificationError(
+          "SCOPE",
+          `Unknown or out-of-scope arena '${expr.arena}'`,
+          expr.span
+        );
+      }
+      validateValueType(expr.elemType, ctx, expr.span);
+      const countInfo = inferExpr(expr.count, env, ctx, { kind: "prim", name: "i32" });
+      if (countInfo.isRef || !isIntType(countInfo.type)) {
+        throw new VerificationError(
+          "TYPE",
+          `alloc count must be an integer type, got '${formatType(countInfo.type)}'`,
+          expr.span
+        );
+      }
+      return {
+        type: { kind: "slice", elem: ctx.resolveValueType(expr.elemType) },
+        provenanceDepth: depth,
+        isRef: false,
+      };
+    }
+
+    case "struct_init": {
+      const s = ctx.structs.get(expr.name);
+      if (!s) {
+        throw new VerificationError("SCOPE", `Unknown struct '${expr.name}'`, expr.span);
+      }
+      const provided = new Map<string, Expr>();
+      for (const f of expr.fields) {
+        if (provided.has(f.name)) {
+          throw new VerificationError(
+            "TYPE",
+            `Duplicate field '${f.name}' in '${expr.name}' initializer`,
+            expr.span
+          );
+        }
+        provided.set(f.name, f.value);
+      }
+      for (const declField of s.fields) {
+        const valExpr = provided.get(declField.name);
+        if (!valExpr) {
+          throw new VerificationError(
+            "INV-5",
+            `Missing initializer for field '${declField.name}' in struct '${expr.name}'`,
+            expr.span
+          );
+        }
+        const resolvedFieldType = ctx.resolveType(declField.type);
+        const valInfo = inferExpr(valExpr, env, ctx, resolvedFieldType);
+        if (valInfo.isRef) {
+          throw new VerificationError(
+            "INV-1",
+            `Cannot store borrowed reference in struct field '${declField.name}'`,
+            expr.span
+          );
+        }
+        if (!typesEqual(ctx.resolveReturnType(valInfo.type), resolvedFieldType, ctx.resolveSize)) {
+          throw new VerificationError(
+            "TYPE",
+            `Field '${declField.name}' of '${expr.name}' expects '${formatType(declField.type)}', got '${formatType(valInfo.type)}'`,
+            expr.span
+          );
+        }
+      }
+      for (const name of provided.keys()) {
+        if (!s.fields.some((f) => f.name === name)) {
+          throw new VerificationError(
+            "TYPE",
+            `Unknown field '${name}' in '${expr.name}' initializer`,
+            expr.span
+          );
+        }
+      }
+      return { type: { kind: "named", name: expr.name }, provenanceDepth: 0, isRef: false };
+    }
+
+    case "json_obj": {
+      const seen = new Set<string>();
+      for (const f of expr.fields) {
+        if (seen.has(f.name)) {
+          throw new VerificationError("TYPE", `Duplicate field '${f.name}' in json object`, expr.span);
+        }
+        seen.add(f.name);
+        const fInfo = inferExpr(f.value, env, ctx);
+        if (fInfo.type.kind === "void" || fInfo.type.kind === "arena") {
+          throw new VerificationError(
+            "TYPE",
+            `Cannot serialize '${formatType(fInfo.type)}' in json field '${f.name}'`,
+            expr.span
+          );
+        }
+      }
+      return { type: { kind: "prim", name: "string" }, provenanceDepth: 0, isRef: false };
+    }
+
+    case "json_encode": {
+      const valInfo = inferExpr(expr.value, env, ctx);
+      if (valInfo.type.kind === "void" || valInfo.type.kind === "arena") {
+        throw new VerificationError(
+          "TYPE",
+          `Cannot serialize '${formatType(valInfo.type)}' to JSON`,
+          expr.span
+        );
+      }
+      return { type: { kind: "prim", name: "string" }, provenanceDepth: 0, isRef: false };
+    }
+
+    case "json_parse": {
+      validateValueType(expr.targetType, ctx, expr.span);
+      const srcInfo = inferExpr(expr.source, env, ctx, { kind: "prim", name: "string" });
+      if (srcInfo.isRef || !typesEqual(srcInfo.type, { kind: "prim", name: "string" })) {
+        throw new VerificationError(
+          "TYPE",
+          `'json_parse' expects a 'string' argument, got '${formatType(srcInfo.type)}'`,
+          expr.span
+        );
+      }
+      return {
+        type: ctx.resolveValueType(expr.targetType),
+        provenanceDepth: 0,
+        isRef: false,
+      };
+    }
+
+    case "call": {
+      // Built-in print / println
+      if (BUILTIN_PRINT_FUNCS.has(expr.func)) {
+        for (const arg of expr.args) {
+          const argInfo = inferExpr(arg, env, ctx);
+          if (argInfo.isRef || argInfo.type.kind === "void") {
+            throw new VerificationError(
+              "TYPE",
+              `Invalid argument to '${expr.func}'`,
+              arg.span
+            );
+          }
+        }
+        return { type: { kind: "void" }, provenanceDepth: 0, isRef: false };
+      }
+
+      let targetFn = ctx.funcs.get(expr.func);
+      if (!targetFn) {
+        // Check if calling through a function pointer variable/parameter
+        const localVar = env.lookup(expr.func);
+        if (localVar && localVar.paramType.type.kind === "fn") {
+          const fnT = localVar.paramType.type;
+          targetFn = {
+            params: fnT.params.map((pt, i) => ({
+              name: `arg${i}`,
+              type: { kind: "value", type: pt },
+            })),
+            returnType: fnT.returnType,
+          };
+        }
+      }
+      if (!targetFn) {
+        throw new VerificationError("SCOPE", `Unknown function '${expr.func}'`, expr.span);
+      }
+      if (expr.args.length !== targetFn.params.length) {
+        throw new VerificationError(
+          "TYPE",
+          `Function '${expr.func}' expects ${targetFn.params.length} args, got ${expr.args.length}`,
+          expr.span
+        );
+      }
+
+      // INV-3: Aliasing XOR Mutability within a single call frame
+      const activeBorrows = new Map<string, "shared" | "mut">();
+
+      for (let idx = 0; idx < expr.args.length; idx++) {
+        const arg = expr.args[idx]!;
+        const expectedParam = targetFn.params[idx]!;
+
+        if (arg.kind === "borrow") {
+          const rootName = lvalueRootName(arg.target);
+          // Support borrowing an active `arena` block as `&mut Arena`
+          const arenaDepth = arg.target.kind === "var" ? env.lookupArena(rootName) : undefined;
+          const varEntry = env.lookup(rootName);
+          if (!varEntry && arenaDepth !== undefined) {
+            if (!arg.mut || expectedParam.type.kind !== "ref" || !expectedParam.type.mut || expectedParam.type.type.kind !== "arena") {
+              throw new VerificationError(
+                "TYPE",
+                `Arena '${rootName}' can only be passed as '&mut Arena'`,
+                arg.span
+              );
+            }
+            const existing = activeBorrows.get(rootName);
+            if (existing) {
+              throw new VerificationError(
+                "INV-3",
+                `Aliasing violation: arena '${rootName}' cannot be borrowed multiple times in the same call`,
+                arg.span
+              );
+            }
+            activeBorrows.set(rootName, "mut");
+            continue;
+          }
+          if (!varEntry) {
+            if (ctx.consts.has(rootName)) {
+              throw new VerificationError(
+                "INV-2",
+                `Cannot borrow constant '${rootName}'`,
+                arg.span
+              );
+            }
+            throw new VerificationError(
+              "SCOPE",
+              `Undefined variable '${rootName}'`,
+              arg.span
+            );
+          }
+
+          // INV-2: Cannot mutably borrow an immutable variable or its fields/elements
+          if (arg.mut && !varEntry.mutable) {
+            throw new VerificationError(
+              "INV-2",
+              `Cannot mutably borrow immutable binding '${rootName}'`,
+              arg.span
+            );
+          }
+
+          // INV-3: Single writer check on root binding
+          const existing = activeBorrows.get(rootName);
+          if (existing === "mut" || (existing === "shared" && arg.mut)) {
+            throw new VerificationError(
+              "INV-3",
+              `Aliasing violation: '${rootName}' cannot be borrowed with '&mut' alongside another borrow in the same call`,
+              arg.span
+            );
+          }
+          activeBorrows.set(rootName, arg.mut ? "mut" : "shared");
+
+          if (expectedParam.type.kind !== "ref") {
+            throw new VerificationError(
+              "TYPE",
+              `Parameter '${expectedParam.name}' of '${expr.func}' expects value '${formatParamType(expectedParam.type)}', not a borrow`,
+              arg.span
+            );
+          }
+          if (expectedParam.type.mut !== arg.mut) {
+            throw new VerificationError(
+              "TYPE",
+              `Borrow mutability mismatch for parameter '${expectedParam.name}' of '${expr.func}': expected '${formatParamType(expectedParam.type)}'`,
+              arg.span
+            );
+          }
+          const borrowedType = resolveLValueType(arg.target, env, ctx);
+          const expectedResolved = ctx.resolveType(expectedParam.type.type);
+          if (!typesEqual(ctx.resolveType(borrowedType), expectedResolved, ctx.resolveSize)) {
+            throw new VerificationError(
+              "TYPE",
+              `Borrow type mismatch for parameter '${expectedParam.name}' of '${expr.func}': expected '${formatType(expectedParam.type.type)}', got '${formatType(borrowedType)}'`,
+              arg.span
+            );
+          }
+        } else {
+          if (expectedParam.type.kind !== "value") {
+            throw new VerificationError(
+              "TYPE",
+              `Parameter '${expectedParam.name}' of '${expr.func}' expects reference '${formatParamType(expectedParam.type)}'`,
+              arg.span
+            );
+          }
+          const expectedResolved = ctx.resolveType(expectedParam.type.type);
+          const argInfo = inferExpr(arg, env, ctx, expectedResolved);
+          if (argInfo.isRef) {
+            throw new VerificationError(
+              "INV-1",
+              `Cannot pass borrowed reference by value to '${expectedParam.name}'`,
+              arg.span
+            );
+          }
+          if (!typesEqual(ctx.resolveReturnType(argInfo.type), expectedResolved, ctx.resolveSize)) {
+            throw new VerificationError(
+              "TYPE",
+              `Argument type mismatch for '${expectedParam.name}' of '${expr.func}': expected '${formatType(expectedParam.type.type)}', got '${formatType(argInfo.type)}'`,
+              arg.span
+            );
+          }
+        }
+      }
+
+      return { type: ctx.resolveReturnType(targetFn.returnType), provenanceDepth: 0, isRef: false };
+    }
+  }
+}

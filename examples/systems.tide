@@ -1,0 +1,90 @@
+// Tide v0.2 Systems Showcase:
+// consts, enums, tagged unions, exhaustive match, fixed arrays,
+// sub-slicing, casts, bitwise ops, for/break/continue, arenas, FFI, and I/O.
+
+const MAX_SAMPLES: i32 = 4;
+
+enum Mode {
+    Fast,
+    Accurate,
+}
+
+struct Vec2 {
+    x: f32;
+    y: f32;
+}
+
+union ParseResult {
+    Ok: i32;
+    Err: u8;
+    Empty;
+}
+
+extern function abs(x: i32): i32;
+
+function safe_divide(a: i32, b: i32): ParseResult {
+    if (b == 0) {
+        return ParseResult.Err(1);
+    }
+    return ParseResult.Ok(a / b);
+}
+
+function sum_slice(nums: &i32[]): i32 {
+    var total: i32 = 0;
+    for (var i: i32 = 0; i < nums.len; i += 1) {
+        if (nums[i] < 0) {
+            continue;
+        }
+        total += nums[i];
+        if (total > 1000) {
+            break;
+        }
+    }
+    return total;
+}
+
+function mode_scale(m: Mode): f32 {
+    match (m) {
+        case Fast {
+            return 1.0;
+        }
+        case Accurate {
+            return 2.5;
+        }
+    }
+}
+
+function main(): i32 {
+    // Fixed-size stack array using top-level const
+    var samples: [MAX_SAMPLES]i32 = [10, -5, 20, 30];
+    let head: i32[] = samples[0..3];
+    let total: i32 = sum_slice(&head);
+
+    // Bitwise & hex/binary literals + explicit casts
+    let mask: u8 = (0xFF & 0b00001111) ^ 0x05;
+    let scaled: f32 = (total as f32) * mode_scale(Mode.Accurate);
+
+    // Tagged union + exhaustive match
+    let res: ParseResult = safe_divide(abs(-100), 4);
+    match (res) {
+        case Ok(val) {
+            println("Result:", val, "Scaled:", scaled, "Mask:", mask);
+        }
+        case Err(code) {
+            println("Error code:", code);
+        }
+        case Empty {
+            println("Empty");
+        }
+    }
+
+    // Custom-sized arena (8 KiB)
+    arena frame(8192) {
+        var pts: Vec2[] = alloc(frame, Vec2, 8);
+        pts[0] = Vec2 { x: 1.5, y: 2.5 };
+        let sub: Vec2[] = pts[0..4];
+        println("Sub-slice len:", sub.len);
+    }
+
+    return 0;
+}

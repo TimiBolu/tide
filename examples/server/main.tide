@@ -1,0 +1,47 @@
+// Tide Native REST API Server
+// Clean layered architecture: models/task.tide + routes/{system,tasks}.tide + std/http
+
+import "std/http";
+import "models/task.tide";
+import "routes/system.tide";
+import "routes/tasks.tide";
+
+const HOST: string = "127.0.0.1";
+const PORT: i32 = 8088;
+
+function dispatch(req: i32, store: &mut TaskStore): void {
+    defer http_finish(req);
+
+    if (req_method(req) == "OPTIONS") {
+        res_no_content(req);
+        return;
+    }
+
+    if (route_system(req, &store)) { return; }
+    if (route_tasks(req, &mut store)) { return; }
+
+    res_error(req, 404, "route not found");
+}
+
+function main(): i32 {
+    let server: i32 = http_listen(HOST, PORT);
+    if (server < 0) {
+        println("Failed to bind", HOST, PORT);
+        return 1;
+    }
+    defer http_close(server);
+
+    arena app(16384) {
+        var stores: TaskStore[] = alloc(app, TaskStore, 1);
+        var store: TaskStore = stores[0];
+        store_init(&mut store);
+
+        while (true) {
+            let req: i32 = http_next(server);
+            if (req < 0) { continue; }
+            dispatch(req, &mut store);
+        }
+    }
+
+    return 0;
+}

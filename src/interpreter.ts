@@ -1,0 +1,966 @@
+import {
+  isIntType,
+  type Expr,
+  type FuncDecl,
+  type LValue,
+  type Program,
+  type Stmt,
+  type StructDecl,
+  type TypeAliasDecl,
+  type ValueType,
+} from "./ast";
+
+// ============================================================================
+// Tide v1.0 — Reference AST Interpreter (for --run & Differential Testing)
+// ============================================================================
+
+export class RuntimeError extends Error {
+  constructor(message: string) {
+    super(`[RUNTIME] ${message}`);
+  }
+}
+
+export interface FnVal {
+  __kind: "fn";
+  name: string;
+}
+
+export type RuntimeVal =
+  | number
+  | boolean
+  | string
+  | undefined
+  | StructVal
+  | EnumVal
+  | UnionVal
+  | ArrayVal
+  | SliceVal
+  | FnVal;
+
+export interface StructVal {
+  __kind: "struct";
+  name: string;
+  fields: Record<string, RuntimeVal>;
+}
+
+export interface EnumVal {
+  __kind: "enum";
+  name: string;
+  variant: string;
+}
+
+export interface UnionVal {
+  __kind: "union";
+  name: string;
+  variant: string;
+  payload?: RuntimeVal;
+}
+
+export interface ArrayVal {
+  __kind: "array";
+  items: RuntimeVal[];
+}
+
+export interface ArenaToken {
+  alive: boolean;
+}
+
+export interface SliceVal {
+  __kind: "slice";
+  backing: RuntimeVal[];
+  offset: number;
+  len: number;
+  arena?: ArenaToken;
+}
+
+interface Cell {
+  value: RuntimeVal;
+}
+
+class BreakSignal {}
+class ContinueSignal {}
+class ReturnSignal {
+  constructor(public readonly value: RuntimeVal) {}
+}
+
+export interface InterpretOptions {
+  externs?: Record<string, (...args: RuntimeVal[]) => RuntimeVal>;
+  maxSteps?: number;
+}
+
+export interface InterpretResult {
+  exitValue: RuntimeVal;
+  stdout: string;
+}
+
+const DEFAULT_EXTERNS: Record<string, (...args: RuntimeVal[]) => RuntimeVal> = {
+  abs: (x) => Math.abs(x as number),
+  // std/math
+  math_sqrt: (x) => Math.sqrt(x as number),
+  math_sqrt_f32: (x) => Math.fround(Math.sqrt(x as number)),
+  math_pow: (x, y) => Math.pow(x as number, y as number),
+  math_sin: (x) => Math.sin(x as number),
+  math_cos: (x) => Math.cos(x as number),
+  math_floor: (x) => Math.floor(x as number),
+  math_ceil: (x) => Math.ceil(x as number),
+  math_round: (x) => Math.round(x as number),
+  math_abs_f64: (x) => Math.abs(x as number),
+  // std/strings
+  str_contains: (s, sub) => (s as string).includes(sub as string),
+  str_has_prefix: (s, p) => (s as string).startsWith(p as string),
+  str_has_suffix: (s, p) => (s as string).endsWith(p as string),
+  str_index: (s, sub) => (s as string).indexOf(sub as string),
+  str_compare: (a, b) => ((a as string) < (b as string) ? -1 : (a as string) > (b as string) ? 1 : 0),
+  str_equal_fold: (a, b) => (a as string).toLowerCase() === (b as string).toLowerCase(),
+  str_count: (s, sub) => {
+    const str = s as string;
+    const needle = sub as string;
+    if (needle.length === 0) return str.length + 1;
+    return str.split(needle).length - 1;
+  },
+};
+
+export function interpretProgram(
+  prog: Program,
+  opts: InterpretOptions = {}
+): InterpretResult {
+  const stdoutChunks: string[] = [];
+  const externs = { ...DEFAULT_EXTERNS, ...(opts.externs ?? {}) };
+  const maxSteps = opts.maxSteps ?? 100_000;
+  let steps = 0;
+
+  const structs = new Map<string, StructDecl>(prog.structs.map((s) => [s.name, s]));
+  const enums = new Set((prog.enums ?? []).map((e) => e.name));
+  const unions = new Set((prog.unions ?? []).map((u) => u.name));
+  const aliases = new Map<string, TypeAliasDecl>(
+    (prog.typeAliases ?? []).map((a) => [a.name, a])
+  );
+  const funcs = new Map<string, FuncDecl>(prog.functions.map((f) => [f.name, f]));
+
+  const resolveValueType = (t: ValueType): ValueType => {
+    if (t.kind === "named") {
+      const a = aliases.get(t.name);
+      if (a) return resolveValueType(a.target as ValueType);
+    }
+    return t;
+  };
+
+  // Global constants
+  const globalConsts = new Map<string, Cell>();
+
+  function tick(): void {
+    if (++steps > maxSteps) {
+      throw new RuntimeError(`Execution exceeded step limit (${maxSteps})`);
+    }
+  }
+
+  function defaultValueFor(t: ValueType): RuntimeVal {
+    const rt = resolveValueType(t);
+    if (rt.kind === "prim") {
+      if (rt.name === "bool") return false;
+      if (rt.name === "string") return "";
+      return 0;
+    }
+    if (rt.kind === "array") {
+      const size =
+        typeof rt.size === "number"
+          ? rt.size
+          : (globalConsts.get(rt.size)?.value as number);
+      return {
+        __kind: "array",
+        items: Array.from({ length: size }, () => defaultValueFor(rt.elem)),
+      };
+    }
+    const s = structs.get(rt.name);
+    if (s) {
+      const fields: Record<string, RuntimeVal> = {};
+      for (const f of s.fields) {
+        fields[f.name] = defaultValueFor(f.type as ValueType);
+      }
+      return { __kind: "struct", name: s.name, fields };
+    }
+    return 0;
+  }
+
+  function cloneValue(v: RuntimeVal): RuntimeVal {
+    if (v === null || typeof v !== "object") return v;
+    switch (v.__kind) {
+      case "struct": {
+        const fields: Record<string, RuntimeVal> = {};
+        for (const [k, fv] of Object.entries(v.fields)) {
+          fields[k] = cloneValue(fv);
+        }
+        return { __kind: "struct", name: v.name, fields };
+      }
+      case "array":
+        return { __kind: "array", items: v.items.map(cloneValue) };
+      case "union":
+        return {
+          __kind: "union",
+          name: v.name,
+          variant: v.variant,
+          payload: v.payload !== undefined ? cloneValue(v.payload) : undefined,
+        };
+      case "enum":
+        return { ...v };
+      case "slice":
+        // Fat pointer copy (shares backing storage)
+        return { ...v };
+      case "fn":
+        return { ...v };
+    }
+  }
+
+  function formatRuntimeVal(v: RuntimeVal): string {
+    if (v === undefined) return "void";
+    if (typeof v !== "object") return String(v);
+    switch (v.__kind) {
+      case "enum":
+        return v.variant;
+      case "struct": {
+        const inner = Object.entries(v.fields)
+          .map(([k, fv]) => `${k} = ${formatRuntimeVal(fv)}`)
+          .join(", ");
+        return `${v.name}{${inner}}`;
+      }
+      case "union":
+        return v.payload !== undefined
+          ? `${v.variant}(${formatRuntimeVal(v.payload)})`
+          : v.variant;
+      case "array":
+        return `[${v.items.map(formatRuntimeVal).join(", ")}]`;
+      case "slice": {
+        const elems: string[] = [];
+        for (let i = 0; i < v.len; i++) {
+          elems.push(formatRuntimeVal(v.backing[v.offset + i]));
+        }
+        return `[${elems.join(", ")}]`;
+      }
+      case "fn":
+        return `<fn ${v.name}>`;
+    }
+  }
+
+  function checkSliceAlive(s: SliceVal): void {
+    if (s.arena && !s.arena.alive) {
+      throw new RuntimeError("Use-after-free: accessed slice from freed arena");
+    }
+  }
+
+  function runtimeValToPlain(v: RuntimeVal): unknown {
+    if (v === undefined || v === null || typeof v !== "object") return v;
+    switch (v.__kind) {
+      case "struct": {
+        const o: Record<string, unknown> = {};
+        for (const [k, fv] of Object.entries(v.fields)) o[k] = runtimeValToPlain(fv);
+        return o;
+      }
+      case "array":
+        return v.items.map(runtimeValToPlain);
+      case "slice": {
+        checkSliceAlive(v);
+        const arr: unknown[] = [];
+        for (let i = 0; i < v.len; i++) arr.push(runtimeValToPlain(v.backing[v.offset + i]));
+        return arr;
+      }
+      case "enum":
+        return v.variant;
+      case "union":
+        return v.payload !== undefined ? runtimeValToPlain(v.payload) : v.variant;
+      case "fn":
+        return null;
+    }
+  }
+
+  function hydrateFromJson(raw: unknown, t: ValueType): RuntimeVal {
+    const rt = resolveValueType(t);
+    if (rt.kind === "prim") {
+      if (rt.name === "bool") return typeof raw === "boolean" ? raw : false;
+      if (rt.name === "string") return typeof raw === "string" ? raw : "";
+      return typeof raw === "number" ? raw : 0;
+    }
+    if (rt.kind === "named") {
+      const s = structs.get(rt.name);
+      if (s && raw && typeof raw === "object") {
+        const rec = raw as Record<string, unknown>;
+        const fields: Record<string, RuntimeVal> = {};
+        for (const f of s.fields) {
+          fields[f.name] =
+            f.name in rec
+              ? hydrateFromJson(rec[f.name], f.type as ValueType)
+              : defaultValueFor(f.type as ValueType);
+        }
+        return { __kind: "struct", name: s.name, fields };
+      }
+    }
+    return defaultValueFor(t);
+  }
+
+  class Env {
+    scopes: Map<string, Cell>[] = [];
+    arenas: Map<string, { token: ArenaToken; owned: boolean }>[] = [];
+
+    constructor() {
+      this.scopes.push(new Map(globalConsts));
+      this.arenas.push(new Map());
+    }
+
+    pushScope(): void {
+      this.scopes.push(new Map());
+      this.arenas.push(new Map());
+    }
+
+    popScope(): void {
+      const topArenas = this.arenas.pop()!;
+      for (const entry of topArenas.values()) {
+        if (entry.owned) entry.token.alive = false;
+      }
+      this.scopes.pop();
+    }
+
+    define(name: string, val: RuntimeVal): void {
+      this.scopes[this.scopes.length - 1]!.set(name, { value: val });
+    }
+
+    defineCell(name: string, cell: Cell): void {
+      this.scopes[this.scopes.length - 1]!.set(name, cell);
+    }
+
+    lookupCell(name: string): Cell {
+      for (let i = this.scopes.length - 1; i >= 0; i--) {
+        const c = this.scopes[i]!.get(name);
+        if (c) return c;
+      }
+      throw new RuntimeError(`Undefined variable '${name}'`);
+    }
+
+    defineArena(name: string, token: ArenaToken, owned = true): void {
+      this.arenas[this.arenas.length - 1]!.set(name, { token, owned });
+    }
+
+    lookupArena(name: string): ArenaToken {
+      for (let i = this.arenas.length - 1; i >= 0; i--) {
+        const a = this.arenas[i]!.get(name);
+        if (a) return a.token;
+      }
+      throw new RuntimeError(`Unknown arena '${name}'`);
+    }
+  }
+
+  // Evaluate top-level constants
+  const initEnv = new Env();
+  for (const c of prog.consts ?? []) {
+    const v = evalExpr(c.value, initEnv);
+    globalConsts.set(c.name, { value: v });
+    initEnv.define(c.name, v);
+  }
+
+  function runBlock(stmts: Stmt[], env: Env): void {
+    const defers: Stmt[][] = [];
+    try {
+      for (const stmt of stmts) {
+        tick();
+        if (stmt.kind === "defer") {
+          defers.push(stmt.body);
+        } else {
+          execStmt(stmt, env);
+        }
+      }
+    } finally {
+      // Execute defers in LIFO order
+      for (let i = defers.length - 1; i >= 0; i--) {
+        env.pushScope();
+        try {
+          runBlock(defers[i]!, env);
+        } finally {
+          env.popScope();
+        }
+      }
+    }
+  }
+
+  function execStmt(stmt: Stmt, env: Env): void {
+    switch (stmt.kind) {
+      case "var": {
+        const v = cloneValue(evalExpr(stmt.init, env));
+        env.define(stmt.name, v);
+        break;
+      }
+
+      case "assign": {
+        const rhs = cloneValue(evalExpr(stmt.value, env));
+        const op = stmt.op ?? "=";
+        assignLValue(stmt.target, op, rhs, env);
+        break;
+      }
+
+      case "if": {
+        const cond = evalExpr(stmt.cond, env) as boolean;
+        if (cond) {
+          env.pushScope();
+          try {
+            runBlock(stmt.thenBranch, env);
+          } finally {
+            env.popScope();
+          }
+        } else if (stmt.elseBranch) {
+          env.pushScope();
+          try {
+            runBlock(stmt.elseBranch, env);
+          } finally {
+            env.popScope();
+          }
+        }
+        break;
+      }
+
+      case "while": {
+        while (evalExpr(stmt.cond, env) as boolean) {
+          tick();
+          env.pushScope();
+          try {
+            runBlock(stmt.body, env);
+          } catch (sig) {
+            if (sig instanceof BreakSignal) break;
+            if (sig instanceof ContinueSignal) continue;
+            throw sig;
+          } finally {
+            env.popScope();
+          }
+        }
+        break;
+      }
+
+      case "for": {
+        env.pushScope();
+        try {
+          execStmt(stmt.init, env);
+          while (evalExpr(stmt.cond, env) as boolean) {
+            tick();
+            env.pushScope();
+            let broke = false;
+            try {
+              runBlock(stmt.body, env);
+            } catch (sig) {
+              if (sig instanceof BreakSignal) {
+                broke = true;
+              } else if (!(sig instanceof ContinueSignal)) {
+                throw sig;
+              }
+            } finally {
+              env.popScope();
+            }
+            if (broke) break;
+            execStmt(stmt.step, env);
+          }
+        } finally {
+          env.popScope();
+        }
+        break;
+      }
+
+      case "match": {
+        const subj = evalExpr(stmt.subject, env);
+        let matched = false;
+        for (const arm of stmt.arms) {
+          if (arm.kind === "default") {
+            env.pushScope();
+            try {
+              runBlock(arm.body, env);
+            } finally {
+              env.popScope();
+            }
+            matched = true;
+            break;
+          }
+          if (arm.literal !== undefined) {
+            if (subj === arm.literal.value) {
+              env.pushScope();
+              try {
+                runBlock(arm.body, env);
+              } finally {
+                env.popScope();
+              }
+              matched = true;
+              break;
+            }
+            continue;
+          }
+          if (
+            subj &&
+            typeof subj === "object" &&
+            (subj.__kind === "union" || subj.__kind === "enum") &&
+            subj.variant === arm.variant
+          ) {
+            env.pushScope();
+            try {
+              if (arm.binding && subj.__kind === "union") {
+                env.define(arm.binding, cloneValue(subj.payload));
+              }
+              runBlock(arm.body, env);
+            } finally {
+              env.popScope();
+            }
+            matched = true;
+            break;
+          }
+        }
+        if (!matched) {
+          throw new RuntimeError("Non-exhaustive match at runtime");
+        }
+        break;
+      }
+
+      case "arena": {
+        const token: ArenaToken = { alive: true };
+        env.pushScope();
+        env.defineArena(stmt.name, token);
+        try {
+          runBlock(stmt.body, env);
+        } finally {
+          env.popScope();
+        }
+        break;
+      }
+
+      case "defer":
+        // Handled in runBlock
+        break;
+
+      case "break":
+        throw new BreakSignal();
+
+      case "continue":
+        throw new ContinueSignal();
+
+      case "return": {
+        const val = stmt.value ? cloneValue(evalExpr(stmt.value, env)) : undefined;
+        throw new ReturnSignal(val);
+      }
+
+      case "expr":
+        evalExpr(stmt.expr, env);
+        break;
+    }
+  }
+
+  function applyAssignOp(oldVal: RuntimeVal, op: string, rhs: RuntimeVal): RuntimeVal {
+    if (op === "=") return rhs;
+    const a = oldVal as number;
+    const b = rhs as number;
+    switch (op) {
+      case "+=": return a + b;
+      case "-=": return a - b;
+      case "*=": return a * b;
+      case "/=":
+        if (b === 0) throw new RuntimeError("Division by zero");
+        return Number.isInteger(a) && Number.isInteger(b) ? Math.trunc(a / b) : a / b;
+      case "%=":
+        if (b === 0) throw new RuntimeError("Modulo by zero");
+        return a % b;
+      case "&=": return a & b;
+      case "|=": return a | b;
+      case "^=": return a ^ b;
+      case "<<=": return a << b;
+      case ">>=": return a >> b;
+      default:
+        throw new RuntimeError(`Unknown assign op '${op}'`);
+    }
+  }
+
+  function assignLValue(lv: LValue, op: string, rhs: RuntimeVal, env: Env): void {
+    if (lv.kind === "var") {
+      const cell = env.lookupCell(lv.name);
+      cell.value = applyAssignOp(cell.value, op, rhs);
+      return;
+    }
+    if (lv.kind === "field") {
+      const parent = evalLValueRef(lv.target, env) as StructVal;
+      parent.fields[lv.field] = applyAssignOp(parent.fields[lv.field], op, rhs);
+      return;
+    }
+    if (lv.kind === "index") {
+      const parent = evalLValueRef(lv.target, env) as ArrayVal | SliceVal;
+      const idx = evalExpr(lv.index, env) as number;
+      if (parent.__kind === "array") {
+        if (idx < 0 || idx >= parent.items.length) {
+          throw new RuntimeError(`Array index ${idx} out of bounds (len ${parent.items.length})`);
+        }
+        parent.items[idx] = applyAssignOp(parent.items[idx], op, rhs);
+      } else {
+        checkSliceAlive(parent);
+        if (idx < 0 || idx >= parent.len) {
+          throw new RuntimeError(`Slice index ${idx} out of bounds (len ${parent.len})`);
+        }
+        const pos = parent.offset + idx;
+        parent.backing[pos] = applyAssignOp(parent.backing[pos], op, rhs);
+      }
+    }
+  }
+
+  function getLValueCell(lv: LValue, env: Env): Cell {
+    if (lv.kind === "var") {
+      return env.lookupCell(lv.name);
+    }
+    if (lv.kind === "field") {
+      const parent = evalLValueRef(lv.target, env) as StructVal;
+      const field = lv.field;
+      return {
+        get value() { return parent.fields[field]; },
+        set value(v: RuntimeVal) { parent.fields[field] = v; },
+      };
+    }
+    const parent = evalLValueRef(lv.target, env) as ArrayVal | SliceVal;
+    const idx = evalExpr(lv.index, env) as number;
+    if (parent.__kind === "array") {
+      if (idx < 0 || idx >= parent.items.length) {
+        throw new RuntimeError(`Array index ${idx} out of bounds`);
+      }
+      return {
+        get value() { return parent.items[idx]; },
+        set value(v: RuntimeVal) { parent.items[idx] = v; },
+      };
+    }
+    checkSliceAlive(parent);
+    if (idx < 0 || idx >= parent.len) {
+      throw new RuntimeError(`Slice index ${idx} out of bounds`);
+    }
+    const pos = parent.offset + idx;
+    return {
+      get value() { return parent.backing[pos]; },
+      set value(v: RuntimeVal) { parent.backing[pos] = v; },
+    };
+  }
+
+  function evalLValueRef(lv: LValue, env: Env): RuntimeVal {
+    if (lv.kind === "var") {
+      return env.lookupCell(lv.name).value;
+    }
+    if (lv.kind === "field") {
+      const parent = evalLValueRef(lv.target, env) as StructVal;
+      return parent.fields[lv.field];
+    }
+    const parent = evalLValueRef(lv.target, env) as ArrayVal | SliceVal;
+    const idx = evalExpr(lv.index, env) as number;
+    if (parent.__kind === "array") {
+      if (idx < 0 || idx >= parent.items.length) {
+        throw new RuntimeError(`Array index ${idx} out of bounds`);
+      }
+      return parent.items[idx];
+    }
+    checkSliceAlive(parent);
+    if (idx < 0 || idx >= parent.len) {
+      throw new RuntimeError(`Slice index ${idx} out of bounds`);
+    }
+    return parent.backing[parent.offset + idx];
+  }
+
+  function evalExpr(expr: Expr, env: Env): RuntimeVal {
+    tick();
+    switch (expr.kind) {
+      case "int":
+      case "float":
+      case "char":
+      case "string":
+      case "bool":
+        return expr.value;
+
+      case "var": {
+        try {
+          return env.lookupCell(expr.name).value;
+        } catch {
+          if (funcs.has(expr.name)) {
+            return { __kind: "fn", name: expr.name };
+          }
+          throw new RuntimeError(`Undefined variable '${expr.name}'`);
+        }
+      }
+
+      case "borrow":
+        throw new RuntimeError("Unexpected bare borrow expression");
+
+      case "unary": {
+        const v = evalExpr(expr.operand, env);
+        if (expr.op === "-") return -(v as number);
+        if (expr.op === "!") return !(v as boolean);
+        return ~(v as number);
+      }
+
+      case "binary": {
+        if (expr.op === "&&") {
+          return (evalExpr(expr.left, env) as boolean) && (evalExpr(expr.right, env) as boolean);
+        }
+        if (expr.op === "||") {
+          return (evalExpr(expr.left, env) as boolean) || (evalExpr(expr.right, env) as boolean);
+        }
+        const l = evalExpr(expr.left, env);
+        const r = evalExpr(expr.right, env);
+        if (expr.op === "==" || expr.op === "!=") {
+          const eq =
+            l && r && typeof l === "object" && typeof r === "object" && l.__kind === "enum" && r.__kind === "enum"
+              ? l.variant === r.variant
+              : l === r;
+          return expr.op === "==" ? eq : !eq;
+        }
+        const a = l as number;
+        const b = r as number;
+        switch (expr.op) {
+          case "+": return a + b;
+          case "-": return a - b;
+          case "*": return a * b;
+          case "/":
+            if (b === 0) throw new RuntimeError("Division by zero");
+            return Number.isInteger(a) && Number.isInteger(b) ? Math.trunc(a / b) : a / b;
+          case "%":
+            if (b === 0) throw new RuntimeError("Modulo by zero");
+            return a % b;
+          case "&": return a & b;
+          case "|": return a | b;
+          case "^": return a ^ b;
+          case "<<": return a << b;
+          case ">>": return a >> b;
+          case "<": return a < b;
+          case "<=": return a <= b;
+          case ">": return a > b;
+          case ">=": return a >= b;
+        }
+      }
+
+      case "cast": {
+        const v = evalExpr(expr.expr, env) as number;
+        const target = resolveValueType(expr.targetType);
+        if (isIntType(target)) {
+          const truncated = Math.trunc(v);
+          if (target.kind === "prim" && target.name === "u8") return truncated & 0xff;
+          if (target.kind === "prim" && target.name === "u16") return truncated & 0xffff;
+          if (target.kind === "prim" && target.name === "u32") return truncated >>> 0;
+          return truncated;
+        }
+        return Number(v);
+      }
+
+      case "field": {
+        if (expr.target.kind === "var") {
+          if (enums.has(expr.target.name)) {
+            return { __kind: "enum", name: expr.target.name, variant: expr.field };
+          }
+          if (unions.has(expr.target.name)) {
+            return { __kind: "union", name: expr.target.name, variant: expr.field };
+          }
+        }
+        const target = evalExpr(expr.target, env);
+        if (expr.field === "len") {
+          if (typeof target === "string") return target.length;
+          if (target && typeof target === "object") {
+            if (target.__kind === "array") return target.items.length;
+            if (target.__kind === "slice") {
+              checkSliceAlive(target);
+              return target.len;
+            }
+          }
+        }
+        return (target as StructVal).fields[expr.field];
+      }
+
+      case "member_call": {
+        if (expr.target.kind === "var" && unions.has(expr.target.name)) {
+          const payload = cloneValue(evalExpr(expr.args[0]!, env));
+          return {
+            __kind: "union",
+            name: expr.target.name,
+            variant: expr.member,
+            payload,
+          };
+        }
+        throw new RuntimeError(`Unsupported member call '.${expr.member}'`);
+      }
+
+      case "index": {
+        const target = evalExpr(expr.target, env);
+        const idx = evalExpr(expr.index, env) as number;
+        if (typeof target === "string") {
+          if (idx < 0 || idx >= target.length) {
+            throw new RuntimeError(`String index ${idx} out of bounds (len ${target.length})`);
+          }
+          return target.charCodeAt(idx);
+        }
+        const seq = target as ArrayVal | SliceVal;
+        if (seq.__kind === "array") {
+          if (idx < 0 || idx >= seq.items.length) {
+            throw new RuntimeError(`Array index ${idx} out of bounds (len ${seq.items.length})`);
+          }
+          return seq.items[idx];
+        }
+        checkSliceAlive(seq);
+        if (idx < 0 || idx >= seq.len) {
+          throw new RuntimeError(`Slice index ${idx} out of bounds (len ${seq.len})`);
+        }
+        return seq.backing[seq.offset + idx];
+      }
+
+      case "slice_view": {
+        const target = evalExpr(expr.target, env);
+        const start = evalExpr(expr.start, env) as number;
+        const end = evalExpr(expr.end, env) as number;
+        if (typeof target === "string") {
+          if (start < 0 || end < start || end > target.length) {
+            throw new RuntimeError(`String slice [${start}..${end}] out of range (len ${target.length})`);
+          }
+          return target.slice(start, end);
+        }
+        const seq = target as ArrayVal | SliceVal;
+        if (seq.__kind === "array") {
+          if (start < 0 || end < start || end > seq.items.length) {
+            throw new RuntimeError(`Slice bounds [${start}..${end}] out of range (len ${seq.items.length})`);
+          }
+          return {
+            __kind: "slice",
+            backing: seq.items,
+            offset: start,
+            len: end - start,
+          };
+        }
+        checkSliceAlive(seq);
+        if (start < 0 || end < start || end > seq.len) {
+          throw new RuntimeError(`Slice bounds [${start}..${end}] out of range (len ${seq.len})`);
+        }
+        return {
+          __kind: "slice",
+          backing: seq.backing,
+          offset: seq.offset + start,
+          len: end - start,
+          arena: seq.arena,
+        };
+      }
+
+      case "array_lit":
+        return {
+          __kind: "array",
+          items: expr.elements.map((e) => cloneValue(evalExpr(e, env))),
+        };
+
+      case "alloc": {
+        const arena = env.lookupArena(expr.arena);
+        const count = evalExpr(expr.count, env) as number;
+        if (count < 0) throw new RuntimeError(`Negative alloc count: ${count}`);
+        const backing = Array.from({ length: count }, () => defaultValueFor(expr.elemType));
+        return { __kind: "slice", backing, offset: 0, len: count, arena };
+      }
+
+      case "struct_init": {
+        const fields: Record<string, RuntimeVal> = {};
+        for (const f of expr.fields) {
+          fields[f.name] = cloneValue(evalExpr(f.value, env));
+        }
+        return { __kind: "struct", name: expr.name, fields };
+      }
+
+      case "json_obj": {
+        const toPlain = (e: Expr): unknown => {
+          if (e.kind === "json_obj") {
+            const o: Record<string, unknown> = {};
+            for (const f of e.fields) o[f.name] = toPlain(f.value);
+            return o;
+          }
+          return runtimeValToPlain(evalExpr(e, env));
+        };
+        return JSON.stringify(toPlain(expr));
+      }
+
+      case "json_encode": {
+        return JSON.stringify(runtimeValToPlain(evalExpr(expr.value, env)));
+      }
+
+      case "json_parse": {
+        const raw = evalExpr(expr.source, env) as string;
+        const base = defaultValueFor(expr.targetType);
+        try {
+          const parsed = JSON.parse(raw);
+          return hydrateFromJson(parsed, expr.targetType);
+        } catch {
+          return base;
+        }
+      }
+
+      case "call": {
+        if (expr.func === "print" || expr.func === "println") {
+          const rendered = expr.args.map((a) => formatRuntimeVal(evalExpr(a, env))).join(" ");
+          stdoutChunks.push(expr.func === "println" ? rendered + "\n" : rendered);
+          return undefined;
+        }
+
+        let fn = funcs.get(expr.func);
+        if (!fn) {
+          // Try calling through a function pointer variable/parameter
+          try {
+            const v = env.lookupCell(expr.func).value;
+            if (v && typeof v === "object" && v.__kind === "fn") {
+              fn = funcs.get(v.name);
+            }
+          } catch {
+            // not a local var
+          }
+        }
+        if (!fn) {
+          const baseName = expr.func.includes("__")
+            ? expr.func.split("__").pop()!
+            : expr.func;
+          const ext = externs[expr.func] ?? externs[baseName];
+          if (!ext) {
+            throw new RuntimeError(`No interpreter implementation for extern '${expr.func}'`);
+          }
+          const argVals = expr.args.map((a) => evalExpr(a, env));
+          return ext(...argVals);
+        }
+
+        const callEnv = new Env();
+        callEnv.pushScope();
+        for (let i = 0; i < fn.params.length; i++) {
+          const param = fn.params[i]!;
+          const arg = expr.args[i]!;
+          if (param.type.type.kind === "arena" && arg.kind === "borrow" && arg.target.kind === "var") {
+            callEnv.defineArena(param.name, env.lookupArena(arg.target.name), false);
+          } else if (arg.kind === "borrow") {
+            callEnv.defineCell(param.name, getLValueCell(arg.target, env));
+          } else {
+            callEnv.define(param.name, cloneValue(evalExpr(arg, env)));
+          }
+        }
+
+        try {
+          runBlock(fn.body, callEnv);
+        } catch (sig) {
+          if (sig instanceof ReturnSignal) {
+            return sig.value;
+          }
+          throw sig;
+        } finally {
+          callEnv.popScope();
+        }
+        return undefined;
+      }
+    }
+  }
+
+  const mainFn = funcs.get("main");
+  if (!mainFn) {
+    throw new RuntimeError("No 'main' function found");
+  }
+
+  const mainEnv = new Env();
+  mainEnv.pushScope();
+  let exitValue: RuntimeVal = undefined;
+  try {
+    runBlock(mainFn.body, mainEnv);
+  } catch (sig) {
+    if (sig instanceof ReturnSignal) {
+      exitValue = sig.value;
+    } else {
+      throw sig;
+    }
+  } finally {
+    mainEnv.popScope();
+  }
+
+  return { exitValue, stdout: stdoutChunks.join("") };
+}

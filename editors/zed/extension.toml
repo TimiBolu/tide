@@ -1,0 +1,11 @@
+id = "tide"
+name = "Tide"
+description = "Tide language support and Language Server (tide-lsp)"
+version = "1.2.0"
+schema_version = 1
+authors = ["Tide Contributors"]
+repository = "https://github.com/tide-lang/tide"
+
+[language_servers.tide-lsp]
+name = "Tide Language Server"
+languages = ["Tide"]

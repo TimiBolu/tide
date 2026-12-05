@@ -1,0 +1,77 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Tide",
+  "scopeName": "source.tide",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#chars" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#numbers" },
+    { "include": "#functions" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.line.double-slash.tide", "match": "//.*$" },
+        { "name": "comment.block.tide", "begin": "/\\*", "end": "\\*/" }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.tide",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [{ "name": "constant.character.escape.tide", "match": "\\\\." }]
+    },
+    "chars": {
+      "name": "string.quoted.single.tide",
+      "match": "'(\\\\.|[^'\\\\])'"
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.tide",
+          "match": "\\b(if|else|while|for|match|case|default|break|continue|return|defer|arena)\\b"
+        },
+        {
+          "name": "keyword.declaration.tide",
+          "match": "\\b(pub|import|const|type|struct|enum|union|extern|function|fn|let|var|mut|as)\\b"
+        },
+        {
+          "name": "support.function.builtin.tide",
+          "match": "\\b(alloc|json|json_parse|print|println)\\b"
+        },
+        {
+          "name": "constant.language.boolean.tide",
+          "match": "\\b(true|false)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "storage.type.primitive.tide",
+          "match": "\\b(int|i8|i16|i32|i64|u8|u16|u32|u64|f32|f64|bool|string|void|Arena)\\b"
+        },
+        {
+          "name": "entity.name.type.tide",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "name": "constant.numeric.tide",
+      "match": "\\b(0[xX][0-9a-fA-F_]+|0[bB][01_]+|[0-9][0-9_]*(\\.[0-9_]+)?)\\b"
+    },
+    "functions": {
+      "name": "entity.name.function.tide",
+      "match": "\\b([a-z_][A-Za-z0-9_]*)\\s*(?=\\()"
+    },
+    "operators": {
+      "name": "keyword.operator.tide",
+      "match": "(\\.\\.|<<=|>>=|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=|==|!=|<=|>=|&&|\\|\\||<<|>>|[+\\-*/%&|^~!<>]=?)"
+    }
+  }
+}

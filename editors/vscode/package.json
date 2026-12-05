@@ -1,0 +1,25 @@
+{
+  "name": "tide-lang",
+  "displayName": "Tide Language",
+  "description": "Syntax highlighting for Tide (.tide) — compile-time memory-safe systems language targeting Odin",
+  "version": "1.2.0",
+  "engines": { "vscode": "^1.75.0" },
+  "categories": ["Programming Languages"],
+  "contributes": {
+    "languages": [
+      {
+        "id": "tide",
+        "aliases": ["Tide", "tide"],
+        "extensions": [".tide"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "tide",
+        "scopeName": "source.tide",
+        "path": "./syntaxes/tide.tmLanguage.json"
+      }
+    ]
+  }
+}

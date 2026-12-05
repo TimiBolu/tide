@@ -1,0 +1,14 @@
+import "std/math";
+import "std/strings";
+
+function main(): i32 {
+    let root: f64 = math_sqrt(81.0);
+    let clamped: i32 = math_clamp_i32(150, 0, 100);
+    let has_tide: bool = str_contains("hello tide language", "tide");
+    let idx: int = str_index("hello tide", "tide");
+    let hits: int = str_count("banana", "an");
+
+    println("sqrt:", root, "clamp:", clamped);
+    println("contains:", has_tide, "index:", idx, "count:", hits);
+    return 0;
+}

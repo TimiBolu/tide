@@ -1,0 +1,874 @@
+import type {
+  EnumDecl,
+  Expr,
+  FuncDecl,
+  LValue,
+  ParamType,
+  Program,
+  ReturnType,
+  Stmt,
+  StructDecl,
+  TideType,
+  UnionDecl,
+  ValueType,
+} from "./ast";
+
+// ============================================================================
+// Tide v0.2 — Deterministic Odin Code Emitter
+// ============================================================================
+
+interface GlobalCtx {
+  structs: Map<string, StructDecl>;
+  enums: Map<string, EnumDecl>;
+  unions: Map<string, UnionDecl>;
+  consts: Map<string, TideType>;
+  funcReturnTypes: Map<string, ReturnType>;
+  odinExternCalls: Map<string, string>; // Tide local name -> "_odin_pkg.sym"
+}
+
+interface EmitCtx {
+  global: GlobalCtx;
+  refParams: Map<string, TideType>;
+  varTypes: Map<string, TideType>;
+  arenaParams: Set<string>;
+  localArenas: Set<string>;
+}
+
+export function emitOdin(prog: Program): string {
+  const lines: string[] = ["package main", ""];
+
+  const usesArena = programUsesArena(prog);
+  const usesFmt = programUsesFmt(prog);
+  const usesJsonEncode = programUsesJsonKind(prog, "encode");
+  const usesJsonParse = programUsesJsonKind(prog, "parse");
+  const usesJson = usesJsonEncode || usesJsonParse;
+
+  // Collect Odin package externs (e.g. extern "core:math" function sqrt_f64(...))
+  const odinPkgAliases = new Map<string, string>();
+  const odinExternCalls = new Map<string, string>();
+  const cExterns = [];
+
+  for (const ex of prog.externs ?? []) {
+    if (ex.odinPkg) {
+      let alias = odinPkgAliases.get(ex.odinPkg);
+      if (!alias) {
+        const safeSlug = ex.odinPkg.replace(/[^A-Za-z0-9]/g, "_");
+        alias = `_tide_${safeSlug}`;
+        odinPkgAliases.set(ex.odinPkg, alias);
+      }
+      odinExternCalls.set(ex.name, `${alias}.${ex.odinName ?? ex.name}`);
+    } else {
+      cExterns.push(ex);
+    }
+  }
+
+  // Only emit Odin package imports that are actually referenced in the program
+  const usedExternNames = new Set(
+    [...odinExternCalls.keys()].filter((name) => programCallsFunc(prog, name))
+  );
+  const usedPkgAliases = new Map<string, string>();
+  for (const ex of prog.externs ?? []) {
+    if (ex.odinPkg && usedExternNames.has(ex.name)) {
+      usedPkgAliases.set(ex.odinPkg, odinPkgAliases.get(ex.odinPkg)!);
+    }
+  }
+
+  if (usesArena) lines.push('import "core:mem"');
+  if (usesFmt) lines.push('import "core:fmt"');
+  if (usesJson) lines.push('import _tide_json "core:encoding/json"');
+  for (const [pkg, alias] of usedPkgAliases) {
+    lines.push(`import ${alias} "${pkg}"`);
+  }
+  if (usesArena || usesFmt || usesJson || usedPkgAliases.size > 0) lines.push("");
+
+  if (usesJsonEncode) {
+    lines.push(
+      "_tide_to_json :: proc(v: any) -> string {",
+      "    data, err := _tide_json.marshal(v, {}, context.temp_allocator)",
+      '    if err != nil { return "null" }',
+      "    return string(data)",
+      "}",
+      ""
+    );
+  }
+  if (usesJsonParse) {
+    lines.push(
+      "_tide_from_json :: proc($T: typeid, s: string) -> T {",
+      "    out: T",
+      "    _ = _tide_json.unmarshal(transmute([]u8)s, &out, .JSON, context.temp_allocator)",
+      "    return out",
+      "}",
+      ""
+    );
+  }
+
+  const global: GlobalCtx = {
+    structs: new Map(prog.structs.map((s) => [s.name, s])),
+    enums: new Map((prog.enums ?? []).map((e) => [e.name, e])),
+    unions: new Map((prog.unions ?? []).map((u) => [u.name, u])),
+    consts: new Map((prog.consts ?? []).map((c) => [c.name, c.type])),
+    funcReturnTypes: new Map([
+      ...(prog.externs ?? []).map((f) => [f.name, f.returnType] as const),
+      ...prog.functions.map((f) => [f.name, f.returnType] as const),
+    ]),
+    odinExternCalls,
+  };
+
+  // Top-level constants
+  if ((prog.consts ?? []).length > 0) {
+    const emptyCtx: EmitCtx = {
+      global,
+      refParams: new Map(),
+      varTypes: new Map(),
+      arenaParams: new Set(),
+      localArenas: new Set(),
+    };
+    for (const c of prog.consts ?? []) {
+      lines.push(`${c.name}: ${emitTideType(c.type)} : ${emitExpr(c.value, emptyCtx, c.type)}`);
+    }
+    lines.push("");
+  }
+
+  // Type aliases
+  if ((prog.typeAliases ?? []).length > 0) {
+    for (const a of prog.typeAliases ?? []) {
+      lines.push(`${a.name} :: ${emitTideType(a.target)}`);
+    }
+    lines.push("");
+  }
+
+  // Enums
+  for (const e of prog.enums ?? []) {
+    lines.push(`${e.name} :: enum {`);
+    for (const v of e.variants) {
+      lines.push(`    ${v.name},`);
+    }
+    lines.push("}", "");
+  }
+
+  // Structs
+  for (const s of prog.structs) {
+    lines.push(`${s.name} :: struct {`);
+    for (const f of s.fields) {
+      lines.push(`    ${f.name}: ${emitTideType(f.type)},`);
+    }
+    lines.push("}", "");
+  }
+
+  // Tagged Unions (wrapper structs guarantee distinct variant types in Odin)
+  for (const u of prog.unions ?? []) {
+    const variantNames: string[] = [];
+    for (const v of u.variants) {
+      const wName = `${u.name}_${v.name}`;
+      variantNames.push(wName);
+      if (v.payload) {
+        lines.push(`${wName} :: struct { value: ${emitTideType(v.payload)} }`);
+      } else {
+        lines.push(`${wName} :: struct {}`);
+      }
+    }
+    lines.push(`${u.name} :: union { ${variantNames.join(", ")} }`, "");
+  }
+
+  // Extern C FFI declarations
+  if (cExterns.length > 0) {
+    lines.push("foreign {");
+    for (const ex of cExterns) {
+      const params = ex.params
+        .map((p) => `${p.name}: ${emitParamType(p.type)}`)
+        .join(", ");
+      const ret = emitReturnType(ex.returnType);
+      lines.push(`    ${ex.name} :: proc "c" (${params})${ret} ---`);
+    }
+    lines.push("}", "");
+  }
+
+  // Functions
+  let hasNonVoidMain = false;
+  for (const fn of prog.functions) {
+    const isNonVoidMain = fn.name === "main" && fn.returnType.kind !== "void";
+    if (isNonVoidMain) hasNonVoidMain = true;
+    emitFunction(fn, isNonVoidMain ? "tide_main" : fn.name, global, lines);
+    lines.push("");
+  }
+
+  if (hasNonVoidMain) {
+    lines.push("main :: proc() {");
+    lines.push("    _ = tide_main()");
+    lines.push("}", "");
+  }
+
+  return lines.join("\n");
+}
+
+function walkStmts(stmts: Stmt[], visitor: (s: Stmt) => boolean): boolean {
+  for (const s of stmts) {
+    if (visitor(s)) return true;
+    if (s.kind === "if") {
+      if (walkStmts(s.thenBranch, visitor)) return true;
+      if (s.elseBranch && walkStmts(s.elseBranch, visitor)) return true;
+    } else if (s.kind === "while" || s.kind === "for" || s.kind === "arena" || s.kind === "defer") {
+      if (walkStmts(s.body, visitor)) return true;
+    } else if (s.kind === "match") {
+      for (const arm of s.arms) {
+        if (walkStmts(arm.body, visitor)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function exprContainsCall(expr: Expr, names: Set<string>): boolean {
+  switch (expr.kind) {
+    case "call":
+      return names.has(expr.func) || expr.args.some((a) => exprContainsCall(a, names));
+    case "member_call":
+      return (
+        exprContainsCall(expr.target, names) ||
+        expr.args.some((a) => exprContainsCall(a, names))
+      );
+    case "unary":
+      return exprContainsCall(expr.operand, names);
+    case "binary":
+      return exprContainsCall(expr.left, names) || exprContainsCall(expr.right, names);
+    case "cast":
+      return exprContainsCall(expr.expr, names);
+    case "field":
+      return exprContainsCall(expr.target, names);
+    case "index":
+      return exprContainsCall(expr.target, names) || exprContainsCall(expr.index, names);
+    case "slice_view":
+      return (
+        exprContainsCall(expr.target, names) ||
+        exprContainsCall(expr.start, names) ||
+        exprContainsCall(expr.end, names)
+      );
+    case "array_lit":
+      return expr.elements.some((e) => exprContainsCall(e, names));
+    case "alloc":
+      return exprContainsCall(expr.count, names);
+    case "struct_init":
+      return expr.fields.some((f) => exprContainsCall(f.value, names));
+    case "json_obj":
+      return expr.fields.some((f) => exprContainsCall(f.value, names));
+    case "json_encode":
+      return exprContainsCall(expr.value, names);
+    case "json_parse":
+      return exprContainsCall(expr.source, names);
+    default:
+      return false;
+  }
+}
+
+function exprHasJson(expr: Expr, mode: "encode" | "parse"): boolean {
+  switch (expr.kind) {
+    case "json_obj":
+      return mode === "encode" || expr.fields.some((f) => exprHasJson(f.value, mode));
+    case "json_encode":
+      return mode === "encode" || exprHasJson(expr.value, mode);
+    case "json_parse":
+      return mode === "parse" || exprHasJson(expr.source, mode);
+    case "call":
+      return expr.args.some((a) => exprHasJson(a, mode));
+    case "member_call":
+      return exprHasJson(expr.target, mode) || expr.args.some((a) => exprHasJson(a, mode));
+    case "unary":
+      return exprHasJson(expr.operand, mode);
+    case "binary":
+      return exprHasJson(expr.left, mode) || exprHasJson(expr.right, mode);
+    case "cast":
+      return exprHasJson(expr.expr, mode);
+    case "field":
+      return exprHasJson(expr.target, mode);
+    case "index":
+      return exprHasJson(expr.target, mode) || exprHasJson(expr.index, mode);
+    case "slice_view":
+      return (
+        exprHasJson(expr.target, mode) ||
+        exprHasJson(expr.start, mode) ||
+        exprHasJson(expr.end, mode)
+      );
+    case "array_lit":
+      return expr.elements.some((e) => exprHasJson(e, mode));
+    case "alloc":
+      return exprHasJson(expr.count, mode);
+    case "struct_init":
+      return expr.fields.some((f) => exprHasJson(f.value, mode));
+    default:
+      return false;
+  }
+}
+
+function programUsesJsonKind(prog: Program, mode: "encode" | "parse"): boolean {
+  return prog.functions.some((f) =>
+    walkStmts(f.body, (s) => {
+      if (s.kind === "expr") return exprHasJson(s.expr, mode);
+      if (s.kind === "var") return exprHasJson(s.init, mode);
+      if (s.kind === "assign") return exprHasJson(s.value, mode);
+      if (s.kind === "if") return exprHasJson(s.cond, mode);
+      if (s.kind === "while") return exprHasJson(s.cond, mode);
+      if (s.kind === "for") {
+        return (
+          exprHasJson(s.init.init, mode) ||
+          exprHasJson(s.cond, mode) ||
+          exprHasJson(s.step.value, mode)
+        );
+      }
+      if (s.kind === "match") return exprHasJson(s.subject, mode);
+      if (s.kind === "return" && s.value) return exprHasJson(s.value, mode);
+      return false;
+    })
+  );
+}
+
+function programUsesArena(prog: Program): boolean {
+  return prog.functions.some(
+    (f) =>
+      f.params.some((p) => p.type.type.kind === "arena") ||
+      walkStmts(f.body, (s) => s.kind === "arena")
+  );
+}
+
+function programCallsFunc(prog: Program, name: string): boolean {
+  const names = new Set([name]);
+  return prog.functions.some((f) =>
+    walkStmts(f.body, (s) => {
+      if (s.kind === "expr") return exprContainsCall(s.expr, names);
+      if (s.kind === "var") return exprContainsCall(s.init, names);
+      if (s.kind === "assign") return exprContainsCall(s.value, names);
+      if (s.kind === "if") return exprContainsCall(s.cond, names);
+      if (s.kind === "while") return exprContainsCall(s.cond, names);
+      if (s.kind === "for") {
+        return (
+          exprContainsCall(s.init.init, names) ||
+          exprContainsCall(s.cond, names) ||
+          exprContainsCall(s.step.value, names)
+        );
+      }
+      if (s.kind === "match") return exprContainsCall(s.subject, names);
+      if (s.kind === "return" && s.value) return exprContainsCall(s.value, names);
+      return false;
+    })
+  );
+}
+
+function programUsesFmt(prog: Program): boolean {
+  return programCallsFunc(prog, "print") || programCallsFunc(prog, "println");
+}
+
+function emitValueType(t: ValueType): string {
+  switch (t.kind) {
+    case "prim":
+      return t.name;
+    case "named":
+      return t.name;
+    case "array":
+      return `[${t.size}]${emitValueType(t.elem)}`;
+    case "fn":
+      return `proc(${t.params.map(emitValueType).join(", ")})${emitReturnType(t.returnType)}`;
+  }
+}
+
+function emitTideType(t: TideType): string {
+  if (t.kind === "slice") return `[]${emitValueType(t.elem)}`;
+  if (t.kind === "arena") return "mem.Allocator";
+  return emitValueType(t);
+}
+
+function emitReturnType(t: ReturnType): string {
+  if (t.kind === "void") return "";
+  return ` -> ${emitTideType(t)}`;
+}
+
+function emitParamType(p: ParamType): string {
+  if (p.type.kind === "arena") return "mem.Allocator";
+  if (p.kind === "value") return emitTideType(p.type);
+  return `^${emitTideType(p.type)}`;
+}
+
+function emitFunction(
+  fn: FuncDecl,
+  emitName: string,
+  global: GlobalCtx,
+  lines: string[]
+): void {
+  const refParams = new Map<string, TideType>();
+  const varTypes = new Map<string, TideType>();
+  const arenaParams = new Set<string>();
+  const localArenas = new Set<string>();
+
+  for (const p of fn.params) {
+    varTypes.set(p.name, p.type.type);
+    if (p.type.type.kind === "arena") {
+      arenaParams.add(p.name);
+    } else if (p.type.kind === "ref") {
+      refParams.set(p.name, p.type.type);
+    }
+  }
+
+  const ctx: EmitCtx = { global, refParams, varTypes, arenaParams, localArenas };
+  const params = fn.params
+    .map((p) => `${p.name}: ${emitParamType(p.type)}`)
+    .join(", ");
+  const ret = emitReturnType(fn.returnType);
+
+  lines.push(`${emitName} :: proc(${params})${ret} {`);
+  emitBlock(fn.body, ctx, "    ", lines);
+  // Odin's return-path checker doesn't treat exhaustive enum/union switches as terminating without a fallback
+  const lastStmt = fn.body[fn.body.length - 1];
+  if (fn.returnType.kind !== "void" && lastStmt?.kind === "match") {
+    lines.push("    unreachable()");
+  }
+  lines.push("}");
+}
+
+function emitBlock(
+  stmts: Stmt[],
+  ctx: EmitCtx,
+  indent: string,
+  lines: string[]
+): void {
+  for (const stmt of stmts) {
+    emitStmt(stmt, ctx, indent, lines);
+  }
+}
+
+function emitStmt(
+  stmt: Stmt,
+  ctx: EmitCtx,
+  indent: string,
+  lines: string[]
+): void {
+  switch (stmt.kind) {
+    case "var": {
+      const inferredType = stmt.type ?? guessExprType(stmt.init, ctx);
+      if (inferredType) {
+        ctx.varTypes.set(stmt.name, inferredType);
+        lines.push(
+          `${indent}${stmt.name}: ${emitTideType(inferredType)} = ${emitExpr(stmt.init, ctx, inferredType)}`
+        );
+      } else {
+        lines.push(`${indent}${stmt.name} := ${emitExpr(stmt.init, ctx)}`);
+      }
+      break;
+    }
+
+    case "assign": {
+      const lhs = emitLValue(stmt.target, ctx, true);
+      const rhs = emitExpr(stmt.value, ctx);
+      const rawOp = stmt.op ?? "=";
+      const op = rawOp === "^=" ? "~=" : rawOp;
+      lines.push(`${indent}${lhs} ${op} ${rhs}`);
+      break;
+    }
+
+    case "if": {
+      lines.push(`${indent}if ${emitExpr(stmt.cond, ctx)} {`);
+      emitBlock(stmt.thenBranch, ctx, indent + "    ", lines);
+      if (stmt.elseBranch) {
+        lines.push(`${indent}} else {`);
+        emitBlock(stmt.elseBranch, ctx, indent + "    ", lines);
+      }
+      lines.push(`${indent}}`);
+      break;
+    }
+
+    case "while": {
+      lines.push(`${indent}for ${emitExpr(stmt.cond, ctx)} {`);
+      emitBlock(stmt.body, ctx, indent + "    ", lines);
+      lines.push(`${indent}}`);
+      break;
+    }
+
+    case "for": {
+      const initType = stmt.init.type ?? guessExprType(stmt.init.init, ctx);
+      if (initType) ctx.varTypes.set(stmt.init.name, initType);
+      const initStr = initType
+        ? `${stmt.init.name}: ${emitTideType(initType)} = ${emitExpr(stmt.init.init, ctx, initType)}`
+        : `${stmt.init.name} := ${emitExpr(stmt.init.init, ctx)}`;
+      const condStr = emitExpr(stmt.cond, ctx);
+      const stepStr = `${emitLValue(stmt.step.target, ctx, true)} ${stmt.step.op ?? "="} ${emitExpr(stmt.step.value, ctx)}`;
+      lines.push(`${indent}for ${initStr}; ${condStr}; ${stepStr} {`);
+      emitBlock(stmt.body, ctx, indent + "    ", lines);
+      lines.push(`${indent}}`);
+      break;
+    }
+
+    case "match": {
+      emitMatchStmt(stmt, ctx, indent, lines);
+      break;
+    }
+
+    case "arena": {
+      const size = stmt.sizeBytes ?? 65536;
+      lines.push(`${indent}{`);
+      const inner = indent + "    ";
+      lines.push(`${inner}${stmt.name}_buf: [${size}]u8`);
+      lines.push(`${inner}${stmt.name}: mem.Arena`);
+      lines.push(`${inner}mem.arena_init(&${stmt.name}, ${stmt.name}_buf[:])`);
+      lines.push(`${inner}${stmt.name}_alloc := mem.arena_allocator(&${stmt.name})`);
+      lines.push(`${inner}_ = ${stmt.name}_alloc`);
+      ctx.localArenas.add(stmt.name);
+      emitBlock(stmt.body, ctx, inner, lines);
+      ctx.localArenas.delete(stmt.name);
+      lines.push(`${indent}}`);
+      break;
+    }
+
+    case "defer": {
+      lines.push(`${indent}defer {`);
+      emitBlock(stmt.body, ctx, indent + "    ", lines);
+      lines.push(`${indent}}`);
+      break;
+    }
+
+    case "break": {
+      lines.push(`${indent}break`);
+      break;
+    }
+
+    case "continue": {
+      lines.push(`${indent}continue`);
+      break;
+    }
+
+    case "return": {
+      if (stmt.value) {
+        lines.push(`${indent}return ${emitExpr(stmt.value, ctx)}`);
+      } else {
+        lines.push(`${indent}return`);
+      }
+      break;
+    }
+
+    case "expr": {
+      lines.push(`${indent}${emitExpr(stmt.expr, ctx)}`);
+      break;
+    }
+  }
+}
+
+function guessExprType(expr: Expr, ctx: EmitCtx): TideType | undefined {
+  switch (expr.kind) {
+    case "int":
+      return { kind: "prim", name: "i32" };
+    case "float":
+      return { kind: "prim", name: "f64" };
+    case "char":
+      return { kind: "prim", name: "u8" };
+    case "string":
+    case "json_obj":
+    case "json_encode":
+      return { kind: "prim", name: "string" };
+    case "bool":
+      return { kind: "prim", name: "bool" };
+    case "var":
+      return ctx.varTypes.get(expr.name) ?? ctx.global.consts.get(expr.name);
+    case "unary":
+      return expr.op === "!" ? { kind: "prim", name: "bool" } : guessExprType(expr.operand, ctx);
+    case "binary":
+      if (
+        expr.op === "==" || expr.op === "!=" || expr.op === "<" ||
+        expr.op === "<=" || expr.op === ">" || expr.op === ">=" ||
+        expr.op === "&&" || expr.op === "||"
+      ) {
+        return { kind: "prim", name: "bool" };
+      }
+      return guessExprType(expr.left, ctx);
+    case "cast":
+      return expr.targetType;
+    case "struct_init":
+      return { kind: "named", name: expr.name };
+    case "alloc":
+      return { kind: "slice", elem: expr.elemType };
+    case "json_parse":
+      return expr.targetType;
+    case "call": {
+      const rt = ctx.global.funcReturnTypes.get(expr.func);
+      return rt && rt.kind !== "void" ? rt : undefined;
+    }
+    case "field": {
+      if (expr.field === "len") return { kind: "prim", name: "i32" };
+      if (expr.target.kind === "var") {
+        if (ctx.global.enums.has(expr.target.name)) {
+          return { kind: "named", name: expr.target.name };
+        }
+        if (ctx.global.unions.has(expr.target.name)) {
+          return { kind: "named", name: expr.target.name };
+        }
+      }
+      const base = guessExprType(expr.target, ctx);
+      if (base?.kind === "named") {
+        const s = ctx.global.structs.get(base.name);
+        return s?.fields.find((f) => f.name === expr.field)?.type;
+      }
+      return undefined;
+    }
+    case "member_call": {
+      if (expr.target.kind === "var" && ctx.global.unions.has(expr.target.name)) {
+        return { kind: "named", name: expr.target.name };
+      }
+      return undefined;
+    }
+    case "index": {
+      const base = guessExprType(expr.target, ctx);
+      if (base?.kind === "prim" && base.name === "string") return { kind: "prim", name: "u8" };
+      if (base?.kind === "slice" || base?.kind === "array") return base.elem;
+      return undefined;
+    }
+    case "slice_view": {
+      const base = guessExprType(expr.target, ctx);
+      if (base?.kind === "prim" && base.name === "string") return base;
+      if (base?.kind === "slice" || base?.kind === "array") {
+        return { kind: "slice", elem: base.elem };
+      }
+      return undefined;
+    }
+    default:
+      return undefined;
+  }
+}
+
+function emitMatchStmt(
+  stmt: Extract<Stmt, { kind: "match" }>,
+  ctx: EmitCtx,
+  indent: string,
+  lines: string[]
+): void {
+  const subjType = guessExprType(stmt.subject, ctx);
+  const subjIsRef =
+    stmt.subject.kind === "var" && ctx.refParams.has(stmt.subject.name);
+  const subjStr = `${emitExpr(stmt.subject, ctx)}${subjIsRef ? "^" : ""}`;
+
+  const unionDecl =
+    subjType?.kind === "named" ? ctx.global.unions.get(subjType.name) : undefined;
+  const enumDecl =
+    subjType?.kind === "named" ? ctx.global.enums.get(subjType.name) : undefined;
+  const hasDefault = stmt.arms.some((a) => a.kind === "default");
+
+  if (unionDecl) {
+    const switchKw = hasDefault ? "#partial switch" : "switch";
+    lines.push(`${indent}${switchKw} _m in ${subjStr} {`);
+    for (const arm of stmt.arms) {
+      if (arm.kind === "default") {
+        lines.push(`${indent}case:`);
+        emitBlock(arm.body, ctx, indent + "    ", lines);
+      } else {
+        const vName = arm.variant!;
+        const wName = `${unionDecl.name}_${vName}`;
+        lines.push(`${indent}case ${wName}:`);
+        if (arm.binding) {
+          const variant = unionDecl.variants.find((v) => v.name === vName);
+          if (variant?.payload) {
+            ctx.varTypes.set(arm.binding, variant.payload);
+          }
+          lines.push(`${indent}    ${arm.binding} := _m.value`);
+        }
+        emitBlock(arm.body, ctx, indent + "    ", lines);
+      }
+    }
+    lines.push(`${indent}}`);
+  } else if (enumDecl) {
+    const switchKw = hasDefault ? "#partial switch" : "switch";
+    lines.push(`${indent}${switchKw} ${subjStr} {`);
+    for (const arm of stmt.arms) {
+      if (arm.kind === "default") {
+        lines.push(`${indent}case:`);
+      } else {
+        lines.push(`${indent}case .${arm.variant!}:`);
+      }
+      emitBlock(arm.body, ctx, indent + "    ", lines);
+    }
+    lines.push(`${indent}}`);
+  } else {
+    // Primitive switch
+    lines.push(`${indent}switch ${subjStr} {`);
+    for (const arm of stmt.arms) {
+      if (arm.kind === "default") {
+        lines.push(`${indent}case:`);
+      } else if (arm.literal) {
+        const lit = arm.literal;
+        let litStr = "";
+        if (lit.kind === "int" || lit.kind === "bool") litStr = `${lit.value}`;
+        else if (lit.kind === "char") litStr = `u8('${lit.raw}')`;
+        else if (lit.kind === "string") litStr = JSON.stringify(lit.value);
+        lines.push(`${indent}case ${litStr}:`);
+      }
+      emitBlock(arm.body, ctx, indent + "    ", lines);
+    }
+    lines.push(`${indent}}`);
+  }
+}
+
+function emitLValue(lv: LValue, ctx: EmitCtx, isTopLevel: boolean): string {
+  switch (lv.kind) {
+    case "var": {
+      if (isTopLevel && ctx.refParams.has(lv.name)) {
+        return `${lv.name}^`;
+      }
+      return lv.name;
+    }
+    case "field": {
+      return `${emitLValue(lv.target, ctx, false)}.${lv.field}`;
+    }
+    case "index": {
+      const base = emitLValue(lv.target, ctx, false);
+      const needsDeref =
+        lv.target.kind === "var" && ctx.refParams.has(lv.target.name);
+      return `${base}${needsDeref ? "^" : ""}[${emitExpr(lv.index, ctx)}]`;
+    }
+  }
+}
+
+function emitExpr(expr: Expr, ctx: EmitCtx, expected?: TideType): string {
+  switch (expr.kind) {
+    case "int":
+      return `${expr.value}`;
+    case "float":
+      return expr.raw ?? `${expr.value}`;
+    case "char":
+      return `u8('${expr.raw}')`;
+    case "string":
+      return JSON.stringify(expr.value);
+    case "bool":
+      return `${expr.value}`;
+    case "var":
+      return expr.name;
+    case "borrow": {
+      if (expr.target.kind === "var") {
+        const name = expr.target.name;
+        if (ctx.arenaParams.has(name)) return name;
+        if (ctx.localArenas.has(name)) return `${name}_alloc`;
+        return ctx.refParams.has(name) ? name : `&${name}`;
+      }
+      return `&${emitLValue(expr.target, ctx, false)}`;
+    }
+    case "unary":
+      return `${expr.op}${emitExpr(expr.operand, ctx)}`;
+    case "binary": {
+      // In Odin, bitwise XOR is '~' (not '^')
+      const odinOp = expr.op === "^" ? "~" : expr.op;
+      return `(${emitExpr(expr.left, ctx)} ${odinOp} ${emitExpr(expr.right, ctx)})`;
+    }
+    case "cast":
+      return `${emitValueType(expr.targetType)}(${emitExpr(expr.expr, ctx)})`;
+    case "field": {
+      // Enum.Variant
+      if (expr.target.kind === "var" && ctx.global.enums.has(expr.target.name)) {
+        return `${expr.target.name}.${expr.field}`;
+      }
+      // Union.UnitVariant
+      if (expr.target.kind === "var" && ctx.global.unions.has(expr.target.name)) {
+        return `${expr.target.name}(${expr.target.name}_${expr.field}{})`;
+      }
+      // .len on slice, array, or string
+      if (expr.field === "len") {
+        const targetType = guessExprType(expr.target, ctx);
+        if (
+          targetType?.kind === "slice" ||
+          targetType?.kind === "array" ||
+          (targetType?.kind === "prim" && targetType.name === "string")
+        ) {
+          const isRef =
+            expr.target.kind === "var" && ctx.refParams.has(expr.target.name);
+          return `i32(len(${emitExpr(expr.target, ctx)}${isRef ? "^" : ""}))`;
+        }
+      }
+      return `${emitExpr(expr.target, ctx)}.${expr.field}`;
+    }
+    case "member_call": {
+      // Union.Variant(payload)
+      if (expr.target.kind === "var" && ctx.global.unions.has(expr.target.name)) {
+        const uName = expr.target.name;
+        const wName = `${uName}_${expr.member}`;
+        const argStr = emitExpr(expr.args[0]!, ctx);
+        return `${uName}(${wName}{value = ${argStr}})`;
+      }
+      return `${emitExpr(expr.target, ctx)}.${expr.member}(${expr.args
+        .map((a) => emitExpr(a, ctx))
+        .join(", ")})`;
+    }
+    case "index": {
+      const base = emitExpr(expr.target, ctx);
+      const needsDeref =
+        expr.target.kind === "var" && ctx.refParams.has(expr.target.name);
+      return `${base}${needsDeref ? "^" : ""}[${emitExpr(expr.index, ctx)}]`;
+    }
+    case "slice_view": {
+      const base = emitExpr(expr.target, ctx);
+      const needsDeref =
+        expr.target.kind === "var" && ctx.refParams.has(expr.target.name);
+      return `${base}${needsDeref ? "^" : ""}[${emitExpr(expr.start, ctx)}:${emitExpr(expr.end, ctx)}]`;
+    }
+    case "array_lit": {
+      const elemExpected = expected?.kind === "array" ? expected.elem : undefined;
+      const elems = expr.elements
+        .map((e) => emitExpr(e, ctx, elemExpected))
+        .join(", ");
+      if (expected?.kind === "array") {
+        return `${emitValueType(expected)}{${elems}}`;
+      }
+      return `[${expr.elements.length}]i32{${elems}}`;
+    }
+    case "call": {
+      const args = expr.args.map((a) => emitExpr(a, ctx)).join(", ");
+      if (expr.func === "print") return `fmt.print(${args})`;
+      if (expr.func === "println") return `fmt.println(${args})`;
+      const odinQualified = ctx.global.odinExternCalls.get(expr.func);
+      if (odinQualified) return `${odinQualified}(${args})`;
+      return `${expr.func}(${args})`;
+    }
+    case "alloc": {
+      const allocExpr = ctx.arenaParams.has(expr.arena)
+        ? expr.arena
+        : `${expr.arena}_alloc`;
+      return `make([]${emitValueType(expr.elemType)}, ${emitExpr(expr.count, ctx)}, ${allocExpr})`;
+    }
+    case "struct_init": {
+      const sDecl = ctx.global.structs.get(expr.name);
+      return `${expr.name}{${expr.fields
+        .map((f) => {
+          const fDecl = sDecl?.fields.find((d) => d.name === f.name);
+          return `${f.name} = ${emitExpr(f.value, ctx, fDecl?.type)}`;
+        })
+        .join(", ")}}`;
+    }
+    case "json_obj":
+      return `_tide_to_json(${emitAnonJsonStruct(expr, ctx)})`;
+    case "json_encode": {
+      const isRef = expr.value.kind === "var" && ctx.refParams.has(expr.value.name);
+      return `_tide_to_json(${emitExpr(expr.value, ctx)}${isRef ? "^" : ""})`;
+    }
+    case "json_parse":
+      return `_tide_from_json(${emitValueType(expr.targetType)}, ${emitExpr(expr.source, ctx)})`;
+  }
+}
+
+function emitAnonJsonStructType(
+  expr: Extract<Expr, { kind: "json_obj" }>,
+  ctx: EmitCtx
+): string {
+  const fieldDefs = expr.fields.map((f) => {
+    if (f.value.kind === "json_obj") {
+      return `${f.name}: ${emitAnonJsonStructType(f.value, ctx)}`;
+    }
+    const t = guessExprType(f.value, ctx);
+    return `${f.name}: ${t ? emitTideType(t) : "i32"}`;
+  });
+  return `struct{${fieldDefs.join(", ")}}`;
+}
+
+function emitAnonJsonStruct(
+  expr: Extract<Expr, { kind: "json_obj" }>,
+  ctx: EmitCtx
+): string {
+  const typeStr = emitAnonJsonStructType(expr, ctx);
+  const initFields = expr.fields.map((f) => {
+    if (f.value.kind === "json_obj") {
+      return `${f.name} = ${emitAnonJsonStruct(f.value, ctx)}`;
+    }
+    const isRef = f.value.kind === "var" && ctx.refParams.has(f.value.name);
+    return `${f.name} = ${emitExpr(f.value, ctx)}${isRef ? "^" : ""}`;
+  });
+  return `${typeStr}{${initFields.join(", ")}}`;
+}

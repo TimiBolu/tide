@@ -1,0 +1,10 @@
+// Tide Standard Library — TCP Networking & Arena String Helpers (backed by Odin `core:net`)
+
+extern "tide:tidenet" function listen(host: string, port: i32): i32 as net_listen;
+extern "tide:tidenet" function accept(listener: i32): i32 as net_accept;
+extern "tide:tidenet" function recv_bytes(client: i32, buf: &mut u8[]): i32 as net_recv;
+extern "tide:tidenet" function send_str(client: i32, data: string): i32 as net_send;
+extern "tide:tidenet" function close_sock(sock: i32): void as net_close;
+extern "tide:tidenet" function bytes_as_str(buf: &u8[], n: i32): string as bytes_to_str;
+extern "tide:tidenet" function str_cat(a: &mut Arena, s1: string, s2: string): string as str_concat;
+extern "tide:tidenet" function int_to_str(a: &mut Arena, n: i32): string as i32_to_str;

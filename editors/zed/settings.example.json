@@ -1,0 +1,17 @@
+{
+  "file_types": {
+    "Tide": ["tide"]
+  },
+  "languages": {
+    "Tide": {
+      "language_servers": ["tide-lsp"]
+    }
+  },
+  "lsp": {
+    "tide-lsp": {
+      "binary": {
+        "path": "/Users/timiadesina/.local/bin/tide-lsp"
+      }
+    }
+  }
+}

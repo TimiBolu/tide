@@ -1,0 +1,1414 @@
+import { describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { execSync } from "node:child_process";
+import {
+  compileTide,
+  compileTideFile,
+  emitOdin,
+  formatDiagnostic,
+  interpretProgram,
+  LoadError,
+  MultiVerificationError,
+  runTide,
+  runTideFile,
+  RuntimeError,
+  verifyProgram,
+  verifyProgramCollect,
+  VerificationError,
+  type Program,
+} from "../src/index";
+
+function expectInvariant(source: string, code: string): void {
+  let caught: unknown;
+  try {
+    compileTide(source);
+  } catch (err) {
+    caught = err;
+  }
+  if (caught instanceof MultiVerificationError) {
+    expect(caught.errors.some((e) => e.invariant === code)).toBe(true);
+  } else {
+    expect(caught).toBeInstanceOf(VerificationError);
+    expect((caught as VerificationError).invariant).toBe(code);
+  }
+}
+
+function resolveOdinBin(): string | undefined {
+  const candidates = [
+    "odin",
+    path.join(process.env.HOME ?? "", ".local/bin/odin"),
+  ];
+  for (const bin of candidates) {
+    try {
+      execSync(`"${bin}" version`, { stdio: "pipe" });
+      return bin;
+    } catch {
+      // try next
+    }
+  }
+  return undefined;
+}
+
+const ODIN_BIN = resolveOdinBin();
+const TIDE_RUNTIME_DIR = path.resolve(import.meta.dir, "../runtime");
+const ODIN_COLLECTION_FLAG = `-collection:tide="${TIDE_RUNTIME_DIR}"`;
+
+function checkOdinOracle(odinCode: string, tag: string): void {
+  if (!ODIN_BIN) return;
+  const outPath = `/tmp/tide_oracle_${tag}.odin`;
+  fs.writeFileSync(outPath, odinCode, "utf8");
+  execSync(`"${ODIN_BIN}" check "${outPath}" -file ${ODIN_COLLECTION_FLAG}`, { stdio: "pipe" });
+}
+
+// ============================================================================
+// 1. End-to-End Valid Programs (v0.1 & v0.2)
+// ============================================================================
+
+describe("Tide v0.2 — Valid Programs & Odin Lowering", () => {
+  test("compiles examples/game.tide cleanly", () => {
+    const gameSrc = fs.readFileSync(
+      path.resolve(import.meta.dir, "../examples/game.tide"),
+      "utf8"
+    );
+    const { odin } = compileTide(gameSrc);
+
+    expect(odin).toContain('import "core:mem"');
+    expect(odin).not.toContain('import "core:fmt"');
+    expect(odin).toContain("Entity :: struct {");
+    expect(odin).toContain("move_all :: proc(entities: ^[]Entity, dx: i32, dy: i32) {");
+    expect(odin).toContain("for (i < i32(len(entities^))) {");
+    expect(odin).toContain("entities^[i].x = (entities^[i].x + dx)");
+    expect(odin).toContain("scratch: mem.Arena");
+    expect(odin).toContain("batch: []Entity = make([]Entity, 100, scratch_alloc)");
+    expect(odin).toContain("move_all(&batch, 5, -2)");
+    expect(odin).toContain("tide_main :: proc() -> i32 {");
+    expect(odin).toContain("main :: proc() {\n    _ = tide_main()\n}");
+
+    checkOdinOracle(odin, "game");
+  });
+
+  test("compiles examples/systems.tide showcase cleanly", () => {
+    const sysSrc = fs.readFileSync(
+      path.resolve(import.meta.dir, "../examples/systems.tide"),
+      "utf8"
+    );
+    const { odin } = compileTide(sysSrc);
+
+    expect(odin).toContain('import "core:mem"');
+    expect(odin).toContain('import "core:fmt"');
+    expect(odin).toContain("MAX_SAMPLES: i32 : 4");
+    expect(odin).toContain("Mode :: enum {");
+    expect(odin).toContain("ParseResult_Ok :: struct { value: i32 }");
+    expect(odin).toContain("ParseResult_Empty :: struct {}");
+    expect(odin).toContain("ParseResult :: union { ParseResult_Ok, ParseResult_Err, ParseResult_Empty }");
+    expect(odin).toContain('abs :: proc "c" (x: i32) -> i32 ---');
+    expect(odin).toContain("for i: i32 = 0; (i < i32(len(nums^))); i += 1 {");
+    expect(odin).toContain("continue");
+    expect(odin).toContain("break");
+    expect(odin).toContain("switch _m in res {");
+    expect(odin).toContain("case ParseResult_Ok:");
+    expect(odin).toContain("val := _m.value");
+    expect(odin).toContain("samples[0:3]");
+    expect(odin).toContain("((255 & 15) ~ 5)"); // XOR lowered to Odin '~'
+    expect(odin).toContain("f32(total)");
+    expect(odin).toContain("frame_buf: [8192]u8");
+    expect(odin).toContain("fmt.println(");
+
+    checkOdinOracle(odin, "systems");
+  });
+
+  test("allows multiple shared borrows of the same variable in one call", () => {
+    const src = `
+      struct Vec2 { x: i32; y: i32; }
+      function dot(a: &Vec2, b: &Vec2): i32 {
+        return a.x * b.x + a.y * b.y;
+      }
+      function main(): void {
+        let v: Vec2 = Vec2 { x: 3, y: 4 };
+        let mag2: i32 = dot(&v, &v);
+      }
+    `;
+    const { odin } = compileTide(src);
+    expect(odin).not.toContain('import "core:mem"');
+    expect(odin).toContain("dot(&v, &v)");
+    expect(odin).toContain("main :: proc() {");
+    checkOdinOracle(odin, "shared_borrows");
+  });
+
+  test("forwards ref parameter cleanly without double-taking address", () => {
+    const src = `
+      struct Counter { val: i32; }
+      function bump(c: &mut Counter): void {
+        c.val += 1;
+      }
+      function bump_twice(c: &mut Counter): void {
+        bump(&mut c);
+        bump(&mut c);
+      }
+      function main(): void {
+        var c: Counter = Counter { val: 0 };
+        bump_twice(&mut c);
+      }
+    `;
+    const { odin } = compileTide(src);
+    expect(odin).toContain("c.val += 1");
+    expect(odin).toContain("bump(c)");
+    expect(odin).toContain("bump_twice(&c)");
+    checkOdinOracle(odin, "forward_ref");
+  });
+
+  test("allows inner arena slice to reference outer arena slice without escaping", () => {
+    const src = `
+      function main(): void {
+        arena outer {
+          var a: i32[] = alloc(outer, i32, 8);
+          arena inner {
+            var b: i32[] = a;
+            b[0] = 42;
+            a = b;
+          }
+        }
+      }
+    `;
+    const { odin } = compileTide(src);
+    expect(odin).toContain("outer_alloc");
+    expect(odin).toContain("inner_alloc");
+    checkOdinOracle(odin, "nested_arena_valid");
+  });
+
+  test("supports fixed-size arrays inside structs and as return values", () => {
+    const src = `
+      struct Matrix2 { rows: [2][2]f32; }
+      function identity(): Matrix2 {
+        return Matrix2 { rows: [[1.0, 0.0], [0.0, 1.0]] };
+      }
+      function main(): void {
+        let m: Matrix2 = identity();
+        let n: i32 = m.rows.len;
+      }
+    `;
+    const { odin } = compileTide(src);
+    expect(odin).toContain("rows: [2][2]f32,");
+    checkOdinOracle(odin, "fixed_array_struct");
+  });
+
+  test("supports match with default arm and union duplicate payload types", () => {
+    const src = `
+      union Either { Left: i32; Right: i32; }
+      function unwrap(e: Either): i32 {
+        match (e) {
+          case Left(x) { return x; }
+          default { return 0; }
+        }
+      }
+      function main(): void {
+        let v: i32 = unwrap(Either.Right(99));
+      }
+    `;
+    const { odin } = compileTide(src);
+    expect(odin).toContain("Either_Left :: struct { value: i32 }");
+    expect(odin).toContain("Either_Right :: struct { value: i32 }");
+    expect(odin).toContain("Either(Either_Right{value = 99})");
+    expect(odin).toContain("case:");
+    checkOdinOracle(odin, "union_dup_payload");
+  });
+});
+
+// ============================================================================
+// 2. Static Safety Invariant Rejection Tests (INV-1 through INV-5)
+// ============================================================================
+
+describe("Tide v0.2 — Static Safety Invariants", () => {
+  test("INV-1: rejects slices inside struct fields", () => {
+    expectInvariant(
+      `
+      struct Bad { items: i32[]; }
+      function main(): void {}
+      `,
+      "INV-1"
+    );
+  });
+
+  test("INV-1: rejects slices inside union variants", () => {
+    expectInvariant(
+      `
+      union Bad { Slice: i32[]; None; }
+      function main(): void {}
+      `,
+      "INV-1"
+    );
+  });
+
+  test("INV-1: rejects returning a slice from a function", () => {
+    expectInvariant(
+      `
+      function leak(): i32[] {
+        arena a {
+          var s: i32[] = alloc(a, i32, 4);
+          return s;
+        }
+      }
+      `,
+      "INV-1"
+    );
+  });
+
+  test("INV-1: rejects storing a borrow expression in a local variable", () => {
+    expectInvariant(
+      `
+      function main(): void {
+        var x: i32 = 10;
+        let r: i32 = &x;
+      }
+      `,
+      "INV-1"
+    );
+  });
+
+  test("INV-1: rejects copying out of a borrowed reference parameter", () => {
+    expectInvariant(
+      `
+      function bad(x: &i32): i32 {
+        let copy: i32 = x;
+        return copy;
+      }
+      `,
+      "INV-1"
+    );
+  });
+
+  test("INV-2: rejects assigning to a 'let' variable or 'const'", () => {
+    expectInvariant(
+      `
+      function main(): void {
+        let x: i32 = 10;
+        x = 20;
+      }
+      `,
+      "INV-2"
+    );
+    expectInvariant(
+      `
+      const LIMIT: i32 = 10;
+      function main(): void {
+        LIMIT = 20;
+      }
+      `,
+      "INV-2"
+    );
+  });
+
+  test("INV-2: rejects mutating a match binding", () => {
+    expectInvariant(
+      `
+      union Opt { Some: i32; None; }
+      function main(): void {
+        let o: Opt = Opt.Some(5);
+        match (o) {
+          case Some(v) { v = 6; }
+          case None {}
+        }
+      }
+      `,
+      "INV-2"
+    );
+  });
+
+  test("INV-2: rejects mutating a field of a '&T' parameter", () => {
+    expectInvariant(
+      `
+      struct Point { x: i32; }
+      function bad(p: &Point): void {
+        p.x += 5;
+      }
+      `,
+      "INV-2"
+    );
+  });
+
+  test("INV-2: rejects '&mut' borrow of an immutable 'let' variable", () => {
+    expectInvariant(
+      `
+      function inc(x: &mut i32): void {
+        x = 1;
+      }
+      function main(): void {
+        let a: i32 = 0;
+        inc(&mut a);
+      }
+      `,
+      "INV-2"
+    );
+  });
+
+  test("INV-3: rejects aliasing '&x' and '&mut x' in the same call", () => {
+    expectInvariant(
+      `
+      function alias(a: &i32, b: &mut i32): void {}
+      function main(): void {
+        var x: i32 = 5;
+        alias(&x, &mut x);
+      }
+      `,
+      "INV-3"
+    );
+  });
+
+  test("INV-3: rejects double '&mut x' in the same call", () => {
+    expectInvariant(
+      `
+      function swap(a: &mut i32, b: &mut i32): void {}
+      function main(): void {
+        var x: i32 = 5;
+        swap(&mut x, &mut x);
+      }
+      `,
+      "INV-3"
+    );
+  });
+
+  test("INV-4: rejects assigning inner arena slice to outer arena slice variable", () => {
+    expectInvariant(
+      `
+      function main(): void {
+        arena outer {
+          var s: i32[] = alloc(outer, i32, 4);
+          arena inner {
+            var tmp: i32[] = alloc(inner, i32, 4);
+            s = tmp;
+          }
+        }
+      }
+      `,
+      "INV-4"
+    );
+  });
+
+  test("INV-4: rejects indirect escape through re-assigned inner variable", () => {
+    expectInvariant(
+      `
+      function main(): void {
+        arena outer {
+          var s: i32[] = alloc(outer, i32, 4);
+          arena inner {
+            var alias: i32[] = s;
+            alias = alloc(inner, i32, 2);
+            s = alias;
+          }
+        }
+      }
+      `,
+      "INV-4"
+    );
+  });
+
+  test("INV-4: rejects escaping arena slice into '&mut T[]' parameter", () => {
+    expectInvariant(
+      `
+      function try_escape(out: &mut i32[]): void {
+        arena local {
+          var buf: i32[] = alloc(local, i32, 8);
+          out = buf;
+        }
+      }
+      `,
+      "INV-4"
+    );
+  });
+
+  test("INV-4: rejects stack-array sub-slice escaping its lexical block", () => {
+    expectInvariant(
+      `
+      function main(): void {
+        arena a {
+          var outer: i32[] = alloc(a, i32, 4);
+          if (true) {
+            var local_arr: [4]i32 = [1, 2, 3, 4];
+            outer = local_arr[0..2];
+          }
+        }
+      }
+      `,
+      "INV-4"
+    );
+  });
+
+  test("INV-5: rejects struct initializer with missing field", () => {
+    expectInvariant(
+      `
+      struct Pair { a: i32; b: i32; }
+      function main(): void {
+        let p: Pair = Pair { a: 1 };
+      }
+      `,
+      "INV-5"
+    );
+  });
+
+  test("INV-5: rejects non-exhaustive match on union and enum", () => {
+    expectInvariant(
+      `
+      union Res { Ok: i32; Err: u8; }
+      function main(): void {
+        let r: Res = Res.Ok(1);
+        match (r) {
+          case Ok(v) {}
+        }
+      }
+      `,
+      "INV-5"
+    );
+    expectInvariant(
+      `
+      enum Dir { Up, Down, Left }
+      function main(): void {
+        let d: Dir = Dir.Up;
+        match (d) {
+          case Up {}
+          case Down {}
+        }
+      }
+      `,
+      "INV-5"
+    );
+  });
+
+  test("INV-5: rejects break/continue outside loops", () => {
+    expectInvariant(
+      `
+      function main(): void {
+        break;
+      }
+      `,
+      "INV-5"
+    );
+    expectInvariant(
+      `
+      function main(): void {
+        continue;
+      }
+      `,
+      "INV-5"
+    );
+  });
+
+  test("INV-5: rejects non-void function missing return on a control-flow path", () => {
+    expectInvariant(
+      `
+      function maybe(flag: bool): i32 {
+        if (flag) {
+          return 1;
+        }
+      }
+      `,
+      "INV-5"
+    );
+  });
+
+  test("TYPE: rejects implicit lossy numeric conversion without 'as'", () => {
+    expectInvariant(
+      `
+      function main(): void {
+        let big: i32 = 100;
+        let small: u8 = big;
+      }
+      `,
+      "TYPE"
+    );
+  });
+});
+
+// ============================================================================
+// 3. Property-Based Fuzzer (Deterministic PRNG)
+// ============================================================================
+
+describe("Tide v0.2 — Property-Based Fuzzing", () => {
+  function makeRng(seed: number) {
+    let s = seed >>> 0;
+    return () => {
+      s = (1664525 * s + 1013904223) >>> 0;
+      return s / 0x100000000;
+    };
+  }
+
+  test("soundness: 200 randomly generated valid ASTs verify and emit clean Odin", () => {
+    const rand = makeRng(0x71de0001);
+
+    for (let i = 0; i < 200; i++) {
+      const useArena = rand() > 0.35;
+      const numVars = 1 + Math.floor(rand() * 3);
+      const body: Program["functions"][number]["body"] = [];
+
+      for (let v = 0; v < numVars; v++) {
+        body.push({
+          kind: "var",
+          mutable: rand() > 0.5,
+          name: `v${v}`,
+          type: { kind: "prim", name: "i32" },
+          init: { kind: "int", value: Math.floor(rand() * 100) },
+        });
+      }
+
+      if (useArena) {
+        const count = 1 + Math.floor(rand() * 16);
+        body.push({
+          kind: "arena",
+          name: "scratch",
+          sizeBytes: 4096 * (1 + Math.floor(rand() * 4)),
+          body: [
+            {
+              kind: "var",
+              mutable: true,
+              name: "arr",
+              type: { kind: "slice", elem: { kind: "prim", name: "i32" } },
+              init: {
+                kind: "alloc",
+                arena: "scratch",
+                elemType: { kind: "prim", name: "i32" },
+                count: { kind: "int", value: count },
+              },
+            },
+            {
+              kind: "assign",
+              target: {
+                kind: "index",
+                target: { kind: "var", name: "arr" },
+                index: { kind: "int", value: 0 },
+              },
+              value: { kind: "var", name: "v0" },
+            },
+          ],
+        });
+      }
+
+      const prog: Program = {
+        structs: [],
+        functions: [
+          {
+            name: "main",
+            params: [],
+            returnType: { kind: "void" },
+            body,
+          },
+        ],
+      };
+
+      expect(() => verifyProgram(prog)).not.toThrow();
+      const odin = emitOdin(prog);
+      expect(odin).toContain("package main");
+      expect(odin).toContain("main :: proc()");
+    }
+  });
+
+  test("completeness: 200 randomly injected invariant violations are always rejected", () => {
+    const rand = makeRng(0x71de0002);
+
+    for (let i = 0; i < 200; i++) {
+      const kind = i % 4;
+
+      if (kind === 0) {
+        const prog: Program = {
+          structs: [],
+          functions: [
+            {
+              name: "main",
+              params: [],
+              returnType: { kind: "void" },
+              body: [
+                {
+                  kind: "var",
+                  mutable: false,
+                  name: "x",
+                  type: { kind: "prim", name: "i32" },
+                  init: { kind: "int", value: Math.floor(rand() * 50) },
+                },
+                {
+                  kind: "assign",
+                  target: { kind: "var", name: "x" },
+                  value: { kind: "int", value: Math.floor(rand() * 50) },
+                },
+              ],
+            },
+          ],
+        };
+        expect(() => verifyProgram(prog)).toThrow(/INV-2/);
+      } else if (kind === 1) {
+        const prog: Program = {
+          structs: [],
+          functions: [
+            {
+              name: "f",
+              params: [
+                { name: "a", type: { kind: "ref", mut: false, type: { kind: "prim", name: "i32" } } },
+                { name: "b", type: { kind: "ref", mut: true, type: { kind: "prim", name: "i32" } } },
+              ],
+              returnType: { kind: "void" },
+              body: [],
+            },
+            {
+              name: "main",
+              params: [],
+              returnType: { kind: "void" },
+              body: [
+                {
+                  kind: "var",
+                  mutable: true,
+                  name: "x",
+                  type: { kind: "prim", name: "i32" },
+                  init: { kind: "int", value: Math.floor(rand() * 50) },
+                },
+                {
+                  kind: "expr",
+                  expr: {
+                    kind: "call",
+                    func: "f",
+                    args: [
+                      { kind: "borrow", mut: false, target: { kind: "var", name: "x" } },
+                      { kind: "borrow", mut: true, target: { kind: "var", name: "x" } },
+                    ],
+                  },
+                },
+              ],
+            },
+          ],
+        };
+        expect(() => verifyProgram(prog)).toThrow(/INV-3/);
+      } else if (kind === 2) {
+        const prog: Program = {
+          structs: [],
+          functions: [
+            {
+              name: "main",
+              params: [],
+              returnType: { kind: "void" },
+              body: [
+                {
+                  kind: "arena",
+                  name: "outer",
+                  body: [
+                    {
+                      kind: "var",
+                      mutable: true,
+                      name: "out",
+                      type: { kind: "slice", elem: { kind: "prim", name: "i32" } },
+                      init: {
+                        kind: "alloc",
+                        arena: "outer",
+                        elemType: { kind: "prim", name: "i32" },
+                        count: { kind: "int", value: 4 },
+                      },
+                    },
+                    {
+                      kind: "arena",
+                      name: "inner",
+                      body: [
+                        {
+                          kind: "assign",
+                          target: { kind: "var", name: "out" },
+                          value: {
+                            kind: "alloc",
+                            arena: "inner",
+                            elemType: { kind: "prim", name: "i32" },
+                            count: { kind: "int", value: 2 },
+                          },
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        };
+        expect(() => verifyProgram(prog)).toThrow(/INV-4/);
+      } else {
+        // Inject INV-5: non-exhaustive match
+        const prog: Program = {
+          structs: [],
+          unions: [
+            {
+              name: "U",
+              variants: [
+                { name: "A", payload: { kind: "prim", name: "i32" } },
+                { name: "B" },
+              ],
+            },
+          ],
+          functions: [
+            {
+              name: "main",
+              params: [],
+              returnType: { kind: "void" },
+              body: [
+                {
+                  kind: "var",
+                  mutable: false,
+                  name: "u",
+                  type: { kind: "named", name: "U" },
+                  init: { kind: "field", target: { kind: "var", name: "U" }, field: "B" },
+                },
+                {
+                  kind: "match",
+                  subject: { kind: "var", name: "u" },
+                  arms: [{ kind: "case", variant: "A", binding: "x", body: [] }],
+                },
+              ],
+            },
+          ],
+        };
+        expect(() => verifyProgram(prog)).toThrow(/INV-5/);
+      }
+    }
+  });
+});
+
+// ============================================================================
+// 4. Tide v1.0 — Type Aliases, Defer, Multi-File Modules & Reference Interpreter
+// ============================================================================
+
+describe("Tide v1.0 — Type Aliases, Defer & Modules", () => {
+  test("supports type aliases and lowers them to Odin", () => {
+    const src = `
+      type EntityId = u64;
+      type PlayerId = EntityId;
+      struct Record { id: PlayerId; score: i32; }
+      function make_record(id: PlayerId, score: i32): Record {
+        return Record { id: id, score: score };
+      }
+      function main(): i32 {
+        let r: Record = make_record(42, 100);
+        println(r.id, r.score);
+        return 0;
+      }
+    `;
+    const { odin } = compileTide(src);
+    expect(odin).toContain("EntityId :: u64");
+    expect(odin).toContain("PlayerId :: EntityId");
+    const res = runTide(src);
+    expect(res.stdout).toBe("42 100\n");
+    expect(res.exitValue).toBe(0);
+    checkOdinOracle(odin, "type_alias");
+  });
+
+  test("INV-1: rejects type alias to a slice", () => {
+    expectInvariant(
+      `
+      type BadSlice = i32[];
+      function main(): void {}
+      `,
+      "INV-1"
+    );
+  });
+
+  test("TYPE: rejects cyclic type aliases", () => {
+    expectInvariant(
+      `
+      type A = B;
+      type B = A;
+      function main(): void {}
+      `,
+      "TYPE"
+    );
+  });
+
+  test("executes defer statements in LIFO order including on early return", () => {
+    const src = `
+      function work(early: bool): i32 {
+        defer println("first-registered");
+        defer {
+          println("second-registered");
+        }
+        if (early) {
+          println("early-return");
+          return 7;
+        }
+        println("normal-end");
+        return 0;
+      }
+      function main(): i32 {
+        return work(true);
+      }
+    `;
+    const { odin } = compileTide(src);
+    expect(odin).toContain("defer {");
+    const res = runTide(src);
+    expect(res.exitValue).toBe(7);
+    expect(res.stdout).toBe("early-return\nsecond-registered\nfirst-registered\n");
+    checkOdinOracle(odin, "defer_lifo");
+  });
+
+  test("INV-5: rejects return/break/continue inside defer", () => {
+    expectInvariant(
+      `
+      function main(): void {
+        defer { return; }
+      }
+      `,
+      "INV-5"
+    );
+    expectInvariant(
+      `
+      function main(): void {
+        while (true) {
+          defer { break; }
+        }
+      }
+      `,
+      "INV-5"
+    );
+  });
+
+  test("loads, verifies, compiles, and runs multi-file examples/app/main.tide", () => {
+    const entry = path.resolve(import.meta.dir, "../examples/app/main.tide");
+    const { odin } = compileTideFile(entry);
+    expect(odin).toContain("Scalar :: i32");
+    expect(odin).toContain("Vec2i :: struct {");
+    expect(odin).toContain("defer {");
+
+    const res = runTideFile(entry);
+    expect(res.exitValue).toBe(0);
+    expect(res.stdout).toBe("sum: 15 17\ncleanup: closing\ncleanup: done\n");
+    checkOdinOracle(odin, "multifile_app");
+  });
+
+  test("detects circular imports cleanly with LoadError", () => {
+    const tmpDir = "/tmp/tide_cycle_test";
+    fs.mkdirSync(tmpDir, { recursive: true });
+    fs.writeFileSync(`${tmpDir}/a.tide`, 'import "b.tide";\nfunction fa(): void {}\n');
+    fs.writeFileSync(`${tmpDir}/b.tide`, 'import "a.tide";\nfunction fb(): void {}\n');
+    expect(() => compileTideFile(`${tmpDir}/a.tide`)).toThrow(LoadError);
+  });
+});
+
+describe("Tide v1.0 — Reference Interpreter & Differential Verification", () => {
+  test("executes examples/game.tide and examples/systems.tide cleanly", () => {
+    const gameRes = runTideFile(path.resolve(import.meta.dir, "../examples/game.tide"));
+    expect(gameRes.exitValue).toBe(0);
+
+    const sysRes = runTideFile(path.resolve(import.meta.dir, "../examples/systems.tide"));
+    expect(sysRes.exitValue).toBe(0);
+    expect(sysRes.stdout).toContain("Result: 25 Scaled: 75 Mask: 10");
+    expect(sysRes.stdout).toContain("Sub-slice len: 4");
+  });
+
+  test("mutates caller state through &mut references and preserves value semantics on copy", () => {
+    const src = `
+      struct Box { v: i32; }
+      function bump(b: &mut Box, delta: i32): void {
+        b.v += delta;
+      }
+      function no_effect(b: Box): void {
+        let x: i32 = b.v + 100;
+      }
+      function main(): i32 {
+        var b: Box = Box { v: 10 };
+        bump(&mut b, 5);
+        no_effect(b);
+        return b.v;
+      }
+    `;
+    const res = runTide(src);
+    expect(res.exitValue).toBe(15);
+  });
+
+  test("enforces runtime slice bounds checking in interpreter", () => {
+    const src = `
+      function main(): void {
+        arena a {
+          var s: i32[] = alloc(a, i32, 3);
+          s[5] = 1;
+        }
+      }
+    `;
+    expect(() => runTide(src)).toThrow(RuntimeError);
+  });
+
+  test("differential check: interpreter matches compiled Odin binary when Odin is installed", () => {
+    const src = `
+      function fib(n: i32): i32 {
+        if (n <= 1) { return n; }
+        return fib(n - 1) + fib(n - 2);
+      }
+      function main(): void {
+        println(fib(10));
+      }
+    `;
+    const { ast, odin } = compileTide(src);
+    const interp = interpretProgram(ast);
+    expect(interp.stdout).toBe("55\n");
+
+    if (ODIN_BIN) {
+      const outOdin = "/tmp/tide_diff_fib.odin";
+      const outBin = "/tmp/tide_diff_fib_bin";
+      fs.writeFileSync(outOdin, odin, "utf8");
+      execSync(`"${ODIN_BIN}" build "${outOdin}" -file -out:"${outBin}"`, { stdio: "pipe" });
+      const odinStdout = execSync(`"${outBin}"`, { encoding: "utf8" });
+      expect(odinStdout).toBe(interp.stdout);
+    }
+  }, 15_000);
+
+  test("Odin stdlib interop: std/math and std/strings compile natively and match interpreter", () => {
+    const entry = path.resolve(import.meta.dir, "../examples/stdlib.tide");
+    const { ast, odin } = compileTideFile(entry);
+
+    expect(odin).toContain('import _tide_core_math "core:math"');
+    expect(odin).toContain('import _tide_core_strings "core:strings"');
+    expect(odin).toContain("_tide_core_math.sqrt_f64(81.0)");
+    expect(odin).toContain('_tide_core_strings.contains("hello tide language", "tide")');
+
+    const interp = interpretProgram(ast);
+    expect(interp.stdout).toBe("sqrt: 9 clamp: 100\ncontains: true index: 6 count: 2\n");
+
+    checkOdinOracle(odin, "stdlib");
+
+    if (ODIN_BIN) {
+      const outOdin = "/tmp/tide_diff_stdlib.odin";
+      const outBin = "/tmp/tide_diff_stdlib_bin";
+      fs.writeFileSync(outOdin, odin, "utf8");
+      execSync(`"${ODIN_BIN}" build "${outOdin}" -file -out:"${outBin}"`, { stdio: "pipe" });
+      const odinStdout = execSync(`"${outBin}"`, { encoding: "utf8" });
+      expect(odinStdout).toBe(interp.stdout);
+    }
+  }, 15_000);
+
+  test("rich diagnostics format source line and caret pointer cleanly", () => {
+    const src = "function main(): void {\n    let x: i32 = 10;\n    x = 20;\n}\n";
+    let caught: unknown;
+    try {
+      compileTide(src);
+    } catch (e) {
+      caught = e;
+    }
+    const formatted = formatDiagnostic(caught, src, "bad.tide");
+    expect(formatted).toContain("error[INV-2]:");
+    expect(formatted).toContain("--> bad.tide:3:5");
+    expect(formatted).toContain("3 |     x = 20;");
+    expect(formatted).toContain("^");
+  });
+
+  test("module namespacing: import as alias prevents symbol collisions across modules", () => {
+    const tmpDir = "/tmp/tide_ns_test";
+    fs.mkdirSync(tmpDir, { recursive: true });
+    fs.writeFileSync(
+      `${tmpDir}/alpha.tide`,
+      `const FACTOR: i32 = 2;\nfunction compute(x: i32): i32 { return x * FACTOR; }\n`
+    );
+    fs.writeFileSync(
+      `${tmpDir}/beta.tide`,
+      `const FACTOR: i32 = 10;\nfunction compute(x: i32): i32 { return x + FACTOR; }\n`
+    );
+    fs.writeFileSync(
+      `${tmpDir}/main.tide`,
+      `import "alpha.tide" as a;\nimport "beta.tide" as b;\nfunction main(): void {\n  println(a.compute(5), b.compute(5), a.FACTOR + b.FACTOR);\n}\n`
+    );
+
+    const { ast, odin } = compileTideFile(`${tmpDir}/main.tide`);
+    const interp = interpretProgram(ast);
+    expect(interp.stdout).toBe("10 15 12\n");
+
+    checkOdinOracle(odin, "namespaced_modules");
+    if (ODIN_BIN) {
+      const outOdin = "/tmp/tide_diff_ns.odin";
+      const outBin = "/tmp/tide_diff_ns_bin";
+      fs.writeFileSync(outOdin, odin, "utf8");
+      execSync(`"${ODIN_BIN}" build "${outOdin}" -file -out:"${outBin}"`, { stdio: "pipe" });
+      const odinStdout = execSync(`"${outBin}"`, { encoding: "utf8" });
+      expect(odinStdout).toBe(interp.stdout);
+    }
+  }, 15_000);
+
+  test("differential fuzzer: 10 randomized programs match between interpreter and native Odin binary", () => {
+    let seed = 0x71de9999;
+    const rand = () => {
+      seed = (1664525 * seed + 1013904223) >>> 0;
+      return seed / 0x100000000;
+    };
+
+    for (let i = 0; i < 10; i++) {
+      const a = 1 + Math.floor(rand() * 20);
+      const b = 1 + Math.floor(rand() * 15);
+      const n = 2 + Math.floor(rand() * 6);
+      const src = `
+        struct Acc { total: i32; }
+        function step(acc: &mut Acc, v: i32): void {
+          acc.total += v;
+        }
+        function main(): void {
+          var acc: Acc = Acc { total: ${a} };
+          arena scratch(4096) {
+            var arr: i32[] = alloc(scratch, i32, ${n});
+            for (var k: i32 = 0; k < arr.len; k += 1) {
+              arr[k] = k * ${b} + ${a};
+              step(&mut acc, arr[k]);
+            }
+          }
+          println(acc.total);
+        }
+      `;
+      const { ast, odin } = compileTide(src);
+      const interp = interpretProgram(ast);
+      expect(interp.stdout.trim().length).toBeGreaterThan(0);
+
+      if (ODIN_BIN) {
+        const outOdin = `/tmp/tide_fuzz_diff_${i}.odin`;
+        const outBin = `/tmp/tide_fuzz_diff_${i}_bin`;
+        fs.writeFileSync(outOdin, odin, "utf8");
+        execSync(`"${ODIN_BIN}" build "${outOdin}" -file -out:"${outBin}"`, { stdio: "pipe" });
+        const odinStdout = execSync(`"${outBin}"`, { encoding: "utf8" });
+        expect(odinStdout).toBe(interp.stdout);
+      }
+    }
+  }, 60_000);
+});
+
+// ============================================================================
+// 5. Tide v1.1 — Language-Complete Core (Chars, String Views, Primitive Match,
+//    Function Pointers, Arena Parameters, Full Bitwise Compound Ops)
+// ============================================================================
+
+describe("Tide v1.1 — Language-Complete Core", () => {
+  test("char literals, string indexing, string slicing, and primitive match work natively", () => {
+    const src = `
+      function count_words(s: string): i32 {
+        var words: i32 = 0;
+        var in_word: bool = false;
+        for (var i: i32 = 0; i < s.len; i += 1) {
+          let ch: u8 = s[i];
+          match (ch) {
+            case ' ' {
+              in_word = false;
+            }
+            case '\\n' {
+              in_word = false;
+            }
+            default {
+              if (!in_word) {
+                words += 1;
+                in_word = true;
+              }
+            }
+          }
+        }
+        return words;
+      }
+
+      function main(): void {
+        let text: string = "hello tide\\nworld";
+        let first: string = text[0..5];
+        println(first, count_words(text));
+      }
+    `;
+    const { ast, odin } = compileTide(src);
+    const interp = interpretProgram(ast);
+    expect(interp.stdout).toBe("hello 3\n");
+
+    checkOdinOracle(odin, "v11_strings_match");
+    if (ODIN_BIN) {
+      const outOdin = "/tmp/tide_v11_strings.odin";
+      const outBin = "/tmp/tide_v11_strings_bin";
+      fs.writeFileSync(outOdin, odin, "utf8");
+      execSync(`"${ODIN_BIN}" build "${outOdin}" -file -out:"${outBin}"`, { stdio: "pipe" });
+      const odinStdout = execSync(`"${outBin}"`, { encoding: "utf8" });
+      expect(odinStdout).toBe(interp.stdout);
+    }
+  }, 15_000);
+
+  test("INV-5: rejects non-exhaustive primitive match without default", () => {
+    expectInvariant(
+      `
+      function main(): void {
+        let x: i32 = 1;
+        match (x) {
+          case 1 {}
+          case 2 {}
+        }
+      }
+      `,
+      "INV-5"
+    );
+  });
+
+  test("pure C function pointers (fn(T1, T2): R) work in interpreter and native Odin", () => {
+    const src = `
+      function add(a: i32, b: i32): i32 { return a + b; }
+      function mul(a: i32, b: i32): i32 { return a * b; }
+
+      function apply(x: i32, y: i32, op: fn(i32, i32): i32): i32 {
+        return op(x, y);
+      }
+
+      function main(): void {
+        let f: fn(i32, i32): i32 = mul;
+        println(apply(3, 4, add), apply(3, 4, f));
+      }
+    `;
+    const { ast, odin } = compileTide(src);
+    expect(odin).toContain("op: proc(i32, i32) -> i32");
+    const interp = interpretProgram(ast);
+    expect(interp.stdout).toBe("7 12\n");
+
+    checkOdinOracle(odin, "v11_fn_ptr");
+    if (ODIN_BIN) {
+      const outOdin = "/tmp/tide_v11_fnptr.odin";
+      const outBin = "/tmp/tide_v11_fnptr_bin";
+      fs.writeFileSync(outOdin, odin, "utf8");
+      execSync(`"${ODIN_BIN}" build "${outOdin}" -file -out:"${outBin}"`, { stdio: "pipe" });
+      const odinStdout = execSync(`"${outBin}"`, { encoding: "utf8" });
+      expect(odinStdout).toBe(interp.stdout);
+    }
+  }, 15_000);
+
+  test("Arena parameters (&mut Arena) allow helpers to allocate safely and forbid escaping", () => {
+    const src = `
+      function sum_squares(a: &mut Arena, n: i32): i32 {
+        var buf: i32[] = alloc(a, i32, n);
+        var total: i32 = 0;
+        for (var i: i32 = 0; i < buf.len; i += 1) {
+          buf[i] = i * i;
+          total += buf[i];
+        }
+        return total;
+      }
+
+      function main(): void {
+        arena scratch(4096) {
+          println(sum_squares(&mut scratch, 5));
+        }
+      }
+    `;
+    const { ast, odin } = compileTide(src);
+    expect(odin).toContain("sum_squares :: proc(a: mem.Allocator, n: i32) -> i32");
+    expect(odin).toContain("sum_squares(scratch_alloc, 5)");
+    const interp = interpretProgram(ast);
+    expect(interp.stdout).toBe("30\n");
+
+    checkOdinOracle(odin, "v11_arena_param");
+    if (ODIN_BIN) {
+      const outOdin = "/tmp/tide_v11_arena.odin";
+      const outBin = "/tmp/tide_v11_arena_bin";
+      fs.writeFileSync(outOdin, odin, "utf8");
+      execSync(`"${ODIN_BIN}" build "${outOdin}" -file -out:"${outBin}"`, { stdio: "pipe" });
+      const odinStdout = execSync(`"${outBin}"`, { encoding: "utf8" });
+      expect(odinStdout).toBe(interp.stdout);
+    }
+
+    // INV-4: slice allocated from &mut Arena cannot escape into &mut i32[] param
+    expectInvariant(
+      `
+      function bad_escape(a: &mut Arena, out: &mut i32[]): void {
+        var buf: i32[] = alloc(a, i32, 4);
+        out = buf;
+      }
+      `,
+      "INV-4"
+    );
+  }, 15_000);
+
+  test("bitwise compound assignments (%=, &=, |=, ^=, <<=, >>=) match between interpreter and Odin", () => {
+    const src = `
+      function main(): void {
+        var x: i32 = 15;
+        x &= 6;
+        x |= 8;
+        x ^= 3;
+        x <<= 2;
+        x >>= 1;
+        x %= 10;
+        println(x);
+      }
+    `;
+    const { ast, odin } = compileTide(src);
+    expect(odin).toContain("x ~= 3");
+    const interp = interpretProgram(ast);
+    expect(interp.stdout).toBe("6\n");
+
+    checkOdinOracle(odin, "v11_bitwise_compound");
+    if (ODIN_BIN) {
+      const outOdin = "/tmp/tide_v11_bitops.odin";
+      const outBin = "/tmp/tide_v11_bitops_bin";
+      fs.writeFileSync(outOdin, odin, "utf8");
+      execSync(`"${ODIN_BIN}" build "${outOdin}" -file -out:"${outBin}"`, { stdio: "pipe" });
+      const odinStdout = execSync(`"${outBin}"`, { encoding: "utf8" });
+      expect(odinStdout).toBe(interp.stdout);
+    }
+  }, 15_000);
+
+  test("completeness proof: examples/calc_engine.tide compiles natively and matches interpreter", () => {
+    const entry = path.resolve(import.meta.dir, "../examples/calc_engine.tide");
+    const { ast, odin } = compileTideFile(entry);
+    const interp = interpretProgram(ast);
+    expect(interp.stdout).toContain("(10 + 20) * 3 - 42 / 7 = 84");
+    expect(interp.stdout).toContain("100 / (5 - 5) => ERROR: division by zero");
+    expect(interp.stdout).toContain("[done] arena memory reclaimed in O(1)");
+
+    if (ODIN_BIN) {
+      const outOdin = "/tmp/tide_v11_calc.odin";
+      const outBin = "/tmp/tide_v11_calc_bin";
+      fs.writeFileSync(outOdin, odin, "utf8");
+      execSync(`"${ODIN_BIN}" build "${outOdin}" -file -out:"${outBin}"`, { stdio: "pipe" });
+      const odinStdout = execSync(`"${outBin}"`, { encoding: "utf8" });
+      expect(odinStdout).toBe(interp.stdout);
+    }
+  }, 15_000);
+});
+
+// ============================================================================
+// 6. Ergonomics — pub Visibility & Multi-Error Diagnostics
+// ============================================================================
+
+describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
+  test("pub visibility allows exported symbols and rejects private symbols across modules", () => {
+    const tmpDir = "/tmp/tide_pub_test";
+    fs.mkdirSync(tmpDir, { recursive: true });
+    fs.writeFileSync(
+      `${tmpDir}/vault.tide`,
+      `
+      const SECRET_KEY: i32 = 999;
+      pub const PUBLIC_ID: i32 = 42;
+      function internal_helper(x: i32): i32 { return x + SECRET_KEY; }
+      pub function public_api(x: i32): i32 { return internal_helper(x); }
+      `
+    );
+
+    // Valid: only accesses `pub` symbols
+    fs.writeFileSync(
+      `${tmpDir}/ok.tide`,
+      `import "vault.tide" as v;\nfunction main(): i32 { return v.public_api(1) + v.PUBLIC_ID; }\n`
+    );
+    const okRes = runTideFile(`${tmpDir}/ok.tide`);
+    expect(okRes.exitValue).toBe(1042);
+
+    // Invalid: calls private function `internal_helper`
+    fs.writeFileSync(
+      `${tmpDir}/bad_fn.tide`,
+      `import "vault.tide" as v;\nfunction main(): i32 { return v.internal_helper(1); }\n`
+    );
+    expect(() => compileTideFile(`${tmpDir}/bad_fn.tide`)).toThrow(LoadError);
+
+    // Invalid: accesses private const `SECRET_KEY`
+    fs.writeFileSync(
+      `${tmpDir}/bad_const.tide`,
+      `import "vault.tide" as v;\nfunction main(): i32 { return v.SECRET_KEY; }\n`
+    );
+    expect(() => compileTideFile(`${tmpDir}/bad_const.tide`)).toThrow(LoadError);
+  });
+
+  test("multi-error verification collects and formats all errors in a single pass", () => {
+    const src = `
+      function f1(): void {
+        let x: i32 = 10;
+        x = 20;
+      }
+      function f2(a: &i32, b: &mut i32): void {}
+      function main(): i32 {
+        var y: i32 = 5;
+        f2(&y, &mut y);
+      }
+    `;
+    let caught: unknown;
+    try {
+      compileTide(src);
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(MultiVerificationError);
+    const multi = caught as MultiVerificationError;
+    expect(multi.errors.length).toBe(3);
+    expect(multi.errors.map((e) => e.invariant)).toEqual(["INV-2", "INV-3", "INV-5"]);
+
+    const formatted = formatDiagnostic(multi, src, "multi.tide");
+    expect(formatted).toContain("error[INV-2]:");
+    expect(formatted).toContain("error[INV-3]:");
+    expect(formatted).toContain("error[INV-5]:");
+    expect(formatted).toContain("aborting due to 3 previous errors");
+  });
+
+  test("native JSON: json {}, json(struct/slice), and json_parse() match between interpreter and native Odin", () => {
+    const src = `
+      struct User {
+        id: i32;
+        name: string;
+        active: bool;
+      }
+
+      function main(): void {
+        let u: User = json_parse(User, "{\\"id\\":7,\\"name\\":\\"Tide\\",\\"active\\":true}");
+        let encoded_struct: string = json(u);
+        let inline_obj: string = json {
+          ok: true,
+          meta: { version: 1, tag: "v1.2" },
+          user: u,
+        };
+        println(encoded_struct);
+        println(inline_obj);
+      }
+    `;
+    const { ast, odin } = compileTide(src);
+    expect(odin).toContain('import _tide_json "core:encoding/json"');
+    const interp = interpretProgram(ast);
+    expect(interp.stdout).toBe(
+      `{"id":7,"name":"Tide","active":true}\n{"ok":true,"meta":{"version":1,"tag":"v1.2"},"user":{"id":7,"name":"Tide","active":true}}\n`
+    );
+
+    checkOdinOracle(odin, "native_json");
+    if (ODIN_BIN) {
+      const outOdin = "/tmp/tide_native_json.odin";
+      const outBin = "/tmp/tide_native_json_bin";
+      fs.writeFileSync(outOdin, odin, "utf8");
+      execSync(`"${ODIN_BIN}" build "${outOdin}" -file -out:"${outBin}"`, { stdio: "pipe" });
+      const odinStdout = execSync(`"${outBin}"`, { encoding: "utf8" });
+      expect(odinStdout).toBe(interp.stdout);
+    }
+  }, 15_000);
+
+  test("type inference on let/var and field/index borrows (&a.b, &mut a.b[i]) work natively", () => {
+    const src = `
+      struct Inner { val: i32; }
+      struct Outer { items: [2]Inner; }
+
+      function bump(x: &mut Inner, delta: i32): void {
+        x.val += delta;
+      }
+      function read_val(x: &Inner): i32 {
+        return x.val;
+      }
+
+      function main(): void {
+        var o = Outer { items: [Inner { val: 10 }, Inner { val: 20 }] };
+        for (var i = 0; i < 2; i += 1) {
+          bump(&mut o.items[i], 5);
+        }
+        let sum = read_val(&o.items[0]) + read_val(&o.items[1]);
+        println(sum);
+      }
+    `;
+    const { ast, odin } = compileTide(src);
+    const interp = interpretProgram(ast);
+    expect(interp.stdout).toBe("40\n");
+
+    checkOdinOracle(odin, "infer_field_borrow");
+    if (ODIN_BIN) {
+      const outOdin = "/tmp/tide_infer_borrow.odin";
+      const outBin = "/tmp/tide_infer_borrow_bin";
+      fs.writeFileSync(outOdin, odin, "utf8");
+      execSync(`"${ODIN_BIN}" build "${outOdin}" -file -out:"${outBin}"`, { stdio: "pipe" });
+      const odinStdout = execSync(`"${outBin}"`, { encoding: "utf8" });
+      expect(odinStdout).toBe(interp.stdout);
+    }
+
+    // INV-3: aliasing &o.items[0] and &mut o.items[1] on same root 'o' is still rejected
+    expectInvariant(
+      `
+      struct Inner { val: i32; }
+      struct Outer { a: Inner; b: Inner; }
+      function clash(x: &Inner, y: &mut Inner): void {}
+      function main(): void {
+        var o = Outer { a: Inner { val: 1 }, b: Inner { val: 2 } };
+        clash(&o.a, &mut o.b);
+      }
+      `,
+      "INV-3"
+    );
+  }, 15_000);
+});

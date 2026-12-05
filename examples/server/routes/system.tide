@@ -1,0 +1,38 @@
+import "std/http";
+import "../models/task.tide";
+
+const API_VERSION: string = "1.2.0";
+
+function handle_health(req: i32): void {
+    res_json(req, 200, json {
+        status: "ok",
+        server: "tide",
+        uptime_ms: http_uptime_ms(),
+    });
+}
+
+function handle_version(req: i32): void {
+    res_json(req, 200, json {
+        name: "tide-task-api",
+        version: API_VERSION,
+        runtime: "native-odin",
+    });
+}
+
+function handle_stats(req: i32, store: &TaskStore): void {
+    res_json(req, 200, json {
+        total_tasks: store.count,
+        completed_tasks: store.completed_count,
+        pending_tasks: store.count - store.completed_count,
+        capacity: MAX_TASKS,
+        total_requests: http_total_requests(),
+        uptime_ms: http_uptime_ms(),
+    });
+}
+
+function route_system(req: i32, store: &TaskStore): bool {
+    if (req_match(req, "GET", "/health"))  { handle_health(req); return true; }
+    if (req_match(req, "GET", "/version")) { handle_version(req); return true; }
+    if (req_match(req, "GET", "/stats"))   { handle_stats(req, &store); return true; }
+    return false;
+}

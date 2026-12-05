@@ -1,0 +1,154 @@
+import "std/http";
+import "std/strings";
+import "std/text";
+
+const MAX_TASKS: i32 = 64;
+
+struct Task {
+    id: i32;
+    active: bool;
+    done: bool;
+    title: Str64;
+    priority: Str16;
+}
+
+struct TaskView {
+    id: i32;
+    title: string;
+    priority: string;
+    done: bool;
+}
+
+struct TaskStore {
+    next_id: i32;
+    count: i32;
+    completed_count: i32;
+    items: [MAX_TASKS]Task;
+}
+
+function store_init(store: &mut TaskStore): void {
+    store.next_id = 1;
+    store.count = 0;
+    store.completed_count = 0;
+}
+
+function task_to_view(task: &Task): TaskView {
+    return TaskView {
+        id: task.id,
+        title: str64_str(&task.title),
+        priority: str16_str(&task.priority),
+        done: task.done,
+    };
+}
+
+function store_find_index(store: &TaskStore, id: i32): i32 {
+    for (var i = 0; i < MAX_TASKS; i += 1) {
+        if (store.items[i].active && store.items[i].id == id) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+function store_create(store: &mut TaskStore, title: string, prio: string): i32 {
+    for (var i = 0; i < MAX_TASKS; i += 1) {
+        if (!store.items[i].active) {
+            let id = store.next_id;
+            store.next_id += 1;
+            store.count += 1;
+
+            store.items[i].id = id;
+            store.items[i].active = true;
+            store.items[i].done = false;
+            str64_set(&mut store.items[i].title, title);
+            str16_set(&mut store.items[i].priority, prio);
+            return id;
+        }
+    }
+    return -1;
+}
+
+function store_update(
+    store: &mut TaskStore,
+    id: i32,
+    has_title: bool,
+    title: string,
+    has_done: bool,
+    done: bool,
+    has_prio: bool,
+    prio: string
+): i32 {
+    let idx = store_find_index(&store, id);
+    if (idx < 0) { return -1; }
+
+    if (has_title) { str64_set(&mut store.items[idx].title, title); }
+    if (has_prio)  { str16_set(&mut store.items[idx].priority, prio); }
+    if (has_done && store.items[idx].done != done) {
+        store.items[idx].done = done;
+        if (done) { store.completed_count += 1; } else { store.completed_count -= 1; }
+    }
+    return idx;
+}
+
+function store_toggle(store: &mut TaskStore, id: i32): i32 {
+    let idx = store_find_index(&store, id);
+    if (idx < 0) { return -1; }
+
+    let next_done = !store.items[idx].done;
+    store.items[idx].done = next_done;
+    if (next_done) { store.completed_count += 1; } else { store.completed_count -= 1; }
+    return idx;
+}
+
+function store_delete(store: &mut TaskStore, id: i32): bool {
+    let idx = store_find_index(&store, id);
+    if (idx < 0) { return false; }
+
+    if (store.items[idx].done) { store.completed_count -= 1; }
+    store.items[idx].active = false;
+    store.count -= 1;
+    return true;
+}
+
+function store_clear(store: &mut TaskStore, completed_only: bool): i32 {
+    var removed = 0;
+    for (var i = 0; i < MAX_TASKS; i += 1) {
+        if (store.items[i].active && (!completed_only || store.items[i].done)) {
+            if (store.items[i].done) { store.completed_count -= 1; }
+            store.items[i].active = false;
+            store.count -= 1;
+            removed += 1;
+        }
+    }
+    return removed;
+}
+
+function render_single_task_json(store: &TaskStore, idx: i32): string {
+    return json(task_to_view(&store.items[idx]));
+}
+
+function render_task_list_json(store: &TaskStore, done_filter: string, query: string): string {
+    arena tmp(16384) {
+        var views = alloc(tmp, TaskView, MAX_TASKS);
+        var matched = 0;
+
+        for (var i = 0; i < MAX_TASKS; i += 1) {
+            if (!store.items[i].active) { continue; }
+            if (done_filter == "true" && !store.items[i].done)  { continue; }
+            if (done_filter == "false" && store.items[i].done)  { continue; }
+
+            let view = task_to_view(&store.items[i]);
+            if (query.len > 0 && !str_contains(view.title, query)) { continue; }
+
+            views[matched] = view;
+            matched += 1;
+        }
+
+        let tasks = views[0..matched];
+        return json {
+            tasks: tasks,
+            count: matched,
+            total: store.count,
+        };
+    }
+}

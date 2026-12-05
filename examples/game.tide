@@ -1,0 +1,27 @@
+struct Entity {
+    x: i32;
+    y: i32;
+    hp: i32;
+}
+
+// Pure C-style data transformation with compile-time safety
+function move_all(entities: &mut Entity[], dx: i32, dy: i32): void {
+    var i: i32 = 0;
+    while (i < entities.len) {
+        entities[i].x = entities[i].x + dx;
+        entities[i].y = entities[i].y + dy;
+        i = i + 1;
+    }
+}
+
+function main(): i32 {
+    // Explicit stack/scratch arena: frees everything automatically at '}'
+    arena scratch {
+        // Explicit allocation tied to 'scratch'
+        var batch: Entity[] = alloc(scratch, Entity, 100);
+
+        batch[0] = Entity { x: 10, y: 20, hp: 100 };
+        move_all(&mut batch, 5, -2);
+    }
+    return 0;
+}
