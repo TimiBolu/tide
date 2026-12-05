@@ -48,7 +48,7 @@ Usage:
   tide add   <spec> [--as name] [--allow ...]  Add package (pure by default; --allow io,net,os,ffi)
   tide install                                 Install & SHA-256 verify packages from tide.json
   tide audit                                   Audit dependency integrity & static capabilities
-  tide build [file.tide] [-o <binary>]         Compile to native binary via Odin
+  tide build [file.tide] [-o <binary>] [--release]  Compile to native binary via Odin
   tide run   [file.tide]                  Verify & run in reference interpreter
   tide test  [path]                       Run native \`test "..."\` blocks (*_test.tide)
   tide check [file.tide]                  Verify safety invariants & run 'odin check'
@@ -258,6 +258,7 @@ if (args[0] === "lsp") {
   let outputPath: string | undefined;
   let runOdinCheck = false;
   let runOdinBuild = false;
+  let runRelease = false;
   let runInterpreter = false;
   let startIdx = 0;
 
@@ -284,6 +285,8 @@ if (args[0] === "lsp") {
       runOdinCheck = true;
     } else if (arg === "--build") {
       runOdinBuild = true;
+    } else if (arg === "--release") {
+      runRelease = true;
     } else if (arg === "--run") {
       runInterpreter = true;
     } else if (arg.startsWith("-")) {
@@ -324,10 +327,11 @@ if (args[0] === "lsp") {
       fs.mkdirSync(path.dirname(binOut), { recursive: true });
       fs.writeFileSync(tmpOdin, odin, "utf8");
       try {
-        execSync(`"${odinBin}" build "${tmpOdin}" -file ${allCollectionFlags} -out:"${binOut}"`, {
+        const optFlags = runRelease ? "-o:speed -no-bounds-check" : "";
+        execSync(`"${odinBin}" build "${tmpOdin}" -file ${allCollectionFlags} ${optFlags} -out:"${binOut}"`, {
           stdio: "pipe",
         });
-        console.log(`Built native binary: ${binOut}`);
+        console.log(`Built native binary${runRelease ? " (release)" : ""}: ${binOut}`);
       } catch (err: any) {
         console.error("odin build: FAIL\n" + (err?.stderr?.toString() ?? String(err)));
         process.exit(1);

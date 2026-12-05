@@ -155,6 +155,17 @@ export interface TestDecl {
   span?: Span;
 }
 
+export interface IsolateDecl {
+  name: string;
+  fields: StructField[];
+  initBody?: Stmt[];
+  msgParam?: string;
+  msgType?: ValueType;
+  onBody?: Stmt[];
+  exported?: boolean;
+  span?: Span;
+}
+
 export interface Program {
   imports?: ImportDecl[];
   consts?: ConstDecl[];
@@ -162,6 +173,7 @@ export interface Program {
   structs: StructDecl[];
   enums?: EnumDecl[];
   unions?: UnionDecl[];
+  isolates?: IsolateDecl[];
   externs?: ExternFuncDecl[];
   functions: FuncDecl[];
   tests?: TestDecl[];

@@ -1,0 +1,53 @@
+// First-Class Tide Isolates — Powered by Tina (Thread-per-Core, Shared-Nothing, Zero-GC)
+// Runs deterministically in `tide run` AND compiles natively to Tina Shards in `tide build`.
+
+union CounterMsg {
+    Add: i32;
+    Done;
+}
+
+isolate Worker {
+    total: i32;
+
+    on (msg: CounterMsg) {
+        match (msg) {
+            case Add(n) {
+                self.total += n;
+                send(sender, CounterMsg.Add(self.total));
+            }
+            case Done {
+                println("Worker finished with total =", self.total);
+                stop_isolates();
+            }
+        }
+    }
+}
+
+isolate Coordinator {
+    worker: i64;
+    replies: i32;
+
+    init() {
+        self.worker = spawn(Worker);
+        send(self.worker, CounterMsg.Add(10));
+        send(self.worker, CounterMsg.Add(20));
+        send(self.worker, CounterMsg.Add(12));
+    }
+
+    on (msg: CounterMsg) {
+        match (msg) {
+            case Add(running_total) {
+                self.replies += 1;
+                if (self.replies == 3) {
+                    println("Coordinator received 3 replies, final =", running_total);
+                    send(self.worker, CounterMsg.Done);
+                }
+            }
+            case Done {}
+        }
+    }
+}
+
+function main(): void {
+    run_isolates(1, Coordinator);
+}

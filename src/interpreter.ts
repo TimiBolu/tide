@@ -2,6 +2,7 @@ import {
   isIntType,
   type Expr,
   type FuncDecl,
+  type IsolateDecl,
   type LValue,
   type Program,
   type Stmt,
@@ -129,13 +130,55 @@ export function interpretProgram(
   const maxSteps = opts.maxSteps ?? 100_000;
   let steps = 0;
 
-  const structs = new Map<string, StructDecl>(prog.structs.map((s) => [s.name, s]));
+  const structs = new Map<string, StructDecl>([
+    ...prog.structs.map((s) => [s.name, s] as const),
+    ...(prog.isolates ?? []).map((iso) => [iso.name, { name: iso.name, fields: iso.fields }] as const),
+  ]);
   const enums = new Set((prog.enums ?? []).map((e) => e.name));
   const unions = new Set((prog.unions ?? []).map((u) => u.name));
+  const isolates = new Map<string, IsolateDecl>(
+    (prog.isolates ?? []).map((iso) => [iso.name, iso])
+  );
   const aliases = new Map<string, TypeAliasDecl>(
     (prog.typeAliases ?? []).map((a) => [a.name, a])
   );
   const funcs = new Map<string, FuncDecl>(prog.functions.map((f) => [f.name, f]));
+
+  // Deterministic FIFO Isolate Simulator (matches Tina semantics in tide run / tide test)
+  const isoInstances = new Map<number, { decl: IsolateDecl; cell: Cell }>();
+  const isoQueue: { target: number; sender: number; payload: RuntimeVal }[] = [];
+  let nextIsoHandle = 1;
+  let currentIsoHandle = 0;
+  let isoStopped = false;
+
+  function spawnIsolateRuntime(isoName: string): number {
+    const decl = isolates.get(isoName);
+    if (!decl) throw new RuntimeError(`Unknown isolate '${isoName}'`);
+    const handle = nextIsoHandle++;
+    const fields: Record<string, RuntimeVal> = {};
+    for (const f of decl.fields) {
+      fields[f.name] = defaultValueFor(f.type as ValueType);
+    }
+    const cell: Cell = { value: { __kind: "struct", name: decl.name, fields } };
+    isoInstances.set(handle, { decl, cell });
+
+    if (decl.initBody) {
+      const prevHandle = currentIsoHandle;
+      currentIsoHandle = handle;
+      const isoEnv = new Env();
+      isoEnv.pushScope();
+      isoEnv.defineCell("self", cell);
+      try {
+        runBlock(decl.initBody, isoEnv);
+      } catch (sig) {
+        if (!(sig instanceof ReturnSignal)) throw sig;
+      } finally {
+        isoEnv.popScope();
+        currentIsoHandle = prevHandle;
+      }
+    }
+    return handle;
+  }
 
   const resolveValueType = (t: ValueType): ValueType => {
     if (t.kind === "named") {
@@ -926,6 +969,50 @@ export function interpretProgram(
       }
 
       case "call": {
+        if (expr.func === "spawn" && expr.args[0]?.kind === "var") {
+          return spawnIsolateRuntime(expr.args[0].name);
+        }
+        if (expr.func === "send") {
+          const target = evalExpr(expr.args[0]!, env) as number;
+          const payload = cloneValue(evalExpr(expr.args[1]!, env));
+          if (!isoInstances.has(target)) return -1;
+          isoQueue.push({ target, sender: currentIsoHandle, payload });
+          return 0;
+        }
+        if (expr.func === "self_handle") {
+          return currentIsoHandle;
+        }
+        if (expr.func === "stop_isolates") {
+          isoStopped = true;
+          return undefined;
+        }
+        if (expr.func === "run_isolates" && expr.args[1]?.kind === "var") {
+          evalExpr(expr.args[0]!, env); // evaluate shard count
+          isoStopped = false;
+          spawnIsolateRuntime(expr.args[1].name);
+          while (!isoStopped && isoQueue.length > 0) {
+            tick();
+            const msg = isoQueue.shift()!;
+            const inst = isoInstances.get(msg.target);
+            if (!inst || !inst.decl.onBody || !inst.decl.msgParam) continue;
+            const prevHandle = currentIsoHandle;
+            currentIsoHandle = msg.target;
+            const isoEnv = new Env();
+            isoEnv.pushScope();
+            isoEnv.defineCell("self", inst.cell);
+            isoEnv.define("sender", msg.sender);
+            isoEnv.define(inst.decl.msgParam, msg.payload);
+            try {
+              runBlock(inst.decl.onBody, isoEnv);
+            } catch (sig) {
+              if (!(sig instanceof ReturnSignal)) throw sig;
+            } finally {
+              isoEnv.popScope();
+              currentIsoHandle = prevHandle;
+            }
+          }
+          return undefined;
+        }
         if (expr.func === "assert") {
           const ok = evalExpr(expr.args[0]!, env) as boolean;
           if (!ok) {

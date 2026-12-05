@@ -1481,4 +1481,53 @@ describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
     expect(stdlibResults.length).toBe(5);
     expect(stdlibResults.every((r) => r.passed)).toBe(true);
   });
+
+  test("first-class isolates enforce INV-1 and run identically in interpreter and native Tina", () => {
+    // INV-1: isolate fields cannot hold slices
+    expectInvariant(
+      `
+      isolate BadIso {
+        buf: i32[];
+      }
+      function main(): void {}
+      `,
+      "INV-1"
+    );
+
+    // INV-1: cannot send a slice across isolate boundary
+    expectInvariant(
+      `
+      isolate Sink {
+        on (x: i32) {}
+      }
+      function main(): void {
+        arena a(128) {
+          var s = alloc(a, i32, 4);
+          send(1, s);
+        }
+      }
+      `,
+      "INV-1"
+    );
+
+    const isoPath = path.resolve(import.meta.dir, "../examples/isolates.tide");
+    const interp = runTideFile(isoPath);
+    expect(interp.stdout).toContain("Coordinator received 3 replies, final = 42");
+    expect(interp.stdout).toContain("Worker finished with total = 42");
+
+    if (ODIN_BIN) {
+      const { odin } = compileTideFile(isoPath);
+      const outOdin = "/tmp/tide_first_class_isolates.odin";
+      const outBin = "/tmp/tide_first_class_isolates_bin";
+      const runtimeDir = path.resolve(import.meta.dir, "../runtime");
+      fs.writeFileSync(outOdin, odin, "utf8");
+      execSync(
+        `"${ODIN_BIN}" build "${outOdin}" -file -collection:tide="${runtimeDir}" -out:"${outBin}"`,
+        { stdio: "pipe" }
+      );
+      const nativeOut = execSync(`"${outBin}"`, { encoding: "utf8" });
+      expect(nativeOut).toContain("Coordinator received 3 replies, final = 42");
+      expect(nativeOut).toContain("Worker finished with total = 42");
+    }
+  }, 20_000);
 });

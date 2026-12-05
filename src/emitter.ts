@@ -2,6 +2,7 @@ import type {
   EnumDecl,
   Expr,
   FuncDecl,
+  IsolateDecl,
   LValue,
   ParamType,
   Program,
@@ -42,6 +43,7 @@ export function emitOdin(prog: Program): string {
   const usesJsonEncode = programUsesJsonKind(prog, "encode");
   const usesJsonParse = programUsesJsonKind(prog, "parse");
   const usesJson = usesJsonEncode || usesJsonParse;
+  const usesIsolates = (prog.isolates ?? []).length > 0;
 
   // Collect Odin package externs (e.g. extern "core:math" function sqrt_f64(...))
   const odinPkgAliases = new Map<string, string>();
@@ -76,10 +78,14 @@ export function emitOdin(prog: Program): string {
   if (usesArena) lines.push('import "core:mem"');
   if (usesFmt) lines.push('import "core:fmt"');
   if (usesJson) lines.push('import _tide_json "core:encoding/json"');
+  if (usesIsolates) {
+    lines.push('import _tina "tide:tina"');
+    lines.push('import _tina_os "core:os"');
+  }
   for (const [pkg, alias] of usedPkgAliases) {
     lines.push(`import ${alias} "${pkg}"`);
   }
-  if (usesArena || usesFmt || usesJson || usedPkgAliases.size > 0) lines.push("");
+  if (usesArena || usesFmt || usesJson || usesIsolates || usedPkgAliases.size > 0) lines.push("");
 
   if (usesJsonEncode) {
     lines.push(
@@ -103,7 +109,10 @@ export function emitOdin(prog: Program): string {
   }
 
   const global: GlobalCtx = {
-    structs: new Map(prog.structs.map((s) => [s.name, s])),
+    structs: new Map([
+      ...prog.structs.map((s) => [s.name, s] as const),
+      ...(prog.isolates ?? []).map((iso) => [iso.name, { name: iso.name, fields: iso.fields }] as const),
+    ]),
     enums: new Map((prog.enums ?? []).map((e) => [e.name, e])),
     unions: new Map((prog.unions ?? []).map((u) => [u.name, u])),
     consts: new Map((prog.consts ?? []).map((c) => [c.name, c.type])),
@@ -181,6 +190,11 @@ export function emitOdin(prog: Program): string {
       lines.push(`    ${ex.name} :: proc "c" (${params})${ret} ---`);
     }
     lines.push("}", "");
+  }
+
+  // Isolates (lowered directly to Tina thread-per-core Shards & Grand Arena)
+  if (usesIsolates) {
+    emitIsolates(prog.isolates!, global, lines);
   }
 
   // Functions
@@ -303,9 +317,18 @@ function exprHasJson(expr: Expr, mode: "encode" | "parse"): boolean {
   }
 }
 
+function allBodies(prog: Program): Stmt[][] {
+  const bodies: Stmt[][] = prog.functions.map((f) => f.body);
+  for (const iso of prog.isolates ?? []) {
+    if (iso.initBody) bodies.push(iso.initBody);
+    if (iso.onBody) bodies.push(iso.onBody);
+  }
+  return bodies;
+}
+
 function programUsesJsonKind(prog: Program, mode: "encode" | "parse"): boolean {
-  return prog.functions.some((f) =>
-    walkStmts(f.body, (s) => {
+  return allBodies(prog).some((body) =>
+    walkStmts(body, (s) => {
       if (s.kind === "expr") return exprHasJson(s.expr, mode);
       if (s.kind === "var") return exprHasJson(s.init, mode);
       if (s.kind === "assign") return exprHasJson(s.value, mode);
@@ -327,17 +350,16 @@ function programUsesJsonKind(prog: Program, mode: "encode" | "parse"): boolean {
 }
 
 function programUsesArena(prog: Program): boolean {
-  return prog.functions.some(
-    (f) =>
-      f.params.some((p) => p.type.type.kind === "arena") ||
-      walkStmts(f.body, (s) => s.kind === "arena")
+  return (
+    prog.functions.some((f) => f.params.some((p) => p.type.type.kind === "arena")) ||
+    allBodies(prog).some((body) => walkStmts(body, (s) => s.kind === "arena"))
   );
 }
 
 function programCallsFunc(prog: Program, name: string): boolean {
   const names = new Set([name]);
-  return prog.functions.some((f) =>
-    walkStmts(f.body, (s) => {
+  return allBodies(prog).some((body) =>
+    walkStmts(body, (s) => {
       if (s.kind === "expr") return exprContainsCall(s.expr, names);
       if (s.kind === "var") return exprContainsCall(s.init, names);
       if (s.kind === "assign") return exprContainsCall(s.value, names);
@@ -381,8 +403,8 @@ function exprHasInterp(expr: Expr): boolean {
 
 function programUsesFmt(prog: Program): boolean {
   if (programCallsFunc(prog, "print") || programCallsFunc(prog, "println")) return true;
-  return prog.functions.some((f) =>
-    walkStmts(f.body, (s) => {
+  return allBodies(prog).some((body) =>
+    walkStmts(body, (s) => {
       if (s.kind === "expr") return exprHasInterp(s.expr);
       if (s.kind === "var") return exprHasInterp(s.init);
       if (s.kind === "assign") return exprHasInterp(s.value);
@@ -894,6 +916,21 @@ function emitExpr(expr: Expr, ctx: EmitCtx, expected?: TideType): string {
       return `[${expr.elements.length}]i32{${elems}}`;
     }
     case "call": {
+      if (expr.func === "spawn" && expr.args[0]?.kind === "var") {
+        return `_tide_iso_spawn(_TIDE_ISO_ID_${expr.args[0].name})`;
+      }
+      if (expr.func === "send") {
+        return `_tide_iso_send(${emitExpr(expr.args[0]!, ctx)}, ${emitExpr(expr.args[1]!, ctx)})`;
+      }
+      if (expr.func === "self_handle") {
+        return `i64(u64(_tina.ctx_self_handle()))`;
+      }
+      if (expr.func === "stop_isolates") {
+        return `_tina_os.exit(0)`;
+      }
+      if (expr.func === "run_isolates" && expr.args[1]?.kind === "var") {
+        return `_tide_iso_run(${emitExpr(expr.args[0]!, ctx)}, _TIDE_ISO_ID_${expr.args[1].name})`;
+      }
       const args = expr.args.map((a) => emitExpr(a, ctx)).join(", ");
       if (expr.func === "assert") return `assert(${args})`;
       if (expr.func === "print") return `fmt.print(${args})`;
@@ -955,4 +992,195 @@ function emitAnonJsonStruct(
     return `${f.name} = ${emitExpr(f.value, ctx)}${isRef ? "^" : ""}`;
   });
   return `${typeStr}{${initFields.join(", ")}}`;
+}
+
+function emitIsolates(isolates: IsolateDecl[], global: GlobalCtx, lines: string[]): void {
+  lines.push(
+    "_TIDE_ISO_MSG_TAG :: _tina.Message_Tag(_tina.USER_MESSAGE_TAG_BASE + 1)",
+    "",
+    "_Tide_Iso_Envelope :: struct($T: typeid) {",
+    "    sender:  i64,",
+    "    payload: T,",
+    "}",
+    "",
+    "_tide_iso_spawn :: proc(type_id: _tina.Isolate_Type_Id) -> i64 {",
+    "    spec := _tina.Spawn_Spec{",
+    "        group_id     = 0,",
+    "        type_id      = type_id,",
+    "        restart_type = .temporary,",
+    "    }",
+    "    res := _tina.ctx_spawn(spec)",
+    "    switch h in res {",
+    "    case _tina.Isolate_Handle: return i64(u64(h))",
+    "    case _tina.Spawn_Error:    return 0",
+    "    }",
+    "    return 0",
+    "}",
+    "",
+    "_tide_iso_send :: proc(target: i64, payload: $T) -> i32 {",
+    "    env := _Tide_Iso_Envelope(T){",
+    "        sender  = i64(u64(_tina.ctx_self_handle())),",
+    "        payload = payload,",
+    "    }",
+    "    res := _tina.ctx_send(_tina.Isolate_Handle(u64(target)), _TIDE_ISO_MSG_TAG, &env)",
+    "    if res == .ok { return 0 }",
+    "    return -1",
+    "}",
+    ""
+  );
+
+  for (let idx = 0; idx < isolates.length; idx++) {
+    const iso = isolates[idx]!;
+    lines.push(`_TIDE_ISO_ID_${iso.name} :: _tina.Isolate_Type_Id(${idx})`);
+    lines.push(`${iso.name} :: struct {`);
+    if (iso.fields.length === 0) {
+      lines.push("    _dummy: u8,");
+    } else {
+      for (const f of iso.fields) {
+        lines.push(`    ${f.name}: ${emitTideType(f.type)},`);
+      }
+    }
+    lines.push("}", "");
+
+    // Emit init body helper + Tina trampoline
+    if (iso.initBody) {
+      emitFunction(
+        {
+          name: `_tide_iso_init_body_${iso.name}`,
+          params: [
+            {
+              name: "self",
+              type: { kind: "ref", mut: true, type: { kind: "named", name: iso.name } },
+            },
+          ],
+          returnType: { kind: "void" },
+          body: iso.initBody,
+        },
+        `_tide_iso_init_body_${iso.name}`,
+        global,
+        lines
+      );
+      lines.push("");
+    }
+    lines.push(
+      `_tide_iso_init_${iso.name} :: proc(self_raw: rawptr, args: []u8) -> _tina.Isolate_Transition {`,
+      `    self := _tina.self_as(${iso.name}, self_raw)`,
+      ...(iso.initBody ? [`    _tide_iso_init_body_${iso.name}(self)`] : [`    _ = self`]),
+      "    return _tina.ISOLATE_TRANSITION_WAIT_MESSAGE",
+      "}",
+      ""
+    );
+
+    // Emit on-message body helper + Tina trampoline
+    if (iso.onBody && iso.msgParam && iso.msgType) {
+      emitFunction(
+        {
+          name: `_tide_iso_on_body_${iso.name}`,
+          params: [
+            {
+              name: "self",
+              type: { kind: "ref", mut: true, type: { kind: "named", name: iso.name } },
+            },
+            {
+              name: "sender",
+              type: { kind: "value", type: { kind: "prim", name: "i64" } },
+            },
+            {
+              name: iso.msgParam,
+              type: { kind: "value", type: iso.msgType },
+            },
+          ],
+          returnType: { kind: "void" },
+          body: iso.onBody,
+        },
+        `_tide_iso_on_body_${iso.name}`,
+        global,
+        lines
+      );
+      lines.push("");
+    }
+    lines.push(
+      `_tide_iso_handler_${iso.name} :: proc(self_raw: rawptr, message: ^_tina.Message) -> _tina.Isolate_Transition {`,
+      `    self := _tina.self_as(${iso.name}, self_raw)`
+    );
+    if (iso.onBody && iso.msgParam && iso.msgType) {
+      const msgOdinT = emitValueType(iso.msgType);
+      lines.push(
+        `    if message.tag == _TIDE_ISO_MSG_TAG && int(message.user.payload_size) >= size_of(_Tide_Iso_Envelope(${msgOdinT})) {`,
+        `        env := _tina.payload_as(_Tide_Iso_Envelope(${msgOdinT}), message.user.payload[:])`,
+        `        _tide_iso_on_body_${iso.name}(self, env.sender, env.payload)`,
+        "    }"
+      );
+    } else {
+      lines.push("    _ = self");
+    }
+    lines.push("    return _tina.ISOLATE_TRANSITION_WAIT_MESSAGE", "}", "");
+  }
+
+  // Emit `_tide_iso_run` booting Tina with all declared isolate descriptors
+  lines.push("_tide_iso_run :: proc(shards: i32, root_id: _tina.Isolate_Type_Id) {");
+  lines.push("    n_shards := shards > 0 ? int(shards) : 1");
+  lines.push("    if n_shards > 8 { n_shards = 8 }");
+  lines.push(`    types := [${isolates.length}]_tina.IsolateTypeDescriptor{`);
+  for (const iso of isolates) {
+    lines.push(
+      "        {",
+      `            id = _TIDE_ISO_ID_${iso.name},`,
+      "            slot_count = 64,",
+      `            stride = size_of(${iso.name}),`,
+      "            soa_metadata_size = size_of(_tina.Isolate_Metadata),",
+      `            init_handler = _tide_iso_init_${iso.name},`,
+      `            handler_fn = _tide_iso_handler_${iso.name},`,
+      "            mailbox_capacity = 64,",
+      "        },"
+    );
+  }
+  lines.push(
+    "    }",
+    "    children := [1]_tina.Child_Spec{",
+    "        _tina.Static_Child_Spec{type_id = root_id, restart_type = .temporary},",
+    "    }",
+    "    root_group := _tina.Group_Spec{",
+    "        strategy = .One_For_One,",
+    "        restart_count_max = 8,",
+    "        window_duration_ticks = 5_000,",
+    "        children = children[:],",
+    "        child_count_dynamic_max = 64,",
+    "    }",
+    "    shard_specs: [8]_tina.ShardSpec",
+    "    for s in 0 ..< n_shards {",
+    "        shard_specs[s] = _tina.ShardSpec{shard_id = _tina.Shard_Id(s), root_group = root_group, target_core = -1}",
+    "    }",
+    "    spec := _tina.SystemSpec{",
+    "        quarantine_policy = .Quarantine,",
+    "        watchdog = _tina.Watchdog_Config{",
+    "            check_interval_ms = 500,",
+    "            shard_restart_window_ms = 30_000,",
+    "            shard_restart_max = 3,",
+    "            phase_2_threshold = 2,",
+    "        },",
+    "        shard_count = u8(n_shards),",
+    "        types = types[:],",
+    "        shard_specs = shard_specs[:n_shards],",
+    "        timer_resolution_ns = 1_000_000,",
+    "        pool_slot_count = 4096,",
+    "        timer_entry_count = 1024,",
+    "        log_ring_size = 65536,",
+    "        default_ring_size = 16,",
+    "        scratch_memory_size = 65536,",
+    "        fd_table_slot_count = 16,",
+    "        fd_entry_size = size_of(_tina.FD_Entry),",
+    "        supervision_groups_max = 4,",
+    "        reactor_buffer_slot_count = 16,",
+    "        reactor_buffer_slot_size = 4096,",
+    "        staging_slot_count = 16,",
+    "        staging_slot_size = 1024,",
+    "        transfer_slot_count = 16,",
+    "        transfer_slot_size = 4096,",
+    "        shutdown_timeout_ms = 1_000,",
+    "    }",
+    "    _tina.tina_start(&spec)",
+    "}",
+    ""
+  );
 }

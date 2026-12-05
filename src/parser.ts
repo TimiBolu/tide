@@ -10,6 +10,7 @@ import {
   type FieldDecl,
   type FuncDecl,
   type ImportDecl,
+  type IsolateDecl,
   type LValue,
   type MatchArm,
   type MatchLiteral,
@@ -112,6 +113,7 @@ class Parser {
     const structs: StructDecl[] = [];
     const enums: EnumDecl[] = [];
     const unions: UnionDecl[] = [];
+    const isolates: IsolateDecl[] = [];
     const externs: ExternFuncDecl[] = [];
     const functions: FuncDecl[] = [];
     const tests: TestDecl[] = [];
@@ -149,6 +151,10 @@ class Parser {
         const d = this.parseUnionDecl();
         d.exported = exported;
         unions.push(d);
+      } else if (tok.kind === "kw_isolate") {
+        const d = this.parseIsolateDecl();
+        d.exported = exported;
+        isolates.push(d);
       } else if (tok.kind === "kw_extern") {
         const d = this.parseExternFuncDecl();
         d.exported = exported;
@@ -165,7 +171,65 @@ class Parser {
       }
     }
 
-    return { imports, consts, typeAliases, structs, enums, unions, externs, functions, tests };
+    return { imports, consts, typeAliases, structs, enums, unions, isolates, externs, functions, tests };
+  }
+
+  private parseIsolateDecl(): IsolateDecl {
+    const kw = this.expect("kw_isolate");
+    const nameTok = this.expect("ident", "Expected isolate name");
+    this.expect("lbrace", "Expected '{' after isolate name");
+
+    const fields: StructField[] = [];
+    let initBody: Stmt[] | undefined;
+    let msgParam: string | undefined;
+    let msgType: ValueType | undefined;
+    let onBody: Stmt[] | undefined;
+
+    while (!this.check("rbrace") && !this.check("eof")) {
+      const tok = this.peek();
+      if (tok.kind === "ident" && tok.lexeme === "init" && this.peek(1).kind === "lparen") {
+        if (initBody) {
+          throw new ParseError(tok.span, `Duplicate 'init' block in isolate '${nameTok.lexeme}'`);
+        }
+        this.advance(); // 'init'
+        this.expect("lparen", "Expected '(' after 'init'");
+        this.expect("rparen", "Expected ')' after 'init('");
+        initBody = this.parseBlock();
+      } else if (tok.kind === "ident" && tok.lexeme === "on" && this.peek(1).kind === "lparen") {
+        if (onBody) {
+          throw new ParseError(tok.span, `Duplicate 'on' handler in isolate '${nameTok.lexeme}'`);
+        }
+        this.advance(); // 'on'
+        this.expect("lparen", "Expected '(' after 'on'");
+        const pName = this.expect("ident", "Expected message parameter name").lexeme;
+        this.expect("colon", "Expected ':' after message parameter name");
+        const pType = this.parseTideType();
+        if (pType.kind === "slice" || pType.kind === "arena") {
+          throw new ParseError(tok.span, "Isolate message type cannot be a slice or arena (INV-1)");
+        }
+        this.expect("rparen", "Expected ')' after message parameter");
+        msgParam = pName;
+        msgType = pType;
+        onBody = this.parseBlock();
+      } else {
+        const fName = this.expect("ident", "Expected field name, 'init()', or 'on (msg: T)' inside isolate");
+        this.expect("colon", "Expected ':' after isolate field name");
+        const fType = this.parseTideType();
+        this.expect("semi", "Expected ';' after isolate field declaration");
+        fields.push({ name: fName.lexeme, type: fType, span: fName.span });
+      }
+    }
+
+    this.expect("rbrace", "Expected '}' to close isolate declaration");
+    return {
+      name: nameTok.lexeme,
+      fields,
+      initBody,
+      msgParam,
+      msgType,
+      onBody,
+      span: kw.span,
+    };
   }
 
   private parseTestDecl(): TestDecl {

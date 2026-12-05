@@ -10,6 +10,7 @@ import {
   type EnumDecl,
   type Expr,
   type FuncDecl,
+  type IsolateDecl,
   type LValue,
   type ParamDecl,
   type ParamType,
@@ -67,6 +68,7 @@ interface ProgramCtx {
   structs: Map<string, StructDecl>;
   enums: Map<string, EnumDecl>;
   unions: Map<string, UnionDecl>;
+  isolates: Map<string, IsolateDecl>;
   funcs: Map<string, FuncSig>;
   resolveSize: (s: ArraySize) => number | undefined;
   resolveType: (t: TideType) => TideType;
@@ -144,7 +146,16 @@ class ScopeEnv {
 }
 
 const BUILTIN_PRINT_FUNCS = new Set(["print", "println"]);
-const RESERVED_BUILTINS = new Set(["print", "println", "assert"]);
+const RESERVED_BUILTINS = new Set([
+  "print",
+  "println",
+  "assert",
+  "spawn",
+  "send",
+  "self_handle",
+  "stop_isolates",
+  "run_isolates",
+]);
 
 // ============================================================================
 // Public Entry Point (Trusted Computing Base)
@@ -167,6 +178,7 @@ export function verifyProgram(prog: Program): void {
   const structs = new Map<string, StructDecl>();
   const enums = new Map<string, EnumDecl>();
   const unions = new Map<string, UnionDecl>();
+  const isolates = new Map<string, IsolateDecl>();
   const funcs = new Map<string, FuncSig>();
   const typeNames = new Set<string>();
 
@@ -247,12 +259,20 @@ export function verifyProgram(prog: Program): void {
     return resolveType(t);
   };
 
+  for (const iso of prog.isolates ?? []) {
+    registerTypeName(iso.name, iso.span);
+    isolates.set(iso.name, iso);
+    // Register isolate state layout in structs so `self.field` resolves uniformly
+    structs.set(iso.name, { name: iso.name, fields: iso.fields, span: iso.span });
+  }
+
   const ctx: ProgramCtx = {
     consts,
     typeAliases,
     structs,
     enums,
     unions,
+    isolates,
     funcs,
     resolveSize,
     resolveType,
@@ -297,8 +317,8 @@ export function verifyProgram(prog: Program): void {
     validateValueType(a.target as ValueType, ctx, a.span);
   }
 
-  // 2. Validate structs
-  for (const s of prog.structs) {
+  // 2. Validate structs & isolate fields (INV-1: pointer-free state)
+  for (const s of [...prog.structs, ...(prog.isolates ?? []).map((iso) => ({ name: iso.name, fields: iso.fields, span: iso.span }))]) {
     const seenFields = new Set<string>();
     for (const f of s.fields) {
       if (seenFields.has(f.name)) {
@@ -427,6 +447,59 @@ export function verifyProgram(prog: Program): void {
       ctx,
       errors
     );
+  }
+  for (const iso of prog.isolates ?? []) {
+    if (iso.msgType) {
+      validateValueType(iso.msgType, ctx, iso.span);
+    }
+    if (iso.initBody) {
+      verifyFunction(
+        {
+          name: `isolate ${iso.name}.init`,
+          params: [
+            {
+              name: "self",
+              type: { kind: "ref", mut: true, type: { kind: "named", name: iso.name } },
+              span: iso.span,
+            },
+          ],
+          returnType: { kind: "void" },
+          body: iso.initBody,
+          span: iso.span,
+        },
+        ctx,
+        errors
+      );
+    }
+    if (iso.onBody && iso.msgParam && iso.msgType) {
+      verifyFunction(
+        {
+          name: `isolate ${iso.name}.on`,
+          params: [
+            {
+              name: "self",
+              type: { kind: "ref", mut: true, type: { kind: "named", name: iso.name } },
+              span: iso.span,
+            },
+            {
+              name: "sender",
+              type: { kind: "value", type: { kind: "prim", name: "i64" } },
+              span: iso.span,
+            },
+            {
+              name: iso.msgParam,
+              type: { kind: "value", type: iso.msgType },
+              span: iso.span,
+            },
+          ],
+          returnType: { kind: "void" },
+          body: iso.onBody,
+          span: iso.span,
+        },
+        ctx,
+        errors
+      );
+    }
   }
   if (errors.length === 1) {
     throw errors[0]!;
@@ -1849,6 +1922,86 @@ function inferExpr(
     }
 
     case "call": {
+      // Built-in isolate primitives: spawn, send, self_handle, stop_isolates, run_isolates
+      if (expr.func === "spawn") {
+        if (expr.args.length !== 1 || expr.args[0]!.kind !== "var") {
+          throw new VerificationError(
+            "TYPE",
+            `'spawn' expects 1 isolate name argument (e.g. spawn(Worker))`,
+            expr.span
+          );
+        }
+        const isoName = expr.args[0]!.name;
+        if (!ctx.isolates.has(isoName)) {
+          throw new VerificationError("SCOPE", `Unknown isolate '${isoName}'`, expr.args[0]!.span);
+        }
+        return { type: { kind: "prim", name: "i64" }, provenanceDepth: 0, isRef: false };
+      }
+
+      if (expr.func === "send") {
+        if (expr.args.length !== 2) {
+          throw new VerificationError(
+            "TYPE",
+            `'send' expects 2 arguments (target: i64, message: T), got ${expr.args.length}`,
+            expr.span
+          );
+        }
+        const targetInfo = inferExpr(expr.args[0]!, env, ctx, { kind: "prim", name: "i64" });
+        if (targetInfo.isRef || !typesEqual(targetInfo.type, { kind: "prim", name: "i64" })) {
+          throw new VerificationError(
+            "TYPE",
+            `'send' target must be an isolate handle ('i64'), got '${formatType(targetInfo.type)}'`,
+            expr.args[0]!.span
+          );
+        }
+        const msgInfo = inferExpr(expr.args[1]!, env, ctx);
+        if (msgInfo.isRef || msgInfo.type.kind === "slice" || msgInfo.type.kind === "arena" || msgInfo.type.kind === "void") {
+          throw new VerificationError(
+            "INV-1",
+            `Cannot send '${formatType(msgInfo.type)}' across isolate boundary (must be a pure value)`,
+            expr.args[1]!.span
+          );
+        }
+        return { type: { kind: "prim", name: "i32" }, provenanceDepth: 0, isRef: false };
+      }
+
+      if (expr.func === "self_handle") {
+        if (expr.args.length !== 0) {
+          throw new VerificationError("TYPE", `'self_handle' takes 0 arguments`, expr.span);
+        }
+        return { type: { kind: "prim", name: "i64" }, provenanceDepth: 0, isRef: false };
+      }
+
+      if (expr.func === "stop_isolates") {
+        if (expr.args.length !== 0) {
+          throw new VerificationError("TYPE", `'stop_isolates' takes 0 arguments`, expr.span);
+        }
+        return { type: { kind: "void" }, provenanceDepth: 0, isRef: false };
+      }
+
+      if (expr.func === "run_isolates") {
+        if (expr.args.length !== 2 || expr.args[1]!.kind !== "var") {
+          throw new VerificationError(
+            "TYPE",
+            `'run_isolates' expects (shards: i32, RootIsolate)`,
+            expr.span
+          );
+        }
+        const shardInfo = inferExpr(expr.args[0]!, env, ctx, { kind: "prim", name: "i32" });
+        if (shardInfo.isRef || !isIntType(shardInfo.type)) {
+          throw new VerificationError(
+            "TYPE",
+            `'run_isolates' shard count must be an integer, got '${formatType(shardInfo.type)}'`,
+            expr.args[0]!.span
+          );
+        }
+        const rootName = expr.args[1]!.name;
+        if (!ctx.isolates.has(rootName)) {
+          throw new VerificationError("SCOPE", `Unknown root isolate '${rootName}'`, expr.args[1]!.span);
+        }
+        return { type: { kind: "void" }, provenanceDepth: 0, isRef: false };
+      }
+
       // Built-in assert(cond: bool, msg?: string): void
       if (expr.func === "assert") {
         if (expr.args.length < 1 || expr.args.length > 2) {
