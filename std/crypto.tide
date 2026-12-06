@@ -4,3 +4,18 @@ extern "tide:tidecrypto" function rand_hex(n_bytes: i32): string as crypto_rand_
 extern "tide:tidecrypto" function sha256_hex(data: string): string as crypto_sha256_hex;
 extern "tide:tidecrypto" function hmac_sha256_hex(key: string, msg: string): string as crypto_hmac_sha256_hex;
 extern "tide:tidecrypto" function const_eq(a: string, b: string): bool as crypto_const_eq;
+extern "tide:tidecrypto" function last_ok(): bool as crypto_last_ok;
+extern "tide:tidecrypto" function b64_encode(data: string): string as crypto_b64_encode;
+extern "tide:tidecrypto" function b64_decode(b64: string): string as crypto_b64_decode;
+extern "tide:tidecrypto" function buf_reset(): void as crypto_buf_reset;
+extern "tide:tidecrypto" function buf_push_u32_be(v: i32): void as crypto_buf_push_u32_be;
+extern "tide:tidecrypto" function buf_push_u64_be(v: i64): void as crypto_buf_push_u64_be;
+extern "tide:tidecrypto" function buf_push_str(s: string): void as crypto_buf_push_str;
+extern "tide:tidecrypto" function buf_push_b64(b64: string): bool as crypto_buf_push_b64;
+extern "tide:tidecrypto" function buf_finish_b64(): string as crypto_buf_finish_b64;
+extern "tide:tidecrypto" function x25519_keygen(): string as crypto_x25519_keygen;
+extern "tide:tidecrypto" function x25519_public(secret_b64: string): string as crypto_x25519_public;
+extern "tide:tidecrypto" function x25519_shared(secret_b64: string, peer_pub_b64: string): string as crypto_x25519_shared;
+extern "tide:tidecrypto" function hkdf_sha256(ikm_b64: string, salt_b64: string, info_b64: string, out_len: i32): string as crypto_hkdf_sha256;
+extern "tide:tidecrypto" function xchacha20poly1305_seal(key_b64: string, nonce_b64: string, plaintext: string, aad_b64: string): string as crypto_xchacha20poly1305_seal;
+extern "tide:tidecrypto" function xchacha20poly1305_open(key_b64: string, nonce_b64: string, ct_b64: string, aad_b64: string): string as crypto_xchacha20poly1305_open;

@@ -31,6 +31,7 @@ CURLOPT_TIMEOUT_MS     :: CURLoption(155)
 CURLOPT_CONNECTTIMEOUT_MS :: CURLoption(156)
 CURLOPT_NOSIGNAL       :: CURLoption(99)
 CURLOPT_WRITEFUNCTION  :: CURLoption(20011)
+CURLOPT_UNIX_SOCKET_PATH :: CURLoption(10231)
 
 CURLINFO_RESPONSE_CODE :: CURLINFO(0x200002)
 
@@ -66,12 +67,15 @@ _write_cb :: proc "c" (ptr: [^]u8, size: c.size_t, nmemb: c.size_t, userdata: ra
 	return size * nmemb
 }
 
-request :: proc(
+@(private = "file")
+_do_request :: proc(
 	method: string,
 	url: string,
 	body: string,
 	headers_nl: string,
 	timeout_ms: i32,
+	follow_redirects: bool,
+	unix_socket: string,
 ) -> i32 {
 	heap := runtime.default_allocator()
 	if len(_tl_last_body) > 0 {
@@ -104,10 +108,19 @@ request :: proc(
 
 	curl_easy_setopt(h, CURLOPT_URL, c_url)
 	curl_easy_setopt(h, CURLOPT_CUSTOMREQUEST, c_method)
-	curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, c.long(1))
+	curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, c.long(follow_redirects ? 1 : 0))
 	curl_easy_setopt(h, CURLOPT_NOSIGNAL, c.long(1))
 	curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, _write_cb)
 	curl_easy_setopt(h, CURLOPT_WRITEDATA, rawptr(&resp_builder))
+
+	c_sock: cstring = nil
+	if len(unix_socket) > 0 {
+		c_sock = strings.clone_to_cstring(unix_socket, heap)
+		curl_easy_setopt(h, CURLOPT_UNIX_SOCKET_PATH, c_sock)
+	}
+	defer if c_sock != nil {
+		delete(c_sock, heap)
+	}
 
 	t_ms := timeout_ms > 0 ? timeout_ms : 15000
 	curl_easy_setopt(h, CURLOPT_TIMEOUT_MS, c.long(t_ms))
@@ -147,6 +160,38 @@ request :: proc(
 	curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &status_code)
 	_tl_last_body = strings.clone(strings.to_string(resp_builder), heap)
 	return i32(status_code)
+}
+
+request :: proc(
+	method: string,
+	url: string,
+	body: string,
+	headers_nl: string,
+	timeout_ms: i32,
+) -> i32 {
+	return _do_request(method, url, body, headers_nl, timeout_ms, true, "")
+}
+
+request_no_redirect :: proc(
+	method: string,
+	url: string,
+	body: string,
+	headers_nl: string,
+	timeout_ms: i32,
+) -> i32 {
+	return _do_request(method, url, body, headers_nl, timeout_ms, false, "")
+}
+
+unix_request :: proc(
+	socket_path: string,
+	method: string,
+	path: string,
+	body: string,
+	headers_nl: string,
+	timeout_ms: i32,
+) -> i32 {
+	url := strings.concatenate({"http://localhost", path}, context.temp_allocator)
+	return _do_request(method, url, body, headers_nl, timeout_ms, false, socket_path)
 }
 
 get :: proc(url: string, headers_nl: string, timeout_ms: i32) -> i32 {

@@ -23,3 +23,5 @@ extern "tide:tideio" function url_encode(s: string): string as url_encode;
 extern "tide:tideio" function str_buf_reset(): void as str_buf_reset;
 extern "tide:tideio" function str_buf_push(s: string): void as str_buf_push;
 extern "tide:tideio" function str_buf_finish(): string as str_buf_finish;
+extern "tide:tideio" function exec_capture(binary: string, args_nl: string, timeout_ms: i32): i32 as io_exec;
+extern "tide:tideio" function exec_last_stdout(): string as io_exec_stdout;

@@ -3,9 +3,11 @@ package tideio
 import "base:runtime"
 import "core:fmt"
 import "core:os"
+import "core:os/os2"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
+import "core:time"
 
 read_file :: proc(path: string) -> string {
 	data, ok := os.read_entire_file(path, context.temp_allocator)
@@ -205,4 +207,60 @@ str_buf_push :: proc(s: string) {
 str_buf_finish :: proc() -> string {
 	if !g_sb_inited do return ""
 	return strings.to_string(g_sb)
+}
+
+@(private = "file", thread_local)
+g_exec_stdout: string
+
+exec_last_stdout :: proc() -> string {
+	return g_exec_stdout
+}
+
+// Run an external command with newline-separated argv (no shell), capturing stdout.
+// Inherits stderr so interactive auth errors remain visible. Returns exit code or -1.
+exec_capture :: proc(binary: string, args_nl: string, timeout_ms: i32) -> i32 {
+	heap := runtime.default_allocator()
+	if len(g_exec_stdout) > 0 {
+		delete(g_exec_stdout, heap)
+		g_exec_stdout = ""
+	}
+	if len(binary) == 0 do return -1
+
+	cmd := make([dynamic]string, 0, 16, heap)
+	defer delete(cmd)
+	append(&cmd, binary)
+	if len(args_nl) > 0 {
+		parts := strings.split(args_nl, "\n", heap)
+		defer delete(parts, heap)
+		for p in parts {
+			if len(p) > 0 do append(&cmd, p)
+		}
+	}
+
+	r, w, pipe_err := os2.pipe()
+	if pipe_err != nil do return -1
+
+	proc_handle, start_err := os2.process_start({
+		command = cmd[:],
+		stdout  = w,
+		stderr  = os2.stderr,
+	})
+	os2.close(w)
+	if start_err != nil {
+		os2.close(r)
+		return -1
+	}
+
+	out_bytes, _ := os2.read_entire_file(r, heap)
+	os2.close(r)
+
+	t := timeout_ms > 0 ? time.Duration(timeout_ms) * time.Millisecond : 15 * time.Second
+	state, wait_err := os2.process_wait(proc_handle, t)
+	_ = os2.process_close(proc_handle)
+	if wait_err != nil {
+		delete(out_bytes, heap)
+		return -1
+	}
+	g_exec_stdout = string(out_bytes)
+	return i32(state.exit_code)
 }

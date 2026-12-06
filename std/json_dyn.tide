@@ -10,3 +10,4 @@ extern "tide:tidejson" function get_bool(raw: string, key: string, fallback: boo
 extern "tide:tidejson" function get_raw(raw: string, key: string): string as json_get_raw;
 extern "tide:tidejson" function quote_str(s: string): string as json_quote_str;
 extern "tide:tidejson" function array_push_raw(arr_json: string, item_json: string): string as json_array_push_raw;
+extern "tide:tidejson" function obj_len(raw: string): i32 as json_obj_len;

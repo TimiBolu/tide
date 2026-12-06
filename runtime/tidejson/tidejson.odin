@@ -234,6 +234,13 @@ as_bool :: proc(raw: string, fallback: bool) -> bool {
 	return fallback
 }
 
+// Returns the number of keys in a JSON object, or 0 if not an object.
+obj_len :: proc(raw: string) -> i32 {
+	obj, ok := _parse_obj_cached(raw)
+	if !ok do return 0
+	return i32(len(obj))
+}
+
 // Removes all insignificant whitespace/newlines outside JSON strings (ideal for NDJSON/stdio JSON-RPC).
 compact :: proc(raw: string) -> string {
 	b: strings.Builder
