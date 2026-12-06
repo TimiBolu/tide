@@ -225,4 +225,93 @@ describe("Tide Language Server v1.3 (tide-lsp)", () => {
     expect(response.result.serverInfo.name).toBe("tide-lsp");
     expect(response.result.serverInfo.version).toBe("1.3.0");
   });
+
+  test("v2.0 semantic tokens highlight multiline backtick strings and ${...} interpolations, and formatter preserves raw strings", () => {
+    const out: any[] = [];
+    const lsp = new TideLanguageServer((msg) => out.push(msg));
+    const uri = "file:///tmp/tide_lsp_v2_strings.tide";
+
+    const src = [
+      "struct User { name: string; }",
+      "function greet(u: User): string {",
+      "    let raw = `line1",
+      "  line2 { braced }",
+      "line3`;",
+      '    let msg = "hi ${u.name}!";',
+      "    return msg;",
+      "}",
+      "",
+    ].join("\n");
+
+    lsp.handleMessage({
+      jsonrpc: "2.0",
+      method: "textDocument/didOpen",
+      params: { textDocument: { uri, languageId: "tide", version: 1, text: src } },
+    });
+    lsp.handleMessage({
+      jsonrpc: "2.0",
+      id: 42,
+      method: "textDocument/semanticTokens/full",
+      params: { textDocument: { uri } },
+    });
+
+    const resp = out.find((m) => m.id === 42);
+    const raw: number[] = resp.result.data;
+    expect(raw.length % 5).toBe(0);
+
+    // Decode delta-encoded semantic tokens into { line, col, len, type }
+    const decoded: { line: number; col: number; len: number; type: number }[] = [];
+    let line = 0;
+    let col = 0;
+    for (let i = 0; i < raw.length; i += 5) {
+      const dl = raw[i]!;
+      const ds = raw[i + 1]!;
+      line += dl;
+      col = dl === 0 ? col + ds : ds;
+      decoded.push({ line, col, len: raw[i + 2]!, type: raw[i + 3]! });
+    }
+
+    // Raw backtick string spans lines 2, 3, 4 — each line must have a `string` (type 7) token
+    const strLines = new Set(decoded.filter((t) => t.type === 7).map((t) => t.line));
+    expect(strLines.has(2)).toBe(true);
+    expect(strLines.has(3)).toBe(true);
+    expect(strLines.has(4)).toBe(true);
+
+    // Line 5 (`let msg = "hi ${u.name}!";`) must contain string, operator (${, }), parameter (u), and property (name)
+    const line5 = decoded.filter((t) => t.line === 5);
+    expect(line5.some((t) => t.type === 7)).toBe(true); // string segments
+    expect(line5.some((t) => t.type === 9 && t.len === 2)).toBe(true); // `${`
+    expect(line5.some((t) => t.type === 4 && t.len === 1)).toBe(true); // `u` parameter
+    expect(line5.some((t) => t.type === 5 && t.len === 4)).toBe(true); // `name` property
+    expect(line5.some((t) => t.type === 9 && t.len === 1)).toBe(true); // `}`
+
+    // Formatting preserves multiline backtick string verbatim AND normalizes Prettier-style spacing
+    const messy = [
+      "function main():void{",
+      "let raw=`keep",
+      "  exact { indent }",
+      "end`;",
+      'let x=json_from("{}").a??"fallback";',
+      'if(x=="fallback"){println(raw);}',
+      "}",
+    ].join("\n");
+
+    lsp.handleMessage({
+      jsonrpc: "2.0",
+      method: "textDocument/didChange",
+      params: { textDocument: { uri }, contentChanges: [{ text: messy }] },
+    });
+    lsp.handleMessage({
+      jsonrpc: "2.0",
+      id: 43,
+      method: "textDocument/formatting",
+      params: { textDocument: { uri } },
+    });
+
+    const fmt = out.find((m) => m.id === 43).result[0].newText as string;
+    expect(fmt).toContain("function main(): void {\n");
+    expect(fmt).toContain("    let raw = `keep\n  exact { indent }\nend`;\n");
+    expect(fmt).toContain('    let x = json_from("{}").a ?? "fallback";\n');
+    expect(fmt).toContain('    if (x == "fallback") { println(raw); }\n');
+  });
 });

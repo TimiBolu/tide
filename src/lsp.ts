@@ -131,24 +131,26 @@ const TOKEN_TYPE_IDX: Record<(typeof SEMANTIC_TOKEN_TYPES)[number], number> = {
 };
 
 const KEYWORDS = [
-  "pub", "import", "const", "type", "struct", "enum", "union", "isolate", "extern",
+  "pub", "import", "const", "type", "struct", "enum", "union", "impl", "isolate", "extern",
   "function", "fn", "test", "let", "var", "mut", "if", "else", "while", "for", "of",
   "parallel", "task", "match", "case", "default", "arena", "defer", "break", "continue",
-  "return", "as", "true", "false", "alloc", "json", "json_parse",
+  "return", "as", "true", "false", "alloc", "json", "json_from", "json_parse",
   "print", "println", "assert", "spawn", "send", "after", "self_handle",
   "stop_isolates", "run_isolates",
 ];
 
 const PRIM_TYPES = [
   "int", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
-  "f32", "f64", "bool", "string", "void", "Arena", "Handle",
+  "f32", "f64", "bool", "char", "string", "void", "Json", "Arena", "Handle",
 ];
 
 const BUILTIN_DOCS: Record<string, string> = {
   alloc: "```tide\nalloc(arena, T, count): T[]\n```\nAllocates a bounds-checked slice `T[]` of `count` elements inside `arena`. Automatically freed in O(1) when the arena block exits (enforced by `INV-4`).",
   assert: "```tide\nassert(cond: bool, msg?: string): void\n```\nRuntime assertion used in `test \"...\"` blocks and application code.",
   json: "```tide\njson { key: val, ... }: string\njson(expr): string\n```\nSerializes an inline object literal, struct, slice, array, or primitive to a JSON `string` using Odin's `core:encoding/json`.",
-  json_parse: "```tide\njson_parse(StructType, jsonStr): StructType\n```\nDecodes a JSON `string` directly into a typed Tide `struct`.",
+  json_from: "```tide\njson_from(raw: string): Json\n```\nWraps a JSON string as a first-class `Json` value supporting dot access (`doc.user.slug`), indexing (`doc.items[0]`), `??` coalescing, and `.trim()` / `.lower()` / `.str()` / `.raw()` methods.",
+  json_parse: "```tide\njson_parse<StructType>(jsonStr): StructType\njson_parse(StructType, jsonStr): StructType\n```\nDecodes a JSON `string` directly into a typed Tide `struct`, honoring struct field defaults.",
+  Json: "```tide\nJson\n```\nFirst-class dynamic JSON value supporting JS-style property access (`doc.a.b`), array indexing (`doc.items[0]`), `.len`, `??` coalescing, and string/coercion methods.",
   print: "```tide\nprint(...args): void\n```\nWrites formatted values to stdout (lowers to `fmt.print`).",
   println: "```tide\nprintln(...args): void\n```\nWrites formatted values followed by a newline to stdout (lowers to `fmt.println`).",
   Arena: "```tide\nArena (parameter type: &mut Arena)\n```\nScoped bump allocator handle passed as `&mut Arena` (`mem.Allocator` in Odin).",
@@ -1222,6 +1224,8 @@ export class TideLanguageServer {
     let prevCol = 0;
 
     const pushToken = (line0: number, col0: number, len: number, typeIdx: number) => {
+      if (len <= 0) return;
+      if (line0 < prevLine || (line0 === prevLine && col0 < prevCol)) return;
       const deltaLine = line0 - prevLine;
       const deltaStart = deltaLine === 0 ? col0 - prevCol : col0;
       data.push(deltaLine, deltaStart, len, typeIdx, 0);
@@ -1229,8 +1233,44 @@ export class TideLanguageServer {
       prevCol = col0;
     };
 
+    const src = doc.text;
+    const lineStarts: number[] = [0];
+    for (let i = 0; i < src.length; i++) {
+      if (src[i] === "\n") lineStarts.push(i + 1);
+    }
+    const offsetOf = (line0: number, col0: number): number =>
+      (lineStarts[line0] ?? src.length) + col0;
+
+    const pushMultilineSpan = (startOffset: number, endOffset: number, typeIdx: number) => {
+      // Binary-search starting line
+      let lo = 0;
+      let hi = lineStarts.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (lineStarts[mid]! <= startOffset) lo = mid;
+        else hi = mid - 1;
+      }
+      let curLine = lo;
+      let pos = startOffset;
+      while (pos < endOffset && curLine < lineStarts.length) {
+        const lineStart = lineStarts[curLine]!;
+        const nextLineStart =
+          curLine + 1 < lineStarts.length ? lineStarts[curLine + 1]! : src.length;
+        // Strip trailing \n / \r
+        let lineEnd = nextLineStart;
+        if (lineEnd > lineStart && src[lineEnd - 1] === "\n") lineEnd--;
+        if (lineEnd > lineStart && src[lineEnd - 1] === "\r") lineEnd--;
+        const segEnd = Math.min(endOffset, lineEnd);
+        if (segEnd > pos) {
+          pushToken(curLine, pos - lineStart, segEnd - pos, typeIdx);
+        }
+        pos = nextLineStart;
+        curLine++;
+      }
+    };
+
     try {
-      const tokens = tokenize(doc.text);
+      const tokens = tokenize(src);
       const funcNames = new Set(
         doc.symbols.filter((s) => s.kind === LSP_SYMBOL_KIND.Function).map((s) => s.name)
       );
@@ -1247,57 +1287,176 @@ export class TideLanguageServer {
           .map((s) => s.name),
       ]);
 
-      for (let i = 0; i < tokens.length; i++) {
-        const tok = tokens[i]!;
-        if (tok.kind === "eof") break;
-        const line0 = tok.span.line - 1;
-        const col0 = tok.span.col - 1;
-        const len =
-          tok.kind === "string"
-            ? tok.lexeme.length + 2
-            : tok.kind === "char"
-            ? tok.lexeme.length + 2
-            : tok.lexeme.length;
+      const emitTokensSlice = (
+        toks: ReturnType<typeof tokenize>,
+        baseLine0: number,
+        baseCol0: number,
+        rawSlice: string,
+        rawStartOffset: number
+      ) => {
+        const sliceLineStarts: number[] = [0];
+        for (let k = 0; k < rawSlice.length; k++) {
+          if (rawSlice[k] === "\n") sliceLineStarts.push(k + 1);
+        }
+        const sliceOffset = (l0: number, c0: number) =>
+          (sliceLineStarts[l0] ?? rawSlice.length) + c0;
 
-        if (tok.kind.startsWith("kw_")) {
-          const isBuiltinFn =
-            tok.kind === "kw_alloc" || tok.kind === "kw_json" || tok.kind === "kw_json_parse";
-          pushToken(
-            line0,
-            col0,
-            len,
-            isBuiltinFn ? TOKEN_TYPE_IDX.function : TOKEN_TYPE_IDX.keyword
-          );
-        } else if (tok.kind === "int" || tok.kind === "float") {
-          pushToken(line0, col0, len, TOKEN_TYPE_IDX.number);
-        } else if (tok.kind === "string" || tok.kind === "char") {
-          pushToken(line0, col0, len, TOKEN_TYPE_IDX.string);
-        } else if (tok.kind === "ident") {
-          const prev = tokens[i - 1];
-          const next = tokens[i + 1];
-          if (typeNames.has(tok.lexeme)) {
-            pushToken(line0, col0, len, TOKEN_TYPE_IDX.type);
-          } else if (
-            funcNames.has(tok.lexeme) ||
-            tok.lexeme === "print" ||
-            tok.lexeme === "println" ||
-            next?.kind === "lparen"
-          ) {
-            pushToken(line0, col0, len, TOKEN_TYPE_IDX.function);
-          } else if (prev?.kind === "dot") {
-            pushToken(line0, col0, len, TOKEN_TYPE_IDX.property);
-          } else {
-            const scope = this.findScopeAt(doc, line0);
-            const local = scope?.locals.find((l) => l.name === tok.lexeme);
+        for (let i = 0; i < toks.length; i++) {
+          const tok = toks[i]!;
+          if (tok.kind === "eof") break;
+          const relLine0 = tok.span.line - 1;
+          const relCol0 = tok.span.col - 1;
+          const line0 = baseLine0 + relLine0;
+          const col0 = relLine0 === 0 ? baseCol0 + relCol0 : relCol0;
+          const absStart = rawStartOffset + sliceOffset(relLine0, relCol0);
+
+          if (tok.kind === "raw_string") {
+            let end = absStart + 1;
+            while (end < src.length && src[end] !== "`") end++;
+            if (end < src.length) end++;
+            pushMultilineSpan(absStart, end, TOKEN_TYPE_IDX.string);
+            continue;
+          }
+
+          if (tok.kind === "string") {
+            // Walk the exact raw "..." literal, splitting out ${...} interpolations
+            let pos = absStart + 1;
+            let segStart = absStart;
+            let braceDepth = 0;
+            while (pos < src.length) {
+              const ch = src[pos]!;
+              if (ch === "\\" && pos + 1 < src.length) {
+                pos += 2;
+                continue;
+              }
+              if (ch === '"' && braceDepth === 0) {
+                pos++;
+                pushMultilineSpan(segStart, pos, TOKEN_TYPE_IDX.string);
+                break;
+              }
+              if (ch === "$" && src[pos + 1] === "{" && braceDepth === 0) {
+                // Emit string segment before `${`
+                if (pos > segStart) {
+                  pushMultilineSpan(segStart, pos, TOKEN_TYPE_IDX.string);
+                }
+                // Emit `${` as operator
+                pushMultilineSpan(pos, pos + 2, TOKEN_TYPE_IDX.operator);
+                const exprStart = pos + 2;
+                pos += 2;
+                braceDepth = 1;
+                while (pos < src.length && braceDepth > 0) {
+                  const ic = src[pos]!;
+                  if (ic === '"') {
+                    pos++;
+                    while (pos < src.length && src[pos] !== '"') {
+                      if (src[pos] === "\\") pos++;
+                      pos++;
+                    }
+                    if (pos < src.length) pos++;
+                    continue;
+                  }
+                  if (ic === "`") {
+                    pos++;
+                    while (pos < src.length && src[pos] !== "`") pos++;
+                    if (pos < src.length) pos++;
+                    continue;
+                  }
+                  if (ic === "{") braceDepth++;
+                  else if (ic === "}") braceDepth--;
+                  if (braceDepth > 0) pos++;
+                }
+                const exprEnd = pos;
+                // Recursively highlight tokens inside `${...}`
+                if (exprEnd > exprStart) {
+                  const innerSrc = src.slice(exprStart, exprEnd);
+                  // Compute line0/col0 of exprStart
+                  let lo = 0;
+                  let hi = lineStarts.length - 1;
+                  while (lo < hi) {
+                    const mid = (lo + hi + 1) >> 1;
+                    if (lineStarts[mid]! <= exprStart) lo = mid;
+                    else hi = mid - 1;
+                  }
+                  try {
+                    const innerToks = tokenize(innerSrc);
+                    emitTokensSlice(innerToks, lo, exprStart - lineStarts[lo]!, innerSrc, exprStart);
+                  } catch {
+                    // Fallback: leave inner unhighlighted if mid-edit invalid
+                  }
+                }
+                // Emit closing `}` as operator
+                if (pos < src.length && src[pos] === "}") {
+                  pushMultilineSpan(pos, pos + 1, TOKEN_TYPE_IDX.operator);
+                  pos++;
+                }
+                segStart = pos;
+                continue;
+              }
+              pos++;
+            }
+            continue;
+          }
+
+          if (tok.kind === "char") {
+            let end = absStart + 1;
+            if (end < src.length && src[end] === "\\") end += 2;
+            else end++;
+            if (end < src.length && src[end] === "'") end++;
+            pushToken(line0, col0, end - absStart, TOKEN_TYPE_IDX.string);
+            continue;
+          }
+
+          const len = tok.lexeme.length;
+          if (tok.kind === "at") {
+            pushToken(line0, col0, len, TOKEN_TYPE_IDX.keyword);
+          } else if (tok.kind === "question" || tok.kind === "question_question") {
+            pushToken(line0, col0, len, TOKEN_TYPE_IDX.operator);
+          } else if (tok.kind.startsWith("kw_")) {
+            const isBuiltinFn =
+              tok.kind === "kw_alloc" || tok.kind === "kw_json" || tok.kind === "kw_json_parse";
             pushToken(
               line0,
               col0,
               len,
-              local?.category === "param" ? TOKEN_TYPE_IDX.parameter : TOKEN_TYPE_IDX.variable
+              isBuiltinFn ? TOKEN_TYPE_IDX.function : TOKEN_TYPE_IDX.keyword
             );
+          } else if (tok.kind === "int" || tok.kind === "float") {
+            pushToken(line0, col0, len, TOKEN_TYPE_IDX.number);
+          } else if (tok.kind === "ident") {
+            const prev = toks[i - 1];
+            const next = toks[i + 1];
+            if (prev?.kind === "at") {
+              pushToken(line0, col0, len, TOKEN_TYPE_IDX.keyword);
+            } else if (typeNames.has(tok.lexeme)) {
+              pushToken(line0, col0, len, TOKEN_TYPE_IDX.type);
+            } else if (
+              funcNames.has(tok.lexeme) ||
+              tok.lexeme === "print" ||
+              tok.lexeme === "println" ||
+              tok.lexeme === "json_from" ||
+              tok.lexeme === "assert" ||
+              next?.kind === "lparen"
+            ) {
+              pushToken(line0, col0, len, TOKEN_TYPE_IDX.function);
+            } else if (prev?.kind === "dot") {
+              pushToken(line0, col0, len, TOKEN_TYPE_IDX.property);
+            } else if (tok.lexeme === "self" || tok.lexeme === "sender") {
+              pushToken(line0, col0, len, TOKEN_TYPE_IDX.parameter);
+            } else {
+              const scope = this.findScopeAt(doc, line0);
+              const local = scope?.locals.find((l) => l.name === tok.lexeme);
+              pushToken(
+                line0,
+                col0,
+                len,
+                local?.category === "param" ? TOKEN_TYPE_IDX.parameter : TOKEN_TYPE_IDX.variable
+              );
+            }
           }
         }
-      }
+      };
+
+      emitTokensSlice(tokens, 0, 0, src, 0);
     } catch {
       // Mid-edit lex error: return empty tokens cleanly
     }

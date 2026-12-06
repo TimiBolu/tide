@@ -1,4 +1,4 @@
-; Tide syntax highlighting for Zed (using bundled TypeScript Tree-sitter grammar)
+; Tide v2.0 syntax highlighting for Zed (using bundled TypeScript Tree-sitter grammar)
 ; Note: more specific rules come AFTER generic fallbacks so they take precedence.
 
 ; Generic variable fallback
@@ -18,7 +18,7 @@
 ((identifier) @constant
   (#match? @constant "^[A-Z][A-Z0-9_]+$"))
 
-; Functions & Calls
+; Functions & Methods
 (function_declaration
   name: (identifier) @function)
 
@@ -32,13 +32,17 @@
 ; Primitive & built-in types
 (predefined_type) @type.builtin
 ((identifier) @type.builtin
-  (#match? @type.builtin "^(int|i8|i16|i32|i64|u8|u16|u32|u64|f32|f64|bool|string|void|Arena)$"))
+  (#match? @type.builtin "^(int|i8|i16|i32|i64|u8|u16|u32|u64|f32|f64|bool|char|string|void|Json|Arena|Handle)$"))
 ((type_identifier) @type.builtin
-  (#match? @type.builtin "^(int|i8|i16|i32|i64|u8|u16|u32|u64|f32|f64|bool|string|void|Arena)$"))
+  (#match? @type.builtin "^(int|i8|i16|i32|i64|u8|u16|u32|u64|f32|f64|bool|char|string|void|Json|Arena|Handle)$"))
 
 ; Built-in functions
 ((identifier) @function.builtin
-  (#match? @function.builtin "^(alloc|json|json_parse|print|println)$"))
+  (#match? @function.builtin "^(alloc|json|json_from|json_parse|print|println|assert|spawn|send|after|self_handle|stop_isolates|run_isolates)$"))
+
+; Decorators / compile-time directives (@embed)
+(decorator) @attribute
+"@" @attribute
 
 ; Keywords
 [
@@ -53,6 +57,7 @@
   "else"
   "while"
   "for"
+  "of"
   "case"
   "default"
   "break"
@@ -62,12 +67,20 @@
 ] @keyword
 
 ((identifier) @keyword
-  (#match? @keyword "^(pub|struct|union|extern|fn|mut|match|arena|defer)$"))
+  (#match? @keyword "^(pub|struct|union|impl|extern|fn|mut|match|arena|defer|isolate|parallel|task|test)$"))
+
+((identifier) @variable.special
+  (#match? @variable.special "^(self|sender)$"))
 
 ; Literals & Comments
 (comment) @comment
 (string) @string
+(string_fragment) @string
+(template_string) @string
 (escape_sequence) @string.escape
+(template_substitution
+  "${" @punctuation.special
+  "}" @punctuation.special)
 (number) @number
 [
   (true)
@@ -107,6 +120,8 @@
   "~"
   "<<"
   ">>"
+  "?"
+  "??"
 ] @operator
 
 [
