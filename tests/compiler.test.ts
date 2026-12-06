@@ -2244,4 +2244,107 @@ line2\`;
       "INV-4"
     );
   });
+
+  test("reclaimable pool supports long-lived List<T> and Map<K, V> with INV-4 safety", () => {
+    const src = `
+      fn main(): void {
+        pool db {
+          var idx = db.map(string, i64, 4);
+          var log = db.list(i32, 4);
+          for (i in 0..200) {
+            let k = "k_\${i}";
+            idx.set(k, (i as i64) * 10);
+            log.push(i);
+          }
+          for (i in 0..100) {
+            idx.del("k_\${i}");
+          }
+          let v = idx.get("k_150", -1);
+          let gone = idx.get("k_50", -1);
+          println("\${idx.len}|\${log.len}|\${v}|\${gone}");
+        }
+      }
+    `;
+    runDifferential("reclaimable_pool", src, `100|200|1500|-1\n`);
+
+    expectInvariant(
+      `
+      fn main(): void {
+        pool outer {
+          var m = outer.map(string, i32);
+          pool inner {
+            m = inner.map(string, i32);
+          }
+        }
+      }
+    `,
+      "INV-4"
+    );
+  }, 20_000);
+
+  test("std/fs and std/bytes write, fsync, lock, pread, and verify CRC32C WAL frames natively", () => {
+    const odinBin = resolveOdinBin();
+    if (!odinBin) return;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tide-db-"));
+    try {
+      const srcPath = path.join(dir, "wal_test.tide");
+      const binPath = path.join(dir, "wal_test");
+      const walPath = path.join(dir, "0001.wal");
+      const walPath2 = path.join(dir, "0001.wal.committed");
+      fs.writeFileSync(
+        srcPath,
+        `
+        import "std/fs";
+        import "std/bytes";
+
+        fn main(): void {
+          let fd = fs_open(${JSON.stringify(walPath)}, FS_RDWR + FS_CREATE + FS_TRUNC);
+          assert(fd >= 0);
+          assert(fs_lock(fd, true));
+
+          pool p {
+            var frame = p.alloc(u8, 32);
+            bytes_zero(frame);
+            bytes_write_u32_le(frame, 0, 0x4F574C31); // magic "OWL1"
+            bytes_write_u64_le(frame, 4, 42);         // LSN = 42
+            bytes_write_str(frame, 12, "hello_owl");
+            let crc = bytes_crc32c(frame[0..28]);
+            bytes_write_u32_le(frame, 28, crc);
+
+            assert(fs_pwrite(fd, frame, 0) == 32);
+            assert(fs_sync(fd));
+            assert(fs_size(fd) == 32);
+
+            var read_buf = p.alloc(u8, 32);
+            assert(fs_pread(fd, read_buf, 0) == 32);
+            assert(bytes_cmp(frame, read_buf) == 0);
+            let magic = bytes_read_u32_le(read_buf, 0);
+            let lsn = bytes_read_u64_le(read_buf, 4);
+            let payload = bytes_read_str(read_buf, 12, 9);
+            let stored_crc = bytes_read_u32_le(read_buf, 28);
+            let check_crc = bytes_crc32c(read_buf[0..28]);
+            assert(stored_crc == check_crc);
+            assert(fs_unlock(fd));
+            assert(fs_close(fd));
+            assert(fs_rename(${JSON.stringify(walPath)}, ${JSON.stringify(walPath2)}));
+            let listing = fs_list_dir(${JSON.stringify(dir)});
+            assert(listing.contains("0001.wal.committed"));
+            println("\${magic}|\${lsn}|\${payload}|\${stored_crc == check_crc}");
+          }
+        }
+        `
+      );
+      const { odin } = compileTideFile(srcPath);
+      const odinFile = path.join(dir, "wal_test.odin");
+      fs.writeFileSync(odinFile, odin);
+      execSync(
+        `"${odinBin}" build "${odinFile}" -file -collection:tide=${path.resolve("runtime")} -o:none -use-separate-modules -out:"${binPath}"`,
+        { stdio: "pipe" }
+      );
+      const out = execSync(`"${binPath}"`, { encoding: "utf8" });
+      expect(out).toBe(`1331121201|42|hello_owl|true\n`);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

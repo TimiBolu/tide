@@ -169,7 +169,7 @@ export function hashDirectory(dirPath: string): string {
 // Static Capability Detection (Compile-Time Supply-Chain Sandbox)
 // ============================================================================
 
-const PURE_ODIN_PKGS = new Set(["core:math", "core:strings"]);
+const PURE_ODIN_PKGS = new Set(["core:math", "core:strings", "tide:tidebytes", "tide:tidejson", "tide:tidecrypto"]);
 
 export function detectProgramCapabilities(prog: Program): {
   cap: PackageCapability;
@@ -179,7 +179,7 @@ export function detectProgramCapabilities(prog: Program): {
 
   for (const imp of prog.imports ?? []) {
     const norm = imp.path.replace(/\.tide$/, "");
-    if (norm === "std/io") {
+    if (norm === "std/io" || norm === "std/fs") {
       found.push({ cap: "io", reason: `import "${imp.path}"` });
     } else if (norm === "std/net" || norm === "std/http" || norm === "std/http_client") {
       found.push({ cap: "net", reason: `import "${imp.path}"` });
@@ -191,7 +191,7 @@ export function detectProgramCapabilities(prog: Program): {
   for (const ex of prog.externs ?? []) {
     if (!ex.odinPkg) {
       found.push({ cap: "ffi", reason: `extern function ${ex.name}` });
-    } else if (ex.odinPkg === "tide:tideio") {
+    } else if (ex.odinPkg === "tide:tideio" || ex.odinPkg === "tide:tidefs") {
       found.push({ cap: "io", reason: `extern "${ex.odinPkg}" function ${ex.name}` });
     } else if (
       ex.odinPkg === "core:net" ||

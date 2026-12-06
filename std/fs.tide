@@ -1,0 +1,26 @@
+// Tide Standard Library — Database-Grade Positional File I/O, Durability & Locking
+//
+// Open flags bitmask:
+//   FS_RDONLY = 0, FS_RDWR = 1, FS_CREATE = 2, FS_APPEND = 4, FS_TRUNC = 8
+
+const FS_RDONLY: i32 = 0;
+const FS_RDWR: i32 = 1;
+const FS_CREATE: i32 = 2;
+const FS_APPEND: i32 = 4;
+const FS_TRUNC: i32 = 8;
+
+extern "tide:tidefs" function open_file(path: string, flags: i32): i32 as fs_open;
+extern "tide:tidefs" function close_file(fd: i32): bool as fs_close;
+extern "tide:tidefs" function pread_bytes(fd: i32, buf: u8[], offset: i64): i32 as fs_pread;
+extern "tide:tidefs" function pwrite_bytes(fd: i32, buf: u8[], offset: i64): i32 as fs_pwrite;
+extern "tide:tidefs" function pwrite_str(fd: i32, data: string, offset: i64): i32 as fs_pwrite_str;
+extern "tide:tidefs" function append_bytes(fd: i32, buf: u8[]): i32 as fs_append;
+extern "tide:tidefs" function sync_file(fd: i32): bool as fs_sync;
+extern "tide:tidefs" function file_size(fd: i32): i64 as fs_size;
+extern "tide:tidefs" function truncate_file(fd: i32, size: i64): bool as fs_truncate;
+extern "tide:tidefs" function lock_file(fd: i32, exclusive: bool): bool as fs_lock;
+extern "tide:tidefs" function unlock_file(fd: i32): bool as fs_unlock;
+extern "tide:tidefs" function mkdir_all(path: string): bool as fs_mkdir_all;
+extern "tide:tidefs" function rename_path(old_path: string, new_path: string): bool as fs_rename;
+extern "tide:tidefs" function remove_path(path: string): bool as fs_remove;
+extern "tide:tidefs" function list_dir(dir_path: string): string as fs_list_dir;

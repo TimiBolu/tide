@@ -344,7 +344,7 @@ if (args[0] === "lsp") {
       }
       const baseName = path.basename(inputPath, path.extname(inputPath));
       const binOut = path.resolve(outputPath ?? `./${baseName}`);
-      const optFlags = runRelease ? "-o:speed -no-bounds-check" : "";
+      const optFlags = runRelease ? "-o:speed -no-bounds-check" : "-o:none -use-separate-modules";
       const cacheKey = crypto
         .createHash("sha256")
         .update(odin)

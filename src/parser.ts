@@ -634,7 +634,15 @@ class Parser {
       return this.parseMatchStmt();
     }
     if (tok.kind === "kw_arena") {
-      return this.parseArenaStmt();
+      return this.parseArenaStmt(false);
+    }
+    if (
+      tok.kind === "ident" &&
+      tok.lexeme === "pool" &&
+      this.peek(1).kind === "ident" &&
+      this.peek(2).kind === "lbrace"
+    ) {
+      return this.parseArenaStmt(true);
     }
     if (tok.kind === "kw_defer") {
       return this.parseDeferStmt();
@@ -945,17 +953,17 @@ class Parser {
     return { kind: "match", subject, arms, span: kw.span };
   }
 
-  private parseArenaStmt(): Stmt {
-    const kw = this.expect("kw_arena");
-    const name = this.expect("ident", "Expected arena name").lexeme;
+  private parseArenaStmt(reclaimable = false): Stmt {
+    const kw = reclaimable ? this.advance() : this.expect("kw_arena");
+    const name = this.expect("ident", reclaimable ? "Expected pool name" : "Expected arena name").lexeme;
     let sizeBytes: number | undefined;
-    if (this.match("lparen")) {
+    if (!reclaimable && this.match("lparen")) {
       const sizeTok = this.expect("int", "Expected integer byte size for arena");
       sizeBytes = parseIntLexeme(sizeTok.lexeme);
       this.expect("rparen", "Expected ')' after arena size");
     }
     const body = this.parseBlock();
-    return { kind: "arena", name, sizeBytes, body, span: kw.span };
+    return { kind: "arena", name, sizeBytes, ...(reclaimable ? { reclaimable: true } : {}), body, span: kw.span };
   }
 
   private parseDeferStmt(): Stmt {

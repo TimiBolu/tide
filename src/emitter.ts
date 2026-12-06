@@ -38,18 +38,200 @@ interface EmitCtx {
   tryCounter?: { n: number };
 }
 
+interface ProgramUsage {
+  usesArena: boolean;
+  usesPool: boolean;
+  usesErgJson: boolean;
+  usesErgStr: boolean;
+  usesFmt: boolean;
+  usesJsonEncode: boolean;
+  usesJsonParse: boolean;
+  usesParallel: boolean;
+  calledFuncs: Set<string>;
+}
+
+function scanProgramUsage(prog: Program): ProgramUsage {
+  const hasJsonType = (t: TideType | ReturnType | undefined): boolean =>
+    Boolean(t && t.kind === "prim" && t.name === "Json");
+
+  const u: ProgramUsage = {
+    usesArena: prog.functions.some((f) => f.params.some((p) => p.type.type.kind === "arena")),
+    usesPool: false,
+    usesErgJson:
+      prog.functions.some((f) => hasJsonType(f.returnType) || f.params.some((p) => hasJsonType(p.type.type))) ||
+      prog.structs.some((s) => s.fields.some((f) => hasJsonType(f.type))),
+    usesErgStr: false,
+    usesFmt: false,
+    usesJsonEncode: false,
+    usesJsonParse: false,
+    usesParallel: false,
+    calledFuncs: new Set<string>(),
+  };
+
+  const scanExpr = (e: Expr): void => {
+    switch (e.kind) {
+      case "call":
+        u.calledFuncs.add(e.func);
+        if (e.func === "print" || e.func === "println") u.usesFmt = true;
+        if (e.func === "json_from") u.usesErgJson = true;
+        for (const a of e.args) scanExpr(a);
+        break;
+      case "member_call":
+        if (BUILTIN_STR_METHODS.has(e.member)) u.usesErgStr = true;
+        scanExpr(e.target);
+        for (const a of e.args) scanExpr(a);
+        break;
+      case "interp":
+        u.usesFmt = true;
+        for (const p of e.parts) if (typeof p !== "string") scanExpr(p);
+        break;
+      case "tagged_template":
+        u.calledFuncs.add(e.tag);
+        if (e.values.length > 0) u.usesJsonEncode = true;
+        for (const v of e.values) scanExpr(v);
+        break;
+      case "json_obj":
+        u.usesJsonEncode = true;
+        for (const f of e.fields) scanExpr(f.value);
+        break;
+      case "json_encode":
+        u.usesJsonEncode = true;
+        scanExpr(e.value);
+        break;
+      case "json_parse":
+        u.usesJsonParse = true;
+        scanExpr(e.source);
+        break;
+      case "coalesce":
+        u.usesErgJson = true;
+        scanExpr(e.left);
+        scanExpr(e.right);
+        break;
+      case "cast":
+        if (hasJsonType(e.targetType)) u.usesErgJson = true;
+        scanExpr(e.expr);
+        break;
+      case "unary":
+        scanExpr(e.operand);
+        break;
+      case "binary":
+        scanExpr(e.left);
+        scanExpr(e.right);
+        break;
+      case "try":
+        scanExpr(e.expr);
+        break;
+      case "field":
+        scanExpr(e.target);
+        break;
+      case "index":
+        scanExpr(e.target);
+        scanExpr(e.index);
+        break;
+      case "slice_view":
+        scanExpr(e.target);
+        scanExpr(e.start);
+        scanExpr(e.end);
+        break;
+      case "array_lit":
+        for (const el of e.elements) scanExpr(el);
+        break;
+      case "alloc":
+        scanExpr(e.count);
+        break;
+      case "list_new":
+      case "map_new":
+        if (e.cap) scanExpr(e.cap);
+        break;
+      case "struct_init":
+        for (const f of e.fields) scanExpr(f.value);
+        break;
+      case "match_expr":
+        scanExpr(e.subject);
+        for (const a of e.arms) scanExpr(a.value);
+        break;
+    }
+  };
+
+  const scanStmts = (stmts: Stmt[]): void => {
+    for (const s of stmts) {
+      switch (s.kind) {
+        case "var":
+          if (hasJsonType(s.type)) u.usesErgJson = true;
+          scanExpr(s.init);
+          break;
+        case "assign":
+          scanExpr(s.value);
+          break;
+        case "if":
+          scanExpr(s.cond);
+          scanStmts(s.thenBranch);
+          if (s.elseBranch) scanStmts(s.elseBranch);
+          break;
+        case "while":
+          scanExpr(s.cond);
+          scanStmts(s.body);
+          break;
+        case "for":
+          scanExpr(s.init.init);
+          scanExpr(s.cond);
+          scanExpr(s.step.value);
+          scanStmts(s.body);
+          break;
+        case "for_of":
+          if (s.parallel) u.usesParallel = true;
+          scanExpr(s.iterable);
+          scanStmts(s.body);
+          break;
+        case "match":
+          scanExpr(s.subject);
+          for (const a of s.arms) scanStmts(a.body);
+          break;
+        case "arena":
+          if (s.reclaimable) {
+            u.usesPool = true;
+          } else {
+            u.usesArena = true;
+          }
+          scanStmts(s.body);
+          break;
+        case "defer":
+          scanStmts(s.body);
+          break;
+        case "parallel":
+          u.usesParallel = true;
+          for (const t of s.tasks) scanExpr(t);
+          break;
+        case "return":
+          if (s.value) scanExpr(s.value);
+          break;
+        case "discard":
+        case "expr":
+          scanExpr(s.expr);
+          break;
+      }
+    }
+  };
+
+  for (const body of allBodies(prog)) scanStmts(body);
+  if (u.usesErgStr) u.usesFmt = true;
+  return u;
+}
+
 export function emitOdin(prog: Program): string {
   const lines: string[] = ["package main", ""];
 
-  const usesArena = programUsesArena(prog);
-  const usesErgJson = programUsesErgJson(prog);
-  const usesErgStr = programUsesErgStr(prog);
-  const usesFmt = programUsesFmt(prog) || usesErgStr;
-  const usesJsonEncode = programUsesJsonKind(prog, "encode");
-  const usesJsonParse = programUsesJsonKind(prog, "parse");
+  const usage = scanProgramUsage(prog);
+  const usesArena = usage.usesArena;
+  const usesPool = usage.usesPool;
+  const usesErgJson = usage.usesErgJson;
+  const usesErgStr = usage.usesErgStr;
+  const usesFmt = usage.usesFmt;
+  const usesJsonEncode = usage.usesJsonEncode;
+  const usesJsonParse = usage.usesJsonParse;
   const usesJson = usesJsonEncode || usesJsonParse;
   const usesIsolates = (prog.isolates ?? []).length > 0;
-  const usesParallel = programUsesParallel(prog);
+  const usesParallel = usage.usesParallel;
 
   // Collect Odin package externs (e.g. extern "core:math" function sqrt_f64(...))
   const odinPkgAliases = new Map<string, string>();
@@ -70,18 +252,16 @@ export function emitOdin(prog: Program): string {
     }
   }
 
-  // Only emit Odin package imports that are actually referenced in the program
-  const usedExternNames = new Set(
-    [...odinExternCalls.keys()].filter((name) => programCallsFunc(prog, name))
-  );
+  // Only emit Odin package imports that are actually referenced in the program (O(E) lookup)
   const usedPkgAliases = new Map<string, string>();
   for (const ex of prog.externs ?? []) {
-    if (ex.odinPkg && usedExternNames.has(ex.name)) {
+    if (ex.odinPkg && usage.calledFuncs.has(ex.name)) {
       usedPkgAliases.set(ex.odinPkg, odinPkgAliases.get(ex.odinPkg)!);
     }
   }
 
   if (usesArena) lines.push('import "core:mem"');
+  if (usesPool) lines.push('import _tide_pool "tide:tidepool"');
   if (usesFmt) lines.push('import "core:fmt"');
   if (usesJson) lines.push('import _tide_json "core:encoding/json"');
   if (usesErgJson) lines.push('import _tide_erg_json "tide:tidejson"');
@@ -101,7 +281,7 @@ export function emitOdin(prog: Program): string {
   for (const [pkg, alias] of usedPkgAliases) {
     lines.push(`import ${alias} "${pkg}"`);
   }
-  if (usesArena || usesFmt || usesJson || usesIsolates || usesParallel || usedPkgAliases.size > 0) lines.push("");
+  if (usesArena || usesPool || usesFmt || usesJson || usesIsolates || usesParallel || usedPkgAliases.size > 0) lines.push("");
 
   if (usesJsonEncode) {
     lines.push(
@@ -898,13 +1078,20 @@ function emitStmt(
     }
 
     case "arena": {
-      const size = stmt.sizeBytes ?? 65536;
       lines.push(`${indent}{`);
       const inner = indent + "    ";
-      lines.push(`${inner}${stmt.name}_buf: [${size}]u8`);
-      lines.push(`${inner}${stmt.name}: mem.Arena`);
-      lines.push(`${inner}mem.arena_init(&${stmt.name}, ${stmt.name}_buf[:])`);
-      lines.push(`${inner}${stmt.name}_alloc := mem.arena_allocator(&${stmt.name})`);
+      if (stmt.reclaimable) {
+        lines.push(`${inner}${stmt.name}_pool: _tide_pool.Pool`);
+        lines.push(`${inner}_tide_pool.init(&${stmt.name}_pool)`);
+        lines.push(`${inner}defer _tide_pool.destroy(&${stmt.name}_pool)`);
+        lines.push(`${inner}${stmt.name}_alloc := _tide_pool.allocator(&${stmt.name}_pool)`);
+      } else {
+        const size = stmt.sizeBytes ?? 65536;
+        lines.push(`${inner}${stmt.name}_buf: [${size}]u8`);
+        lines.push(`${inner}${stmt.name}: mem.Arena`);
+        lines.push(`${inner}mem.arena_init(&${stmt.name}, ${stmt.name}_buf[:])`);
+        lines.push(`${inner}${stmt.name}_alloc := mem.arena_allocator(&${stmt.name})`);
+      }
       lines.push(`${inner}_ = ${stmt.name}_alloc`);
       ctx.localArenas.add(stmt.name);
       emitBlock(stmt.body, ctx, inner, lines);

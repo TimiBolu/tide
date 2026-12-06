@@ -290,6 +290,7 @@ export type Stmt =
       kind: "arena";
       name: string;
       sizeBytes?: number; // default 65536
+      reclaimable?: boolean; // true for `pool name { ... }` (reclaimable heap allocator)
       body: Stmt[];
       span?: Span;
     }

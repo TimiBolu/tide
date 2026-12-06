@@ -1,0 +1,20 @@
+// Tide Standard Library — Byte-Slice Framing, Endianness & CRC32C (Castagnoli)
+
+extern "tide:tidebytes" function read_u16_le(buf: u8[], off: i32): u16 as bytes_read_u16_le;
+extern "tide:tidebytes" function write_u16_le(buf: u8[], off: i32, v: u16): void as bytes_write_u16_le;
+extern "tide:tidebytes" function read_u32_le(buf: u8[], off: i32): u32 as bytes_read_u32_le;
+extern "tide:tidebytes" function write_u32_le(buf: u8[], off: i32, v: u32): void as bytes_write_u32_le;
+extern "tide:tidebytes" function read_u64_le(buf: u8[], off: i32): u64 as bytes_read_u64_le;
+extern "tide:tidebytes" function write_u64_le(buf: u8[], off: i32, v: u64): void as bytes_write_u64_le;
+extern "tide:tidebytes" function read_i64_le(buf: u8[], off: i32): i64 as bytes_read_i64_le;
+extern "tide:tidebytes" function write_i64_le(buf: u8[], off: i32, v: i64): void as bytes_write_i64_le;
+extern "tide:tidebytes" function read_u32_be(buf: u8[], off: i32): u32 as bytes_read_u32_be;
+extern "tide:tidebytes" function write_u32_be(buf: u8[], off: i32, v: u32): void as bytes_write_u32_be;
+extern "tide:tidebytes" function read_u64_be(buf: u8[], off: i32): u64 as bytes_read_u64_be;
+extern "tide:tidebytes" function write_u64_be(buf: u8[], off: i32, v: u64): void as bytes_write_u64_be;
+extern "tide:tidebytes" function copy_bytes(dst: u8[], dst_off: i32, src: u8[], src_off: i32, n: i32): i32 as bytes_copy;
+extern "tide:tidebytes" function write_str(dst: u8[], off: i32, s: string): i32 as bytes_write_str;
+extern "tide:tidebytes" function read_str(src: u8[], off: i32, n: i32): string as bytes_read_str;
+extern "tide:tidebytes" function zero_bytes(buf: u8[]): void as bytes_zero;
+extern "tide:tidebytes" function cmp_bytes(a: u8[], b: u8[]): i32 as bytes_cmp;
+extern "tide:tidebytes" function crc32c(buf: u8[]): u32 as bytes_crc32c;

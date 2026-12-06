@@ -114,7 +114,7 @@ function parseCached(source: string, filePath: string): Program {
   if (hit) return structuredClone(hit);
   const parsed = parseSource(source, filePath);
   if (PARSED_AST_CACHE.size > 512) PARSED_AST_CACHE.clear();
-  PARSED_AST_CACHE.set(hash, structuredClone(parsed));
+  PARSED_AST_CACHE.set(hash, parsed);
   return parsed;
 }
 
