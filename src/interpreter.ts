@@ -91,6 +91,7 @@ export interface ListVal {
 export interface MapVal {
   __kind: "map";
   entries: Map<string, RuntimeVal>;
+  rawKeys: Map<string, RuntimeVal>;
   arena: ArenaToken;
 }
 
@@ -578,6 +579,34 @@ export function interpretProgram(
 
       case "for_of": {
         const iterable = evalExpr(stmt.iterable, env);
+        if (iterable && typeof iterable === "object" && iterable.__kind === "map") {
+          checkArenaAlive(iterable.arena, "map");
+          for (const [mk, val] of iterable.entries.entries()) {
+            tick();
+            env.pushScope();
+            let broke = false;
+            try {
+              const rawK = iterable.rawKeys.get(mk);
+              if (stmt.indexVar) {
+                env.define(stmt.indexVar, cloneValue(rawK));
+                env.define(stmt.itemVar, cloneValue(val));
+              } else {
+                env.define(stmt.itemVar, cloneValue(rawK));
+              }
+              runBlock(stmt.body, env);
+            } catch (sig) {
+              if (sig instanceof BreakSignal) {
+                broke = true;
+              } else if (!(sig instanceof ContinueSignal)) {
+                throw sig;
+              }
+            } finally {
+              env.popScope();
+            }
+            if (broke) break;
+          }
+          break;
+        }
         let items: RuntimeVal[];
         if (typeof iterable === "string") {
           items = Array.from({ length: iterable.length }, (_, k) => iterable.charCodeAt(k));
@@ -639,6 +668,9 @@ export function interpretProgram(
             if (subj === arm.literal.value) {
               env.pushScope();
               try {
+                if (arm.guard && !evalExpr(arm.guard, env)) {
+                  continue;
+                }
                 runBlock(arm.body, env);
               } finally {
                 env.popScope();
@@ -658,6 +690,9 @@ export function interpretProgram(
             try {
               if (arm.binding && subj.__kind === "union") {
                 env.define(arm.binding, cloneValue(subj.payload));
+              }
+              if (arm.guard && !evalExpr(arm.guard, env)) {
+                continue;
               }
               runBlock(arm.body, env);
             } finally {
@@ -1047,13 +1082,21 @@ export function interpretProgram(
             listVal.items.length = 0;
             return undefined;
           }
+          if (m === "pop") {
+            if (listVal.items.length === 0) {
+              throw new RuntimeError("Cannot pop from empty list");
+            }
+            return listVal.items.pop();
+          }
         }
         if (target && typeof target === "object" && (target as any).__kind === "map") {
           const mapVal = target as MapVal;
           checkArenaAlive(mapVal.arena, "map");
           if (m === "set") {
             const [k, v] = evalArgs();
-            mapVal.entries.set(mapKey(k), cloneValue(v));
+            const mk = mapKey(k);
+            mapVal.entries.set(mk, cloneValue(v));
+            mapVal.rawKeys.set(mk, cloneValue(k));
             return undefined;
           }
           if (m === "get") {
@@ -1067,7 +1110,9 @@ export function interpretProgram(
           }
           if (m === "del") {
             const [k] = evalArgs();
-            mapVal.entries.delete(mapKey(k));
+            const mk = mapKey(k);
+            mapVal.entries.delete(mk);
+            mapVal.rawKeys.delete(mk);
             return undefined;
           }
         }
@@ -1147,7 +1192,7 @@ export function interpretProgram(
           }
           return target.slice(start, end);
         }
-        const seq = target as ArrayVal | SliceVal;
+        const seq = target as ArrayVal | SliceVal | ListVal;
         if (seq.__kind === "array") {
           if (start < 0 || end < start || end > seq.items.length) {
             throw new RuntimeError(`Slice bounds [${start}..${end}] out of range (len ${seq.items.length})`);
@@ -1157,6 +1202,19 @@ export function interpretProgram(
             backing: seq.items,
             offset: start,
             len: end - start,
+          };
+        }
+        if (seq.__kind === "list") {
+          checkArenaAlive(seq.arena, "list");
+          if (start < 0 || end < start || end > seq.items.length) {
+            throw new RuntimeError(`List slice bounds [${start}..${end}] out of range (len ${seq.items.length})`);
+          }
+          return {
+            __kind: "slice",
+            backing: seq.items,
+            offset: start,
+            len: end - start,
+            arena: seq.arena,
           };
         }
         checkSliceAlive(seq);
@@ -1201,7 +1259,7 @@ export function interpretProgram(
           const cap = evalExpr(expr.cap, env) as number;
           if (cap < 0) throw new RuntimeError(`Negative map capacity: ${cap}`);
         }
-        return { __kind: "map", entries: new Map<string, RuntimeVal>(), arena };
+        return { __kind: "map", entries: new Map<string, RuntimeVal>(), rawKeys: new Map<string, RuntimeVal>(), arena };
       }
 
       case "struct_init": {
@@ -1328,9 +1386,13 @@ export function interpretProgram(
             return evalExpr(arm.value, env);
           }
           if (arm.literal) {
-            if (subj === arm.literal.value) return evalExpr(arm.value, env);
+            if (subj === arm.literal.value) {
+              if (arm.guard && !evalExpr(arm.guard, env)) continue;
+              return evalExpr(arm.value, env);
+            }
           } else if (subj && typeof subj === "object") {
             if (subj.__kind === "enum" && subj.variant === arm.variant) {
+              if (arm.guard && !evalExpr(arm.guard, env)) continue;
               return evalExpr(arm.value, env);
             }
             if (subj.__kind === "union" && subj.variant === arm.variant) {
@@ -1339,6 +1401,7 @@ export function interpretProgram(
                 if (arm.binding && subj.payload !== undefined) {
                   env.define(arm.binding, cloneValue(subj.payload));
                 }
+                if (arm.guard && !evalExpr(arm.guard, env)) continue;
                 return evalExpr(arm.value, env);
               } finally {
                 env.popScope();

@@ -367,6 +367,9 @@ function guessType(
           return { kind: "prim", name: "bool" };
         }
       }
+      if (resolved?.kind === "list") {
+        if (expr.member === "pop") return resolved.elem;
+      }
       if (resolved?.kind === "map") {
         if (expr.member === "get") return resolved.value;
         if (expr.member === "has") return { kind: "prim", name: "bool" };
@@ -392,6 +395,9 @@ function guessType(
       if (resolved?.kind === "prim" && resolved.name === "Json") {
         return { kind: "prim", name: "Json" };
       }
+      if (resolved?.kind === "list") {
+        if (expr.member === "pop") return resolved.elem;
+      }
       if (resolved?.kind === "map") {
         if (expr.member === "get") return resolved.value;
         if (expr.member === "has") return { kind: "prim", name: "bool" };
@@ -412,7 +418,7 @@ function guessType(
     case "slice_view": {
       const base = guessType(expr.target, localTypes, prog);
       if (base?.kind === "prim" && base.name === "string") return base;
-      if (base?.kind === "slice" || base?.kind === "array") {
+      if (base?.kind === "slice" || base?.kind === "array" || base?.kind === "list") {
         return { kind: "slice", elem: base.elem };
       }
       return undefined;
@@ -1340,6 +1346,7 @@ export class TideLanguageServer {
             return [
               { label: "len", kind: LSP_COMPLETION_KIND.Field, detail: "i32" },
               { label: "push", kind: LSP_COMPLETION_KIND.Function, detail: `fn(val: ${el}): void` },
+              { label: "pop", kind: LSP_COMPLETION_KIND.Function, detail: `fn(): ${el}` },
               { label: "clear", kind: LSP_COMPLETION_KIND.Function, detail: "fn(): void" },
             ];
           }

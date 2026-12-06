@@ -185,6 +185,34 @@ export function monomorphizeProgram(rawProg: Program): Program {
     else concreteFuncs.push(f);
   }
 
+  // Validate traits and `impl Trait for Type` declarations
+  const traitMap = new Map<string, (NonNullable<Program["traits"]>)[number]>();
+  for (const tr of prog.traits ?? []) {
+    if (traitMap.has(tr.name)) {
+      throw new VerificationError("TYPE", `Duplicate trait '${tr.name}'`, tr.span);
+    }
+    traitMap.set(tr.name, tr);
+  }
+  const allFnNames = new Set(prog.functions.map((f) => f.name));
+  const traitImplSet = new Set<string>();
+  for (const ti of prog.traitImpls ?? []) {
+    const tr = traitMap.get(ti.traitName);
+    if (!tr) {
+      throw new VerificationError("TYPE", `Unknown trait '${ti.traitName}' in impl for '${ti.targetType}'`, ti.span);
+    }
+    for (const req of tr.methods) {
+      const mangled = `${ti.targetType}__${req.name}`;
+      if (!allFnNames.has(mangled)) {
+        throw new VerificationError(
+          "TYPE",
+          `Type '${ti.targetType}' is missing required method '${req.name}' for trait '${ti.traitName}'`,
+          ti.span
+        );
+      }
+    }
+    traitImplSet.add(`${ti.traitName}::${ti.targetType}`);
+  }
+
   // Fast path: no generic declarations in this program
   if (
     genericAliases.size === 0 &&
@@ -217,7 +245,8 @@ export function monomorphizeProgram(rawProg: Program): Program {
     name: string,
     params: string[],
     args: ValueType[],
-    span?: Span
+    span?: Span,
+    bounds?: Record<string, string[]>
   ): Map<string, ValueType> {
     if (params.length !== args.length) {
       throw new VerificationError(
@@ -228,7 +257,28 @@ export function monomorphizeProgram(rawProg: Program): Program {
     }
     const m = new Map<string, ValueType>();
     for (let i = 0; i < params.length; i++) {
-      m.set(params[i]!, args[i]!);
+      const tp = params[i]!;
+      const arg = args[i]!;
+      if (bounds && bounds[tp]) {
+        const typeLabel = formatType(arg);
+        const targetBase =
+          arg.kind === "named"
+            ? mangledOrigins.get(arg.name)?.base ?? arg.name
+            : typeLabel;
+        for (const reqTrait of bounds[tp]!) {
+          if (!traitMap.has(reqTrait)) {
+            throw new VerificationError("TYPE", `Unknown trait bound '${reqTrait}' on '${name}'`, span);
+          }
+          if (!traitImplSet.has(`${reqTrait}::${targetBase}`)) {
+            throw new VerificationError(
+              "TYPE",
+              `Type '${typeLabel}' does not implement trait '${reqTrait}' required by ${kind} '${name}'`,
+              span
+            );
+          }
+        }
+      }
+      m.set(tp, arg);
     }
     return m;
   }
@@ -252,7 +302,7 @@ export function monomorphizeProgram(rawProg: Program): Program {
     if (!decl) {
       throw new VerificationError("TYPE", `'${name}' is not a generic struct`, span);
     }
-    const subst = buildSubst("struct", name, decl.typeParams!, args, span);
+    const subst = buildSubst("struct", name, decl.typeParams!, args, span, decl.typeBounds);
     const mangled = mangleInstance(name, args);
     if (!emittedStructs.has(mangled)) {
       mangledOrigins.set(mangled, { base: name, args });
@@ -277,7 +327,7 @@ export function monomorphizeProgram(rawProg: Program): Program {
     if (!decl) {
       throw new VerificationError("TYPE", `'${name}' is not a generic union`, span);
     }
-    const subst = buildSubst("union", name, decl.typeParams!, args, span);
+    const subst = buildSubst("union", name, decl.typeParams!, args, span, decl.typeBounds);
     const mangled = mangleInstance(name, args);
     if (!emittedUnions.has(mangled)) {
       mangledOrigins.set(mangled, { base: name, args });
@@ -302,7 +352,7 @@ export function monomorphizeProgram(rawProg: Program): Program {
     if (!decl) {
       throw new VerificationError("TYPE", `'${name}' is not a generic function`, span);
     }
-    const subst = buildSubst("function", name, decl.typeParams!, args, span);
+    const subst = buildSubst("function", name, decl.typeParams!, args, span, decl.typeBounds);
     const mangled = mangledOverride ?? mangleInstance(name, args);
     if (!emittedFuncs.has(mangled)) {
       const concreteParams = decl.params.map((p) => substParam(p, subst));
@@ -533,7 +583,7 @@ export function monomorphizeProgram(rawProg: Program): Program {
       case "slice_view": {
         const base = inferConcreteType(expr.target, varTypes);
         if (base?.kind === "prim" && base.name === "string") return base;
-        if (base?.kind === "slice" || base?.kind === "array") {
+        if (base?.kind === "slice" || base?.kind === "array" || base?.kind === "list") {
           return { kind: "slice", elem: base.elem };
         }
         return undefined;
@@ -817,7 +867,11 @@ export function monomorphizeProgram(rawProg: Program): Program {
         return {
           ...expr,
           subject: substExpr(expr.subject, subst, varTypes),
-          arms: expr.arms.map((a) => ({ ...a, value: substExpr(a.value, subst, varTypes) })),
+          arms: expr.arms.map((a) => ({
+            ...a,
+            guard: a.guard ? substExpr(a.guard, subst, varTypes) : undefined,
+            value: substExpr(a.value, subst, varTypes),
+          })),
         };
     }
   }

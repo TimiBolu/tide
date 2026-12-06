@@ -268,6 +268,8 @@ export function loadProgramFromFile(entryPath: string): Program {
     structs: [],
     enums: [],
     unions: [],
+    traits: [],
+    traitImpls: [],
     isolates: [],
     externs: [],
     functions: [],
@@ -280,6 +282,8 @@ export function loadProgramFromFile(entryPath: string): Program {
     merged.structs.push(...mod.structs);
     merged.enums!.push(...(mod.enums ?? []));
     merged.unions!.push(...(mod.unions ?? []));
+    merged.traits!.push(...(mod.traits ?? []));
+    merged.traitImpls!.push(...(mod.traitImpls ?? []));
     merged.isolates!.push(...(mod.isolates ?? []));
     merged.externs!.push(...(mod.externs ?? []));
     merged.functions.push(...mod.functions);

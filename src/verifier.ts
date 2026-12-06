@@ -1200,6 +1200,47 @@ function verifyStmt(
     case "for_of": {
       const iterInfo = inferExpr(stmt.iterable, env, ctx);
       const iterType = ctx.resolveReturnType(iterInfo.type);
+      if (iterType.kind === "map") {
+        const keyT = ctx.resolveType(iterType.key);
+        const valT = ctx.resolveType(iterType.value);
+        env.pushScope();
+        if (stmt.indexVar) {
+          env.declare(
+            stmt.indexVar,
+            {
+              paramType: { kind: "value", type: keyT },
+              mutable: false,
+              declDepth: env.scopeDepth,
+              provenanceDepth: 0,
+            },
+            stmt.span
+          );
+          env.declare(
+            stmt.itemVar,
+            {
+              paramType: { kind: "value", type: valT },
+              mutable: false,
+              declDepth: env.scopeDepth,
+              provenanceDepth: 0,
+            },
+            stmt.span
+          );
+        } else {
+          env.declare(
+            stmt.itemVar,
+            {
+              paramType: { kind: "value", type: keyT },
+              mutable: false,
+              declDepth: env.scopeDepth,
+              provenanceDepth: 0,
+            },
+            stmt.span
+          );
+        }
+        verifyBlock(stmt.body, fn, env, ctx, true);
+        env.popScope();
+        return false;
+      }
       let elemType: TideType;
       if (iterType.kind === "slice" || iterType.kind === "array" || iterType.kind === "list") {
         elemType = ctx.resolveType(iterType.elem);
@@ -1208,7 +1249,7 @@ function verifyStmt(
       } else {
         throw new VerificationError(
           "TYPE",
-          `Cannot iterate over type '${formatType(iterType)}' in 'for..of' loop (expected slice, list, array, or string)`,
+          `Cannot iterate over type '${formatType(iterType)}' in 'for..of' loop (expected slice, list, map, array, or string)`,
           stmt.span
         );
       }
@@ -1500,12 +1541,20 @@ function verifyMatchStmt(
       }
 
       const key = `${lit.kind}:${String(lit.value)}`;
-      if (seenKeys.has(key)) {
-        throw new VerificationError("INV-5", `Duplicate match case '${lit.value}'`, arm.span);
+      if (!arm.guard) {
+        if (seenKeys.has(key)) {
+          throw new VerificationError("INV-5", `Duplicate match case '${lit.value}'`, arm.span);
+        }
+        seenKeys.add(key);
       }
-      seenKeys.add(key);
 
       env.pushScope();
+      if (arm.guard) {
+        const gInfo = inferExpr(arm.guard, env, ctx, { kind: "prim", name: "bool" });
+        if (gInfo.isRef || !typesEqual(gInfo.type, { kind: "prim", name: "bool" })) {
+          throw new VerificationError("TYPE", `Match guard must be 'bool', got '${formatType(gInfo.type)}'`, arm.guard.span);
+        }
+      }
       const r = verifyBlock(arm.body, fn, env, ctx);
       env.popScope();
       if (!r) allReturn = false;
@@ -1561,7 +1610,7 @@ function verifyMatchStmt(
     }
 
     const vName = arm.variant!;
-    if (covered.has(vName)) {
+    if (!arm.guard && covered.has(vName)) {
       throw new VerificationError("INV-5", `Duplicate match arm for variant '${vName}'`, arm.span);
     }
 
@@ -1574,7 +1623,7 @@ function verifyMatchStmt(
           arm.span
         );
       }
-      covered.add(vName);
+      if (!arm.guard) covered.add(vName);
       env.pushScope();
       if (arm.binding) {
         if (!variant.payload) {
@@ -1594,6 +1643,12 @@ function verifyMatchStmt(
           },
           arm.span
         );
+      }
+      if (arm.guard) {
+        const gInfo = inferExpr(arm.guard, env, ctx, { kind: "prim", name: "bool" });
+        if (gInfo.isRef || !typesEqual(gInfo.type, { kind: "prim", name: "bool" })) {
+          throw new VerificationError("TYPE", `Match guard must be 'bool', got '${formatType(gInfo.type)}'`, arm.guard.span);
+        }
       }
       const r = verifyBlock(arm.body, fn, env, ctx);
       env.popScope();
@@ -2254,6 +2309,13 @@ function inferExpr(
           }
           return { type: { kind: "void" }, provenanceDepth: 0, isRef: false };
         }
+        if (expr.member === "pop") {
+          requireMutTarget();
+          if (expr.args.length !== 0) {
+            throw new VerificationError("TYPE", `List.pop expects 0 arguments, got ${expr.args.length}`, expr.span);
+          }
+          return { type: elemT, provenanceDepth: 0, isRef: false };
+        }
       }
 
       if (targetInfo.type.kind === "map") {
@@ -2467,7 +2529,7 @@ function inferExpr(
     case "slice_view": {
       const targetInfo = inferExpr(expr.target, env, ctx);
       const isStr = targetInfo.type.kind === "prim" && targetInfo.type.name === "string";
-      if (targetInfo.type.kind !== "slice" && targetInfo.type.kind !== "array" && !isStr) {
+      if (targetInfo.type.kind !== "slice" && targetInfo.type.kind !== "array" && targetInfo.type.kind !== "list" && !isStr) {
         throw new VerificationError(
           "TYPE",
           `Cannot sub-slice type '${formatType(targetInfo.type)}'`,
@@ -2834,7 +2896,7 @@ function inferExpr(
             if (!vDecl) {
               throw new VerificationError("TYPE", `Union '${unionDecl.name}' has no variant '${arm.variant}'`, arm.span);
             }
-            covered.add(arm.variant);
+            if (!arm.guard) covered.add(arm.variant);
             if (arm.binding && vDecl.payload) {
               const pType = ctx.resolveType(vDecl.payload);
               env.declare(arm.binding, {
@@ -2848,7 +2910,13 @@ function inferExpr(
             if (!enumDecl.variants.some((v) => v.name === arm.variant)) {
               throw new VerificationError("TYPE", `Enum '${enumDecl.name}' has no variant '${arm.variant}'`, arm.span);
             }
-            covered.add(arm.variant);
+            if (!arm.guard) covered.add(arm.variant);
+          }
+          if (arm.guard) {
+            const gInfo = inferExpr(arm.guard, env, ctx, { kind: "prim", name: "bool" });
+            if (gInfo.isRef || !typesEqual(gInfo.type, { kind: "prim", name: "bool" })) {
+              throw new VerificationError("TYPE", `Match guard must be 'bool', got '${formatType(gInfo.type)}'`, arm.guard.span);
+            }
           }
           const valInfo = inferExpr(arm.value, env, ctx, resultType ?? expected);
           const vt = ctx.resolveReturnType(valInfo.type);

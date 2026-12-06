@@ -199,6 +199,8 @@ if (args[0] === "lsp") {
     return found.sort();
   }
 
+  const testFilterIdx = args.findIndex((a) => a === "-t" || a === "--filter");
+  const testFilter = testFilterIdx >= 0 ? (args[testFilterIdx + 1] ?? "").toLowerCase() : "";
   const testFiles = discoverTestFiles(absTarget);
   if (testFiles.length === 0) {
     console.log("No *_test.tide files found.");
@@ -213,9 +215,12 @@ if (args[0] === "lsp") {
     const rel = path.relative(process.cwd(), file) || path.basename(file);
     console.log(`\n${rel}:`);
     try {
-      const results = runTideTestsFile(file);
+      const rawResults = runTideTestsFile(file);
+      const results = testFilter
+        ? rawResults.filter((r) => r.name.toLowerCase().includes(testFilter))
+        : rawResults;
       if (results.length === 0) {
-        console.log("  (no test blocks)");
+        if (!testFilter) console.log("  (no test blocks)");
         continue;
       }
       for (const r of results) {
@@ -265,6 +270,7 @@ if (args[0] === "lsp") {
   let runOdinCheck = false;
   let runOdinBuild = false;
   let runRelease = false;
+  let targetArch: string | undefined;
   let showTimings = false;
   let runInterpreter = false;
   let startIdx = 0;
@@ -294,6 +300,9 @@ if (args[0] === "lsp") {
       runOdinBuild = true;
     } else if (arg === "--release") {
       runRelease = true;
+    } else if (arg === "--target") {
+      targetArch = args[++i];
+      if (!targetArch) usage(1);
     } else if (arg === "--timings") {
       showTimings = true;
     } else if (arg === "--run") {
@@ -344,7 +353,13 @@ if (args[0] === "lsp") {
       }
       const baseName = path.basename(inputPath, path.extname(inputPath));
       const binOut = path.resolve(outputPath ?? `./${baseName}`);
-      const optFlags = runRelease ? "-o:speed -no-bounds-check" : "-o:none -use-separate-modules";
+      const targetFlag = targetArch ? `-target:${targetArch.replace(/\//g, "_")}` : "";
+      const optFlags = [
+        runRelease ? "-o:speed -no-bounds-check" : "-o:none -use-separate-modules",
+        targetFlag,
+      ]
+        .filter(Boolean)
+        .join(" ");
       const cacheKey = crypto
         .createHash("sha256")
         .update(odin)

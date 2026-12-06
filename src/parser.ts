@@ -25,6 +25,9 @@ import {
   type StructDecl,
   type TestDecl,
   type TideType,
+  type TraitDecl,
+  type TraitImplDecl,
+  type TraitMethodSig,
   type TypeAliasDecl,
   type UnionDecl,
   type ValueType,
@@ -67,8 +70,11 @@ function parseCharLexeme(raw: string): number {
   return raw.charCodeAt(0);
 }
 
+let GLOBAL_LAMBDA_ID = 0;
+
 class Parser {
   private pos = 0;
+  private liftedLambdas: FuncDecl[] = [];
 
   constructor(private readonly tokens: Token[]) {}
 
@@ -114,6 +120,8 @@ class Parser {
     const structs: StructDecl[] = [];
     const enums: EnumDecl[] = [];
     const unions: UnionDecl[] = [];
+    const traits: TraitDecl[] = [];
+    const traitImpls: TraitImplDecl[] = [];
     const isolates: IsolateDecl[] = [];
     const externs: ExternFuncDecl[] = [];
     const functions: FuncDecl[] = [];
@@ -164,12 +172,17 @@ class Parser {
         const d = this.parseFuncDecl();
         d.exported = exported;
         functions.push(d);
+      } else if (tok.kind === "ident" && tok.lexeme === "trait") {
+        const d = this.parseTraitDecl();
+        d.exported = exported;
+        traits.push(d);
       } else if (tok.kind === "kw_impl") {
         if (exported) {
           throw new ParseError(tok.span, "'pub' goes on methods inside 'impl', not on 'impl' itself");
         }
-        const methods = this.parseImplDecl();
+        const { methods, traitImpl } = this.parseImplDecl();
         for (const m of methods) functions.push(m);
+        if (traitImpl) traitImpls.push(traitImpl);
       } else {
         throw new ParseError(
           tok.span,
@@ -178,7 +191,8 @@ class Parser {
       }
     }
 
-    return { imports, consts, typeAliases, structs, enums, unions, isolates, externs, functions, tests };
+    for (const lam of this.liftedLambdas) functions.push(lam);
+    return { imports, consts, typeAliases, structs, enums, unions, traits, traitImpls, isolates, externs, functions, tests };
   }
 
   private parseIsolateDecl(): IsolateDecl {
@@ -316,14 +330,28 @@ class Parser {
     return false;
   }
 
-  private parseTypeParams(): string[] | undefined {
-    if (!this.match("lt")) return undefined;
+  private parseTypeParamsWithBounds(): { params?: string[]; bounds?: Record<string, string[]> } {
+    if (!this.match("lt")) return {};
     const params: string[] = [];
+    let bounds: Record<string, string[]> | undefined;
     do {
-      params.push(this.expect("ident", "Expected type parameter name").lexeme);
+      const name = this.expect("ident", "Expected type parameter name").lexeme;
+      params.push(name);
+      if (this.match("colon")) {
+        const req: string[] = [];
+        do {
+          req.push(this.expect("ident", "Expected trait bound name").lexeme);
+        } while (this.match("plus"));
+        if (!bounds) bounds = {};
+        bounds[name] = req;
+      }
     } while (this.match("comma"));
     this.consumeClosingGt("Expected '>' after type parameters");
-    return params;
+    return { params, bounds };
+  }
+
+  private parseTypeParams(): string[] | undefined {
+    return this.parseTypeParamsWithBounds().params;
   }
 
   private tryParseExprTypeArgs(): ValueType[] | undefined {
@@ -468,7 +496,7 @@ class Parser {
   private parseFuncDecl(): FuncDecl {
     const kw = this.check("kw_fn") ? this.advance() : this.expect("kw_function", "Expected 'fn'");
     const name = this.expect("ident", "Expected function name").lexeme;
-    const typeParams = this.parseTypeParams();
+    const { params: typeParams, bounds: typeBounds } = this.parseTypeParamsWithBounds();
     this.expect("lparen", "Expected '(' after function name");
 
     const params: ParamDecl[] = [];
@@ -483,7 +511,7 @@ class Parser {
     const returnType = this.parseReturnType();
     const body = this.parseBlock();
 
-    return { name, typeParams, params, returnType, body, span: kw.span };
+    return { name, typeParams, ...(typeBounds ? { typeBounds } : {}), params, returnType, body, span: kw.span };
   }
 
   private parseParamDecl(): ParamDecl {
@@ -913,31 +941,41 @@ class Parser {
     while (!this.check("rbrace") && !this.check("eof")) {
       const armTok = this.peek();
       if (this.match("kw_case")) {
-        let variant: string | undefined;
-        let binding: string | undefined;
-        let literal: MatchLiteral | undefined;
+        const patterns: { variant?: string; binding?: string; literal?: MatchLiteral }[] = [];
+        do {
+          let variant: string | undefined;
+          let binding: string | undefined;
+          let literal: MatchLiteral | undefined;
 
-        if (this.check("int")) {
-          literal = { kind: "int", value: parseIntLexeme(this.advance().lexeme) };
-        } else if (this.check("minus") && this.check("int", 1)) {
-          this.advance();
-          literal = { kind: "int", value: -parseIntLexeme(this.advance().lexeme) };
-        } else if (this.check("char")) {
-          const raw = this.advance().lexeme;
-          literal = { kind: "char", value: parseCharLexeme(raw), raw };
-        } else if (this.check("string")) {
-          literal = { kind: "string", value: this.advance().lexeme };
-        } else if (this.check("kw_true") || this.check("kw_false")) {
-          literal = { kind: "bool", value: this.advance().kind === "kw_true" };
-        } else {
-          variant = this.expect("ident", "Expected variant name or literal after 'case'").lexeme;
-          if (this.match("lparen")) {
-            binding = this.expect("ident", "Expected binding name in match case").lexeme;
-            this.expect("rparen", "Expected ')' after match binding");
+          if (this.check("int")) {
+            literal = { kind: "int", value: parseIntLexeme(this.advance().lexeme) };
+          } else if (this.check("minus") && this.check("int", 1)) {
+            this.advance();
+            literal = { kind: "int", value: -parseIntLexeme(this.advance().lexeme) };
+          } else if (this.check("char")) {
+            const raw = this.advance().lexeme;
+            literal = { kind: "char", value: parseCharLexeme(raw), raw };
+          } else if (this.check("string") || this.check("raw_string")) {
+            literal = { kind: "string", value: this.advance().lexeme };
+          } else if (this.check("kw_true") || this.check("kw_false")) {
+            literal = { kind: "bool", value: this.advance().kind === "kw_true" };
+          } else {
+            variant = this.expect("ident", "Expected variant name or literal after 'case'").lexeme;
+            if (this.match("lparen")) {
+              binding = this.expect("ident", "Expected binding name in match case").lexeme;
+              this.expect("rparen", "Expected ')' after match binding");
+            }
           }
+          patterns.push({ variant, binding, literal });
+        } while (this.match("pipe"));
+        let guard: Expr | undefined;
+        if (this.match("kw_if")) {
+          guard = this.parseExpr();
         }
         const body = this.parseBlock();
-        arms.push({ kind: "case", variant, binding, literal, body, span: armTok.span });
+        for (const p of patterns) {
+          arms.push({ kind: "case", variant: p.variant, binding: p.binding, literal: p.literal, guard, body, span: armTok.span });
+        }
       } else if (this.match("kw_default")) {
         const body = this.parseBlock();
         arms.push({ kind: "default", body, span: armTok.span });
@@ -1407,10 +1445,48 @@ class Parser {
       return { kind: "var", name: tok.lexeme, typeArgs, span: tok.span };
     }
 
+    if (tok.kind === "kw_fn" || tok.kind === "kw_function") {
+      return this.parseLambdaExpr();
+    }
+
     throw new ParseError(
       tok.span,
       `Unexpected token '${tok.lexeme || tok.kind}' in expression`
     );
+  }
+
+  private parseLambdaExpr(): Expr {
+    const kw = this.advance(); // 'fn' or 'function'
+    this.expect("lparen", "Expected '(' after 'fn' in lambda expression");
+    const params: ParamDecl[] = [];
+    while (!this.check("rparen") && !this.check("eof")) {
+      params.push(this.parseParamDecl());
+      if (!this.match("comma")) break;
+    }
+    this.expect("rparen", "Expected ')' after lambda parameters");
+    let returnType: ReturnType = { kind: "void" };
+    if (this.match("colon")) {
+      returnType = this.parseReturnType();
+    }
+    let body: Stmt[];
+    if (this.match("fat_arrow")) {
+      const expr = this.parseExpr();
+      body =
+        returnType.kind === "void"
+          ? [{ kind: "expr", expr, span: expr.span }]
+          : [{ kind: "return", value: expr, span: expr.span }];
+    } else {
+      body = this.parseBlock();
+    }
+    const name = `__tide_lambda_${GLOBAL_LAMBDA_ID++}`;
+    this.liftedLambdas.push({
+      name,
+      params,
+      returnType,
+      body,
+      span: kw.span,
+    });
+    return { kind: "var", name, span: kw.span };
   }
 
   private parseMatchExpr(): Extract<Expr, { kind: "match_expr" }> {
@@ -1424,35 +1500,46 @@ class Parser {
     while (!this.check("rbrace") && !this.check("eof")) {
       const armTok = this.peek();
       if (this.match("kw_case")) {
-        let variant: string | undefined;
-        let binding: string | undefined;
-        let literal: MatchLiteral | undefined;
-        if (this.check("int")) {
-          literal = { kind: "int", value: parseIntLexeme(this.advance().lexeme) };
-        } else if (this.check("minus") && this.check("int", 1)) {
-          this.advance();
-          literal = { kind: "int", value: -parseIntLexeme(this.advance().lexeme) };
-        } else if (this.check("char")) {
-          literal = { kind: "char", value: parseCharLexeme(this.advance().lexeme) };
-        } else if (this.check("string") || this.check("raw_string")) {
-          literal = { kind: "string", value: this.advance().lexeme };
-        } else if (this.check("kw_true")) {
-          this.advance();
-          literal = { kind: "bool", value: true };
-        } else if (this.check("kw_false")) {
-          this.advance();
-          literal = { kind: "bool", value: false };
-        } else {
-          variant = this.expect("ident", "Expected variant name or literal after 'case'").lexeme;
-          if (this.match("lparen")) {
-            binding = this.expect("ident", "Expected payload binding name").lexeme;
-            this.expect("rparen", "Expected ')' after payload binding");
+        const patterns: { variant?: string; binding?: string; literal?: MatchLiteral }[] = [];
+        do {
+          let variant: string | undefined;
+          let binding: string | undefined;
+          let literal: MatchLiteral | undefined;
+          if (this.check("int")) {
+            literal = { kind: "int", value: parseIntLexeme(this.advance().lexeme) };
+          } else if (this.check("minus") && this.check("int", 1)) {
+            this.advance();
+            literal = { kind: "int", value: -parseIntLexeme(this.advance().lexeme) };
+          } else if (this.check("char")) {
+            const raw = this.advance().lexeme;
+            literal = { kind: "char", value: parseCharLexeme(raw), raw };
+          } else if (this.check("string") || this.check("raw_string")) {
+            literal = { kind: "string", value: this.advance().lexeme };
+          } else if (this.check("kw_true")) {
+            this.advance();
+            literal = { kind: "bool", value: true };
+          } else if (this.check("kw_false")) {
+            this.advance();
+            literal = { kind: "bool", value: false };
+          } else {
+            variant = this.expect("ident", "Expected variant name or literal after 'case'").lexeme;
+            if (this.match("lparen")) {
+              binding = this.expect("ident", "Expected payload binding name").lexeme;
+              this.expect("rparen", "Expected ')' after payload binding");
+            }
           }
+          patterns.push({ variant, binding, literal });
+        } while (this.match("pipe"));
+        let guard: Expr | undefined;
+        if (this.match("kw_if")) {
+          guard = this.parseExpr();
         }
         this.expect("fat_arrow", "Expected '=>' after match expression pattern");
         const value = this.parseExpr();
         this.match("comma") || this.match("semi");
-        arms.push({ kind: "case", variant, binding, literal, value, span: armTok.span });
+        for (const p of patterns) {
+          arms.push({ kind: "case", variant: p.variant, binding: p.binding, literal: p.literal, guard, value, span: armTok.span });
+        }
       } else if (this.match("kw_default")) {
         this.expect("fat_arrow", "Expected '=>' after 'default'");
         const value = this.parseExpr();
@@ -1466,10 +1553,56 @@ class Parser {
     return { kind: "match_expr", subject, arms, span: kw.span };
   }
 
-  private parseImplDecl(): FuncDecl[] {
-    this.expect("kw_impl");
-    const implTypeParams = this.parseTypeParams();
-    const typeName = this.expect("ident", "Expected type name after 'impl'").lexeme;
+  private parseTraitDecl(): TraitDecl {
+    const kw = this.advance(); // 'trait'
+    const name = this.expect("ident", "Expected trait name").lexeme;
+    this.expect("lbrace", "Expected '{' after trait name");
+    const methods: TraitMethodSig[] = [];
+    const selfPlaceholder: ValueType = { kind: "named", name: "Self" };
+    while (!this.check("rbrace") && !this.check("eof")) {
+      const fnKw = this.check("kw_fn")
+        ? this.advance()
+        : this.expect("kw_function", "Expected 'fn' inside 'trait' declaration");
+      const mName = this.expect("ident", "Expected trait method name").lexeme;
+      this.expect("lparen", "Expected '(' after trait method name");
+      const params: ParamDecl[] = [];
+      if (!this.check("rparen")) {
+        if (this.check("amp") && (this.peek(1).lexeme === "self" || (this.peek(1).kind === "kw_mut" && this.peek(2).lexeme === "self"))) {
+          const ampTok = this.advance();
+          const mut = Boolean(this.match("kw_mut"));
+          this.expect("ident", "Expected 'self'");
+          params.push({ name: "self", type: { kind: "ref", mut, type: selfPlaceholder }, span: ampTok.span });
+          this.match("comma");
+        } else if (this.check("ident") && this.peek().lexeme === "self" && this.peek(1).kind !== "colon") {
+          const sTok = this.advance();
+          params.push({ name: "self", type: { kind: "value", type: selfPlaceholder }, span: sTok.span });
+          this.match("comma");
+        }
+        while (!this.check("rparen") && !this.check("eof")) {
+          params.push(this.parseParamDecl());
+          if (!this.match("comma")) break;
+        }
+      }
+      this.expect("rparen", "Expected ')' after trait method parameters");
+      this.expect("colon", "Expected ':' and return type after trait method parameters");
+      const returnType = this.parseReturnType();
+      this.expect("semi", "Expected ';' after trait method signature");
+      methods.push({ name: mName, params, returnType, span: fnKw.span });
+    }
+    this.expect("rbrace", "Expected '}' to close trait declaration");
+    return { name, methods, span: kw.span };
+  }
+
+  private parseImplDecl(): { methods: FuncDecl[]; traitImpl?: TraitImplDecl } {
+    const implKw = this.expect("kw_impl");
+    const { params: implTypeParams, bounds: implTypeBounds } = this.parseTypeParamsWithBounds();
+    const firstName = this.expect("ident", "Expected type or trait name after 'impl'").lexeme;
+    let traitName: string | undefined;
+    let typeName = firstName;
+    if (this.match("kw_for")) {
+      traitName = firstName;
+      typeName = this.expect("ident", "Expected target type name after 'for'").lexeme;
+    }
     const targetTypeArgs = this.parseTypeParams();
     const selfTypeArgs: ValueType[] | undefined = (targetTypeArgs ?? implTypeParams)?.map((tp) => ({
       kind: "named",
@@ -1484,10 +1617,14 @@ class Parser {
         ? this.advance()
         : this.expect("kw_function", "Expected 'fn' inside 'impl' block");
       const mName = this.expect("ident", "Expected method name").lexeme;
-      const mTypeParams = this.parseTypeParams();
+      const { params: mTypeParams, bounds: mTypeBounds } = this.parseTypeParamsWithBounds();
       const typeParams =
         implTypeParams || mTypeParams
           ? [...(implTypeParams ?? []), ...(mTypeParams ?? [])]
+          : undefined;
+      const typeBounds =
+        implTypeBounds || mTypeBounds
+          ? { ...(implTypeBounds ?? {}), ...(mTypeBounds ?? {}) }
           : undefined;
       this.expect("lparen", "Expected '(' after method name");
       const params: ParamDecl[] = [];
@@ -1524,6 +1661,7 @@ class Parser {
       methods.push({
         name: `${typeName}__${mName}`,
         typeParams,
+        ...(typeBounds ? { typeBounds } : {}),
         params,
         returnType,
         body,
@@ -1532,7 +1670,10 @@ class Parser {
       });
     }
     this.expect("rbrace", "Expected '}' to close impl block");
-    return methods;
+    return {
+      methods,
+      ...(traitName ? { traitImpl: { traitName, targetType: typeName, span: implKw.span } } : {}),
+    };
   }
 
   private parseJsonObject(span: Span): Extract<Expr, { kind: "json_obj" }> {

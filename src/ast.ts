@@ -107,6 +107,7 @@ export interface FieldDecl {
 export interface StructDecl {
   name: string;
   typeParams?: string[];
+  typeBounds?: Record<string, string[]>;
   fields: FieldDecl[];
   embeds?: { name: string; span?: Span }[];
   exported?: boolean;
@@ -129,6 +130,7 @@ export interface VariantDecl {
 export interface UnionDecl {
   name: string;
   typeParams?: string[];
+  typeBounds?: Record<string, string[]>;
   variants: VariantDecl[];
   exported?: boolean;
   span?: Span;
@@ -153,10 +155,31 @@ export interface ExternFuncDecl {
 export interface FuncDecl {
   name: string;
   typeParams?: string[];
+  typeBounds?: Record<string, string[]>;
   params: ParamDecl[];
   returnType: ReturnType;
   body: Stmt[];
   exported?: boolean;
+  span?: Span;
+}
+
+export interface TraitMethodSig {
+  name: string;
+  params: ParamDecl[];
+  returnType: ReturnType;
+  span?: Span;
+}
+
+export interface TraitDecl {
+  name: string;
+  methods: TraitMethodSig[];
+  exported?: boolean;
+  span?: Span;
+}
+
+export interface TraitImplDecl {
+  traitName: string;
+  targetType: string;
   span?: Span;
 }
 
@@ -186,6 +209,8 @@ export interface Program {
   structs: StructDecl[];
   enums?: EnumDecl[];
   unions?: UnionDecl[];
+  traits?: TraitDecl[];
+  traitImpls?: TraitImplDecl[];
   isolates?: IsolateDecl[];
   externs?: ExternFuncDecl[];
   functions: FuncDecl[];
@@ -225,6 +250,7 @@ export interface MatchArm {
   variant?: string;
   binding?: string;
   literal?: MatchLiteral;
+  guard?: Expr;
   body: Stmt[];
   span?: Span;
 }
@@ -453,6 +479,7 @@ export interface MatchExprArm {
   variant?: string;
   binding?: string;
   literal?: MatchLiteral;
+  guard?: Expr;
   value: Expr;
   span?: Span;
 }

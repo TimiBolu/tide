@@ -218,7 +218,194 @@ function scanProgramUsage(prog: Program): ProgramUsage {
   return u;
 }
 
-export function emitOdin(prog: Program): string {
+function computeReachableProgram(prog: Program): Program {
+  const hasMain = prog.functions.some((f) => f.name === "main");
+  if (!hasMain) return prog;
+
+  const fnMap = new Map<string, FuncDecl>();
+  const methodBySuffix = new Map<string, string[]>();
+  for (const fn of prog.functions) {
+    fnMap.set(fn.name, fn);
+    const dunder = fn.name.lastIndexOf("__");
+    if (dunder > 0) {
+      const m = fn.name.slice(dunder + 2);
+      const list = methodBySuffix.get(m);
+      if (list) list.push(fn.name);
+      else methodBySuffix.set(m, [fn.name]);
+    }
+  }
+
+  const reachable = new Set<string>(["main"]);
+  const queue: Stmt[][] = [];
+  const enqueueFn = (name: string) => {
+    if (reachable.has(name)) return;
+    const f = fnMap.get(name);
+    if (!f) return;
+    reachable.add(name);
+    queue.push(f.body);
+  };
+
+  queue.push(fnMap.get("main")!.body);
+  for (const iso of prog.isolates ?? []) {
+    if (iso.initBody) queue.push(iso.initBody);
+    if (iso.onBody) queue.push(iso.onBody);
+    if (iso.timerBody) queue.push(iso.timerBody);
+  }
+  for (const t of prog.tests ?? []) {
+    queue.push(t.body);
+  }
+
+  const visitExpr = (e: Expr): void => {
+    switch (e.kind) {
+      case "var":
+        if (fnMap.has(e.name)) enqueueFn(e.name);
+        break;
+      case "call":
+        enqueueFn(e.func);
+        for (const a of e.args) visitExpr(a);
+        break;
+      case "member_call": {
+        const cands = methodBySuffix.get(e.member);
+        if (cands) {
+          for (const c of cands) enqueueFn(c);
+        }
+        visitExpr(e.target);
+        for (const a of e.args) visitExpr(a);
+        break;
+      }
+      case "tagged_template":
+        enqueueFn(e.tag);
+        for (const v of e.values) visitExpr(v);
+        break;
+      case "interp":
+        for (const p of e.parts) if (typeof p !== "string") visitExpr(p);
+        break;
+      case "unary":
+        visitExpr(e.operand);
+        break;
+      case "binary":
+        visitExpr(e.left);
+        visitExpr(e.right);
+        break;
+      case "coalesce":
+        visitExpr(e.left);
+        visitExpr(e.right);
+        break;
+      case "try":
+        visitExpr(e.expr);
+        break;
+      case "cast":
+        visitExpr(e.expr);
+        break;
+      case "field":
+        visitExpr(e.target);
+        break;
+      case "index":
+        visitExpr(e.target);
+        visitExpr(e.index);
+        break;
+      case "slice_view":
+        visitExpr(e.target);
+        visitExpr(e.start);
+        visitExpr(e.end);
+        break;
+      case "array_lit":
+        for (const el of e.elements) visitExpr(el);
+        break;
+      case "alloc":
+        visitExpr(e.count);
+        break;
+      case "list_new":
+      case "map_new":
+        if (e.cap) visitExpr(e.cap);
+        break;
+      case "struct_init":
+        for (const f of e.fields) visitExpr(f.value);
+        break;
+      case "json_obj":
+        for (const f of e.fields) visitExpr(f.value);
+        break;
+      case "json_encode":
+        visitExpr(e.value);
+        break;
+      case "json_parse":
+        visitExpr(e.source);
+        break;
+      case "match_expr":
+        visitExpr(e.subject);
+        for (const a of e.arms) {
+          if (a.guard) visitExpr(a.guard);
+          visitExpr(a.value);
+        }
+        break;
+    }
+  };
+
+  const visitStmts = (stmts: Stmt[]): void => {
+    for (const s of stmts) {
+      switch (s.kind) {
+        case "var":
+          visitExpr(s.init);
+          break;
+        case "assign":
+          visitExpr(s.value);
+          break;
+        case "if":
+          visitExpr(s.cond);
+          visitStmts(s.thenBranch);
+          if (s.elseBranch) visitStmts(s.elseBranch);
+          break;
+        case "while":
+          visitExpr(s.cond);
+          visitStmts(s.body);
+          break;
+        case "for":
+          visitExpr(s.init.init);
+          visitExpr(s.cond);
+          visitExpr(s.step.value);
+          visitStmts(s.body);
+          break;
+        case "for_of":
+          visitExpr(s.iterable);
+          visitStmts(s.body);
+          break;
+        case "match":
+          visitExpr(s.subject);
+          for (const a of s.arms) {
+            if (a.guard) visitExpr(a.guard);
+            visitStmts(a.body);
+          }
+          break;
+        case "arena":
+        case "defer":
+          visitStmts(s.body);
+          break;
+        case "parallel":
+          for (const t of s.tasks) visitExpr(t);
+          break;
+        case "return":
+          if (s.value) visitExpr(s.value);
+          break;
+        case "discard":
+        case "expr":
+          visitExpr(s.expr);
+          break;
+      }
+    }
+  };
+
+  while (queue.length > 0) {
+    visitStmts(queue.pop()!);
+  }
+
+  return {
+    ...prog,
+    functions: prog.functions.filter((f) => reachable.has(f.name)),
+  };
+}
+
+export function emitOdin(rawProg: Program): string {
+  const prog = computeReachableProgram(rawProg);
   const lines: string[] = ["package main", ""];
 
   const usage = scanProgramUsage(prog);
@@ -884,14 +1071,75 @@ function hoistTryExpr(
       return { ...expr, values: expr.values.map((v) => hoistTryExpr(v, ctx, indent, lines)) };
     case "match_expr": {
       const subj = hoistTryExpr(expr.subject, ctx, indent, lines);
-      const tmp = `_tide_m_${ctx.tryCounter++}`;
+      const counter = ctx.tryCounter ?? (ctx.tryCounter = { n: 0 });
+      const tmp = `_tide_m_${counter.n++}`;
       const resType = expectedType ?? guessExprType(expr, ctx);
       const odinT = resType ? emitTideType(resType) : "i32";
       lines.push(`${indent}${tmp}: ${odinT}`);
       const subjType = guessExprType(subj, ctx);
       const unionName = subjType?.kind === "named" && ctx.global.unions.has(subjType.name) ? subjType.name : undefined;
       const enumName = subjType?.kind === "named" && ctx.global.enums.has(subjType.name) ? subjType.name : undefined;
-      if (unionName) {
+      const hasGuards = expr.arms.some((a) => Boolean(a.guard));
+      if (hasGuards) {
+        const subjTmp = `_tide_ms_${counter.n++}`;
+        const doneTmp = `_tide_md_${counter.n++}`;
+        lines.push(`${indent}${subjTmp} := ${emitExpr(subj, ctx)}`);
+        lines.push(`${indent}${doneTmp} := false`);
+        for (const arm of expr.arms) {
+          if (arm.kind === "default") {
+            lines.push(`${indent}if !${doneTmp} {`);
+            lines.push(`${indent}    ${doneTmp} = true`);
+            const valExpr = hoistTryExpr(arm.value, ctx, `${indent}    `, lines);
+            lines.push(`${indent}    ${tmp} = ${emitExpr(valExpr, ctx, resType)}`);
+            lines.push(`${indent}}`);
+          } else if (unionName && arm.variant) {
+            const wName = `${unionName}_${arm.variant}`;
+            lines.push(`${indent}if !${doneTmp} {`);
+            lines.push(`${indent}    if _mu, _ok := ${subjTmp}.(${wName}); _ok {`);
+            if (arm.binding && arm.binding !== "_") {
+              const uDecl = ctx.global.unions.get(unionName);
+              const vDecl = uDecl?.variants.find((v) => v.name === arm.variant);
+              if (vDecl?.payload) ctx.varTypes.set(arm.binding, vDecl.payload);
+              lines.push(`${indent}        ${arm.binding} := _mu.value`);
+              lines.push(`${indent}        _ = ${arm.binding}`);
+            } else {
+              lines.push(`${indent}        _ = _mu`);
+            }
+            if (arm.guard) {
+              lines.push(`${indent}        if ${emitExpr(arm.guard, ctx)} {`);
+              lines.push(`${indent}            ${doneTmp} = true`);
+              const valExpr = hoistTryExpr(arm.value, ctx, `${indent}            `, lines);
+              lines.push(`${indent}            ${tmp} = ${emitExpr(valExpr, ctx, resType)}`);
+              lines.push(`${indent}        }`);
+            } else {
+              lines.push(`${indent}        ${doneTmp} = true`);
+              const valExpr = hoistTryExpr(arm.value, ctx, `${indent}        `, lines);
+              lines.push(`${indent}        ${tmp} = ${emitExpr(valExpr, ctx, resType)}`);
+            }
+            lines.push(`${indent}    }`);
+            lines.push(`${indent}}`);
+          } else {
+            let cond = "true";
+            if (arm.literal) {
+              const litStr =
+                arm.literal.kind === "string"
+                  ? JSON.stringify(arm.literal.value)
+                  : arm.literal.kind === "char"
+                  ? `u8(${arm.literal.value})`
+                  : String(arm.literal.value);
+              cond = `${subjTmp} == ${litStr}`;
+            } else if (enumName && arm.variant) {
+              cond = `${subjTmp} == .${arm.variant}`;
+            }
+            const fullCond = arm.guard ? `(${cond}) && (${emitExpr(arm.guard, ctx)})` : cond;
+            lines.push(`${indent}if !${doneTmp} && ${fullCond} {`);
+            lines.push(`${indent}    ${doneTmp} = true`);
+            const valExpr = hoistTryExpr(arm.value, ctx, `${indent}    `, lines);
+            lines.push(`${indent}    ${tmp} = ${emitExpr(valExpr, ctx, resType)}`);
+            lines.push(`${indent}}`);
+          }
+        }
+      } else if (unionName) {
         lines.push(`${indent}switch _ms in ${emitExpr(subj, ctx)} {`);
         for (const arm of expr.arms) {
           if (arm.kind === "default") {
@@ -1031,6 +1279,29 @@ function emitStmt(
 
     case "for_of": {
       const iterType = guessExprType(stmt.iterable, ctx);
+      const isRef = stmt.iterable.kind === "var" && ctx.refParams.has(stmt.iterable.name);
+      const rawIter = `${emitExpr(stmt.iterable, ctx)}${isRef ? "^" : ""}`;
+
+      if (iterType?.kind === "map") {
+        if (stmt.indexVar) {
+          ctx.varTypes.set(stmt.indexVar, iterType.key);
+          ctx.varTypes.set(stmt.itemVar, iterType.value);
+          lines.push(`${indent}for _tide_k, _tide_v in ${rawIter} {`);
+          lines.push(`${indent}    ${stmt.indexVar} := _tide_k`);
+          lines.push(`${indent}    ${stmt.itemVar} := _tide_v`);
+          lines.push(`${indent}    _ = ${stmt.indexVar}`);
+          lines.push(`${indent}    _ = ${stmt.itemVar}`);
+        } else {
+          ctx.varTypes.set(stmt.itemVar, iterType.key);
+          lines.push(`${indent}for _tide_k in ${rawIter} {`);
+          lines.push(`${indent}    ${stmt.itemVar} := _tide_k`);
+          lines.push(`${indent}    _ = ${stmt.itemVar}`);
+        }
+        emitBlock(stmt.body, ctx, indent + "    ", lines);
+        lines.push(`${indent}}`);
+        break;
+      }
+
       const isStr = iterType?.kind === "prim" && iterType.name === "string";
       const elemType: TideType | undefined = isStr
         ? { kind: "prim", name: "u8" }
@@ -1040,8 +1311,6 @@ function emitStmt(
       if (elemType) ctx.varTypes.set(stmt.itemVar, elemType);
       if (stmt.indexVar) ctx.varTypes.set(stmt.indexVar, { kind: "prim", name: "i32" });
 
-      const isRef = stmt.iterable.kind === "var" && ctx.refParams.has(stmt.iterable.name);
-      const rawIter = `${emitExpr(stmt.iterable, ctx)}${isRef ? "^" : ""}`;
       const iterExpr = isStr ? `transmute([]u8)${rawIter}` : rawIter;
 
       if (stmt.parallel && stmt.iterable.kind === "var") {
@@ -1201,6 +1470,9 @@ function guessExprType(expr: Expr, ctx: EmitCtx): TideType | undefined {
       if (base?.kind === "prim" && base.name === "Json") {
         return { kind: "prim", name: "Json" };
       }
+      if (base?.kind === "list") {
+        if (expr.member === "pop") return base.elem;
+      }
       if (base?.kind === "map") {
         if (expr.member === "get") return base.value;
         if (expr.member === "has") return { kind: "prim", name: "bool" };
@@ -1226,6 +1498,9 @@ function guessExprType(expr: Expr, ctx: EmitCtx): TideType | undefined {
         if (m === "bool" || m === "is_valid" || m === "has" || m === "contains" || m === "starts_with" || m === "ends_with") {
           return { kind: "prim", name: "bool" };
         }
+      }
+      if (base?.kind === "list") {
+        if (expr.member === "pop") return base.elem;
       }
       if (base?.kind === "map") {
         if (expr.member === "get") return base.value;
@@ -1262,7 +1537,7 @@ function guessExprType(expr: Expr, ctx: EmitCtx): TideType | undefined {
     case "slice_view": {
       const base = guessExprType(expr.target, ctx);
       if (base?.kind === "prim" && base.name === "string") return base;
-      if (base?.kind === "slice" || base?.kind === "array") {
+      if (base?.kind === "slice" || base?.kind === "array" || base?.kind === "list") {
         return { kind: "slice", elem: base.elem };
       }
       return undefined;
@@ -1288,6 +1563,76 @@ function emitMatchStmt(
   const enumDecl =
     subjType?.kind === "named" ? ctx.global.enums.get(subjType.name) : undefined;
   const hasDefault = stmt.arms.some((a) => a.kind === "default");
+  const hasGuards = stmt.arms.some((a) => Boolean(a.guard));
+
+  if (hasGuards) {
+    const id = ctx.tryCounter ? ctx.tryCounter.n++ : 0;
+    const subjTmp = `_tide_ms_${id}`;
+    const doneTmp = `_tide_md_${id}`;
+    lines.push(`${indent}{`);
+    const inner = indent + "    ";
+    lines.push(`${inner}${subjTmp} := ${subjStr}`);
+    lines.push(`${inner}${doneTmp} := false`);
+    for (const arm of stmt.arms) {
+      if (arm.kind === "default") {
+        lines.push(`${inner}if !${doneTmp} {`);
+        lines.push(`${inner}    ${doneTmp} = true`);
+        emitBlock(arm.body, ctx, inner + "    ", lines);
+        lines.push(`${inner}}`);
+      } else if (unionDecl) {
+        const vName = arm.variant!;
+        const wName = `${unionDecl.name}_${vName}`;
+        lines.push(`${inner}if !${doneTmp} {`);
+        lines.push(`${inner}    if _m, _ok := ${subjTmp}.(${wName}); _ok {`);
+        if (arm.binding) {
+          const variant = unionDecl.variants.find((v) => v.name === vName);
+          if (variant?.payload) ctx.varTypes.set(arm.binding, variant.payload);
+          if (arm.binding === "_") {
+            lines.push(`${inner}        _ = _m.value`);
+          } else {
+            lines.push(`${inner}        ${arm.binding} := _m.value`);
+            lines.push(`${inner}        _ = ${arm.binding}`);
+          }
+        } else {
+          lines.push(`${inner}        _ = _m`);
+        }
+        if (arm.guard) {
+          lines.push(`${inner}        if ${emitExpr(arm.guard, ctx)} {`);
+          lines.push(`${inner}            ${doneTmp} = true`);
+          emitBlock(arm.body, ctx, inner + "            ", lines);
+          lines.push(`${inner}        }`);
+        } else {
+          lines.push(`${inner}        ${doneTmp} = true`);
+          emitBlock(arm.body, ctx, inner + "        ", lines);
+        }
+        lines.push(`${inner}    }`);
+        lines.push(`${inner}}`);
+      } else if (enumDecl) {
+        const cond = arm.guard
+          ? `(${subjTmp} == .${arm.variant!}) && (${emitExpr(arm.guard, ctx)})`
+          : `${subjTmp} == .${arm.variant!}`;
+        lines.push(`${inner}if !${doneTmp} && ${cond} {`);
+        lines.push(`${inner}    ${doneTmp} = true`);
+        emitBlock(arm.body, ctx, inner + "    ", lines);
+        lines.push(`${inner}}`);
+      } else if (arm.literal) {
+        const lit = arm.literal;
+        let litStr = "";
+        if (lit.kind === "int" || lit.kind === "bool") litStr = `${lit.value}`;
+        else if (lit.kind === "char") litStr = `u8('${lit.raw}')`;
+        else if (lit.kind === "string") litStr = JSON.stringify(lit.value);
+        const cond = arm.guard
+          ? `(${subjTmp} == ${litStr}) && (${emitExpr(arm.guard, ctx)})`
+          : `${subjTmp} == ${litStr}`;
+        lines.push(`${inner}if !${doneTmp} && ${cond} {`);
+        lines.push(`${inner}    ${doneTmp} = true`);
+        emitBlock(arm.body, ctx, inner + "    ", lines);
+        lines.push(`${inner}}`);
+      }
+    }
+    lines.push(`${indent}}`);
+    return;
+  }
 
   if (unionDecl) {
     const switchKw = hasDefault ? "#partial switch" : "switch";
@@ -1504,6 +1849,7 @@ function emitExpr(expr: Expr, ctx: EmitCtx, expected?: TideType): string {
         const ptr = isRef ? tStr : `&${tStr}`;
         if (m === "push") return `append(${ptr}, ${emitExpr(expr.args[0]!, ctx, targetType.elem)})`;
         if (m === "clear") return `clear(${ptr})`;
+        if (m === "pop") return `pop(${ptr})`;
       }
       if (targetType?.kind === "map") {
         const isRef = expr.target.kind === "var" && ctx.refParams.has(expr.target.name);

@@ -2347,4 +2347,193 @@ line2\`;
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }, 20_000);
+
+  test("Map for..of iteration, List.pop(), and List[a..b] slice views match natively", () => {
+    const src = `
+      fn sum_slice(s: i32[]): i32 {
+        var total = 0;
+        for (let x of s) {
+          total += x;
+        }
+        return total;
+      }
+
+      fn main(): void {
+        pool p {
+          var xs = p.list(i32, 4);
+          xs.push(10);
+          xs.push(20);
+          xs.push(30);
+          xs.push(99);
+          let popped = xs.pop();
+          let sub = xs[0..2];
+          let sub_sum = sum_slice(sub);
+
+          var m = p.map(string, i32, 4);
+          m.set("a", 5);
+          m.set("b", 7);
+          var map_sum = 0;
+          var key_count = 0;
+          for (let k, v of m) {
+            if (k.len == 1) {
+              map_sum += v;
+            }
+          }
+          for (let k of m) {
+            if (k.len == 1) {
+              key_count += 1;
+            }
+          }
+          println("\${popped}|\${xs.len}|\${sub_sum}|\${map_sum}|\${key_count}");
+        }
+      }
+    `;
+    runDifferential("map_iter_list_pop_slice", src, `99|3|30|12|2\n`);
+  }, 20_000);
+
+  test("multi-pattern (a | b) and guarded (if cond) match arms match natively and enforce INV-5", () => {
+    const src = `
+      union Outcome {
+        Ok: i32;
+        Err: string;
+      }
+
+      fn classify_code(code: i32): string {
+        return match (code) {
+          case 200 | 201 | 204 => "ok",
+          case 400 | 401 | 403 | 404 => "client",
+          default => "other"
+        };
+      }
+
+      fn describe(o: Outcome): string {
+        var out = "";
+        match (o) {
+          case Ok(v) if v > 100 { out = "big"; }
+          case Ok(v) if v > 0 { out = "pos"; }
+          case Ok(v) { out = "nonpos"; }
+          case Err(e) { out = "err:" + e; }
+        }
+        return out;
+      }
+
+      fn main(): void {
+        let a = classify_code(201);
+        let b = classify_code(404);
+        let c = classify_code(500);
+        let d = describe(Outcome.Ok(150));
+        let e = describe(Outcome.Ok(7));
+        let f = describe(Outcome.Ok(0));
+        let g = describe(Outcome.Err("boom"));
+        println("\${a}|\${b}|\${c}|\${d}|\${e}|\${f}|\${g}");
+      }
+    `;
+    runDifferential("match_or_guards", src, `ok|client|other|big|pos|nonpos|err:boom\n`);
+
+    // Guarded arm does NOT satisfy exhaustiveness on its own!
+    expectInvariant(
+      `
+      union U { A: i32; B; }
+      fn bad(u: U): void {
+        match (u) {
+          case A(v) if v > 0 {}
+          case B {}
+        }
+      }
+      fn main(): void {}
+    `,
+      "INV-5"
+    );
+  }, 20_000);
+
+  test("inline zero-GC lambdas work as function pointers natively", () => {
+    const src = `
+      fn apply2(x: i32, y: i32, f: fn(i32, i32): i32): i32 {
+        return f(x, y);
+      }
+
+      fn main(): void {
+        let sum = apply2(6, 7, fn(a: i32, b: i32): i32 => a + b);
+        let prod = apply2(6, 7, fn(a: i32, b: i32): i32 {
+          let r = a * b;
+          return r;
+        });
+        println("\${sum}|\${prod}");
+      }
+    `;
+    runDifferential("inline_lambdas", src, `13|42\n`);
+  }, 20_000);
+
+  test("compile-time traits and bounded generics verify bounds and match natively", () => {
+    const src = `
+      trait Printable {
+        fn label(&self): string;
+      }
+
+      struct User {
+        name: string;
+      }
+
+      struct Metric {
+        id: i32;
+      }
+
+      impl Printable for User {
+        fn label(&self): string {
+          return "user:" + self.name;
+        }
+      }
+
+      impl Printable for Metric {
+        fn label(&self): string {
+          return "metric:\${self.id}";
+        }
+      }
+
+      fn format_item<T: Printable>(x: &T): string {
+        return "[" + x.label() + "]";
+      }
+
+      fn main(): void {
+        let u = User { name: "ada" };
+        let m = Metric { id: 9 };
+        println("\${format_item<User>(&u)}|\${format_item<Metric>(&m)}");
+      }
+    `;
+    runDifferential("traits_bounded_generics", src, `[user:ada]|[metric:9]\n`);
+
+    // Unsatisfied trait bound must be rejected
+    expectInvariant(
+      `
+      trait Printable { fn label(&self): string; }
+      struct Secret { x: i32; }
+      fn show<T: Printable>(v: T): void {}
+      fn main(): void { show<Secret>(Secret { x: 1 }); }
+    `,
+      "TYPE"
+    );
+
+    // Missing required trait method must be rejected
+    expectInvariant(
+      `
+      trait Printable { fn label(&self): string; }
+      struct Bad { x: i32; }
+      impl Printable for Bad {}
+      fn main(): void {}
+    `,
+      "TYPE"
+    );
+  }, 20_000);
+
+  test("dead-function elimination omits unreachable functions from emitted Odin", () => {
+    const { odin } = compileTide(`
+      fn dead_helper(): i32 { return 999; }
+      fn live_helper(): i32 { return 42; }
+      fn main(): void {
+        println(live_helper());
+      }
+    `);
+    expect(odin).toContain("live_helper :: proc");
+    expect(odin).not.toContain("dead_helper :: proc");
+  });
 });
