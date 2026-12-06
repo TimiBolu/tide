@@ -152,6 +152,7 @@ const RESERVED_BUILTINS = new Set([
   "assert",
   "spawn",
   "send",
+  "after",
   "self_handle",
   "stop_isolates",
   "run_isolates",
@@ -500,6 +501,30 @@ export function verifyProgram(prog: Program): void {
         errors
       );
     }
+    if (iso.timerBody && iso.timerParam) {
+      verifyFunction(
+        {
+          name: `isolate ${iso.name}.on_timer`,
+          params: [
+            {
+              name: "self",
+              type: { kind: "ref", mut: true, type: { kind: "named", name: iso.name } },
+              span: iso.span,
+            },
+            {
+              name: iso.timerParam,
+              type: { kind: "value", type: { kind: "prim", name: "i32" } },
+              span: iso.span,
+            },
+          ],
+          returnType: { kind: "void" },
+          body: iso.timerBody,
+          span: iso.span,
+        },
+        ctx,
+        errors
+      );
+    }
   }
   if (errors.length === 1) {
     throw errors[0]!;
@@ -590,6 +615,10 @@ function validateValueType(t: ValueType, ctx: ProgramCtx, span?: Span): void {
       !ctx.typeAliases.has(t.name)
     ) {
       throw new VerificationError("TYPE", `Unknown type '${t.name}'`, span);
+    }
+  } else if (t.kind === "handle") {
+    if (!ctx.isolates.has(t.isolate)) {
+      throw new VerificationError("TYPE", `Unknown isolate '${t.isolate}' in Handle<${t.isolate}>`, span);
     }
   } else if (t.kind === "array") {
     const resolved = ctx.resolveSize(t.size);
@@ -1922,7 +1951,7 @@ function inferExpr(
     }
 
     case "call": {
-      // Built-in isolate primitives: spawn, send, self_handle, stop_isolates, run_isolates
+      // Built-in isolate primitives: spawn, send, after, self_handle, stop_isolates, run_isolates
       if (expr.func === "spawn") {
         if (expr.args.length !== 1 || expr.args[0]!.kind !== "var") {
           throw new VerificationError(
@@ -1935,26 +1964,44 @@ function inferExpr(
         if (!ctx.isolates.has(isoName)) {
           throw new VerificationError("SCOPE", `Unknown isolate '${isoName}'`, expr.args[0]!.span);
         }
-        return { type: { kind: "prim", name: "i64" }, provenanceDepth: 0, isRef: false };
+        return { type: { kind: "handle", isolate: isoName }, provenanceDepth: 0, isRef: false };
       }
 
       if (expr.func === "send") {
         if (expr.args.length !== 2) {
           throw new VerificationError(
             "TYPE",
-            `'send' expects 2 arguments (target: i64, message: T), got ${expr.args.length}`,
+            `'send' expects 2 arguments (target: Handle<T> | i64, message: M), got ${expr.args.length}`,
             expr.span
           );
         }
-        const targetInfo = inferExpr(expr.args[0]!, env, ctx, { kind: "prim", name: "i64" });
-        if (targetInfo.isRef || !typesEqual(targetInfo.type, { kind: "prim", name: "i64" })) {
+        const targetInfo = inferExpr(expr.args[0]!, env, ctx);
+        const isTypedHandle = targetInfo.type.kind === "handle";
+        const isRawHandle = typesEqual(targetInfo.type, { kind: "prim", name: "i64" });
+        if (targetInfo.isRef || (!isTypedHandle && !isRawHandle)) {
           throw new VerificationError(
             "TYPE",
-            `'send' target must be an isolate handle ('i64'), got '${formatType(targetInfo.type)}'`,
+            `'send' target must be 'Handle<Isolate>' or 'i64', got '${formatType(targetInfo.type)}'`,
             expr.args[0]!.span
           );
         }
-        const msgInfo = inferExpr(expr.args[1]!, env, ctx);
+
+        let expectedMsgType: ValueType | undefined;
+        let targetIsoName: string | undefined;
+        if (isTypedHandle) {
+          targetIsoName = (targetInfo.type as { kind: "handle"; isolate: string }).isolate;
+          const targetIso = ctx.isolates.get(targetIsoName);
+          if (!targetIso?.msgType) {
+            throw new VerificationError(
+              "TYPE",
+              `Isolate '${targetIsoName}' has no 'on (msg: T)' handler to receive messages`,
+              expr.span
+            );
+          }
+          expectedMsgType = ctx.resolveValueType(targetIso.msgType);
+        }
+
+        const msgInfo = inferExpr(expr.args[1]!, env, ctx, expectedMsgType);
         if (msgInfo.isRef || msgInfo.type.kind === "slice" || msgInfo.type.kind === "arena" || msgInfo.type.kind === "void") {
           throw new VerificationError(
             "INV-1",
@@ -1962,7 +2009,33 @@ function inferExpr(
             expr.args[1]!.span
           );
         }
+        if (expectedMsgType && !typesEqual(ctx.resolveReturnType(msgInfo.type), expectedMsgType, ctx.resolveSize)) {
+          throw new VerificationError(
+            "TYPE",
+            `Cannot send '${formatType(msgInfo.type)}' to Handle<${targetIsoName}> (expected '${formatType(expectedMsgType)}')`,
+            expr.args[1]!.span
+          );
+        }
         return { type: { kind: "prim", name: "i32" }, provenanceDepth: 0, isRef: false };
+      }
+
+      if (expr.func === "after") {
+        if (expr.args.length !== 2) {
+          throw new VerificationError(
+            "TYPE",
+            `'after' expects 2 arguments (delay_ms: i32, tag: i32), got ${expr.args.length}`,
+            expr.span
+          );
+        }
+        const delayInfo = inferExpr(expr.args[0]!, env, ctx, { kind: "prim", name: "i32" });
+        const tagInfo = inferExpr(expr.args[1]!, env, ctx, { kind: "prim", name: "i32" });
+        if (delayInfo.isRef || !isIntType(delayInfo.type)) {
+          throw new VerificationError("TYPE", `'after' delay_ms must be an integer`, expr.args[0]!.span);
+        }
+        if (tagInfo.isRef || !isIntType(tagInfo.type)) {
+          throw new VerificationError("TYPE", `'after' tag must be an integer`, expr.args[1]!.span);
+        }
+        return { type: { kind: "void" }, provenanceDepth: 0, isRef: false };
       }
 
       if (expr.func === "self_handle") {

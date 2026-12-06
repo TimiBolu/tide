@@ -147,6 +147,8 @@ export function interpretProgram(
   // Deterministic FIFO Isolate Simulator (matches Tina semantics in tide run / tide test)
   const isoInstances = new Map<number, { decl: IsolateDecl; cell: Cell }>();
   const isoQueue: { target: number; sender: number; payload: RuntimeVal }[] = [];
+  const isoTimers: { target: number; dueMs: number; tag: number }[] = [];
+  let simClockMs = 0;
   let nextIsoHandle = 1;
   let currentIsoHandle = 0;
   let isoStopped = false;
@@ -202,6 +204,9 @@ export function interpretProgram(
     if (rt.kind === "prim") {
       if (rt.name === "bool") return false;
       if (rt.name === "string") return "";
+      return 0;
+    }
+    if (rt.kind === "handle") {
       return 0;
     }
     if (rt.kind === "array") {
@@ -979,6 +984,12 @@ export function interpretProgram(
           isoQueue.push({ target, sender: currentIsoHandle, payload });
           return 0;
         }
+        if (expr.func === "after") {
+          const delayMs = evalExpr(expr.args[0]!, env) as number;
+          const tag = evalExpr(expr.args[1]!, env) as number;
+          isoTimers.push({ target: currentIsoHandle, dueMs: simClockMs + Math.max(0, delayMs), tag });
+          return undefined;
+        }
         if (expr.func === "self_handle") {
           return currentIsoHandle;
         }
@@ -989,26 +1000,49 @@ export function interpretProgram(
         if (expr.func === "run_isolates" && expr.args[1]?.kind === "var") {
           evalExpr(expr.args[0]!, env); // evaluate shard count
           isoStopped = false;
+          simClockMs = 0;
           spawnIsolateRuntime(expr.args[1].name);
-          while (!isoStopped && isoQueue.length > 0) {
+          while (!isoStopped && (isoQueue.length > 0 || isoTimers.length > 0)) {
             tick();
-            const msg = isoQueue.shift()!;
-            const inst = isoInstances.get(msg.target);
-            if (!inst || !inst.decl.onBody || !inst.decl.msgParam) continue;
-            const prevHandle = currentIsoHandle;
-            currentIsoHandle = msg.target;
-            const isoEnv = new Env();
-            isoEnv.pushScope();
-            isoEnv.defineCell("self", inst.cell);
-            isoEnv.define("sender", msg.sender);
-            isoEnv.define(inst.decl.msgParam, msg.payload);
-            try {
-              runBlock(inst.decl.onBody, isoEnv);
-            } catch (sig) {
-              if (!(sig instanceof ReturnSignal)) throw sig;
-            } finally {
-              isoEnv.popScope();
-              currentIsoHandle = prevHandle;
+            if (isoQueue.length > 0) {
+              const msg = isoQueue.shift()!;
+              const inst = isoInstances.get(msg.target);
+              if (!inst || !inst.decl.onBody || !inst.decl.msgParam) continue;
+              const prevHandle = currentIsoHandle;
+              currentIsoHandle = msg.target;
+              const isoEnv = new Env();
+              isoEnv.pushScope();
+              isoEnv.defineCell("self", inst.cell);
+              isoEnv.define("sender", msg.sender);
+              isoEnv.define(inst.decl.msgParam, msg.payload);
+              try {
+                runBlock(inst.decl.onBody, isoEnv);
+              } catch (sig) {
+                if (!(sig instanceof ReturnSignal)) throw sig;
+              } finally {
+                isoEnv.popScope();
+                currentIsoHandle = prevHandle;
+              }
+            } else if (isoTimers.length > 0) {
+              isoTimers.sort((a, b) => a.dueMs - b.dueMs);
+              const timer = isoTimers.shift()!;
+              simClockMs = timer.dueMs;
+              const inst = isoInstances.get(timer.target);
+              if (!inst || !inst.decl.timerBody || !inst.decl.timerParam) continue;
+              const prevHandle = currentIsoHandle;
+              currentIsoHandle = timer.target;
+              const isoEnv = new Env();
+              isoEnv.pushScope();
+              isoEnv.defineCell("self", inst.cell);
+              isoEnv.define(inst.decl.timerParam, timer.tag);
+              try {
+                runBlock(inst.decl.timerBody, isoEnv);
+              } catch (sig) {
+                if (!(sig instanceof ReturnSignal)) throw sig;
+              } finally {
+                isoEnv.popScope();
+                currentIsoHandle = prevHandle;
+              }
             }
           }
           return undefined;

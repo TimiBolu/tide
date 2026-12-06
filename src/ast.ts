@@ -50,6 +50,7 @@ export type ArraySize = number | string; // literal int or const identifier
 export type ValueType =
   | { kind: "prim"; name: PrimitiveType }
   | { kind: "named"; name: string }
+  | { kind: "handle"; isolate: string }
   | { kind: "array"; size: ArraySize; elem: ValueType }
   | { kind: "fn"; params: ValueType[]; returnType: ReturnType };
 
@@ -162,6 +163,8 @@ export interface IsolateDecl {
   msgParam?: string;
   msgType?: ValueType;
   onBody?: Stmt[];
+  timerParam?: string;
+  timerBody?: Stmt[];
   exported?: boolean;
   span?: Span;
 }
@@ -401,6 +404,8 @@ export function typesEqual(
       return a.name === (b as { kind: "prim"; name: PrimitiveType }).name;
     case "named":
       return a.name === (b as { kind: "named"; name: string }).name;
+    case "handle":
+      return a.isolate === (b as { kind: "handle"; isolate: string }).isolate;
     case "array": {
       const ba = b as { kind: "array"; size: ArraySize; elem: ValueType };
       const sa = resolveSize ? resolveSize(a.size) : a.size;
@@ -430,6 +435,8 @@ export function formatType(t: TideType | ReturnType): string {
       return t.name;
     case "named":
       return t.name;
+    case "handle":
+      return `Handle<${t.isolate}>`;
     case "array":
       return `[${t.size}]${formatType(t.elem)}`;
     case "slice":

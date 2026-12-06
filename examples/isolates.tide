@@ -1,4 +1,4 @@
-// First-Class Tide Isolates — Powered by Tina (Thread-per-Core, Shared-Nothing, Zero-GC)
+// First-Class Tide Isolates — Typed Handle<T> + Tina Timer Wheel
 // Runs deterministically in `tide run` AND compiles natively to Tina Shards in `tide build`.
 
 union CounterMsg {
@@ -24,7 +24,7 @@ isolate Worker {
 }
 
 isolate Coordinator {
-    worker: i64;
+    worker: Handle<Worker>;
     replies: i32;
 
     init() {
@@ -40,10 +40,18 @@ isolate Coordinator {
                 self.replies += 1;
                 if (self.replies == 3) {
                     println("Coordinator received 3 replies, final =", running_total);
-                    send(self.worker, CounterMsg.Done);
+                    // Schedule shutdown via Tina's native Timer Wheel
+                    after(5, 1);
                 }
             }
             case Done {}
+        }
+    }
+
+    on_timer (tag: i32) {
+        if (tag == 1) {
+            println("Timer fired (tag = 1), shutting down worker");
+            send(self.worker, CounterMsg.Done);
         }
     }
 }

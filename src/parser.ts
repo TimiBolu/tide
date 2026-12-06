@@ -184,6 +184,8 @@ class Parser {
     let msgParam: string | undefined;
     let msgType: ValueType | undefined;
     let onBody: Stmt[] | undefined;
+    let timerParam: string | undefined;
+    let timerBody: Stmt[] | undefined;
 
     while (!this.check("rbrace") && !this.check("eof")) {
       const tok = this.peek();
@@ -211,8 +213,24 @@ class Parser {
         msgParam = pName;
         msgType = pType;
         onBody = this.parseBlock();
+      } else if (tok.kind === "ident" && tok.lexeme === "on_timer" && this.peek(1).kind === "lparen") {
+        if (timerBody) {
+          throw new ParseError(tok.span, `Duplicate 'on_timer' handler in isolate '${nameTok.lexeme}'`);
+        }
+        this.advance(); // 'on_timer'
+        this.expect("lparen", "Expected '(' after 'on_timer'");
+        const tName = this.expect("ident", "Expected timer tag parameter name").lexeme;
+        if (this.match("colon")) {
+          const tType = this.parseTideType();
+          if (tType.kind !== "prim" || tType.name !== "i32") {
+            throw new ParseError(tok.span, "on_timer parameter must have type 'i32'");
+          }
+        }
+        this.expect("rparen", "Expected ')' after on_timer parameter");
+        timerParam = tName;
+        timerBody = this.parseBlock();
       } else {
-        const fName = this.expect("ident", "Expected field name, 'init()', or 'on (msg: T)' inside isolate");
+        const fName = this.expect("ident", "Expected field name, 'init()', 'on (msg: T)', or 'on_timer (tag: i32)' inside isolate");
         this.expect("colon", "Expected ':' after isolate field name");
         const fType = this.parseTideType();
         this.expect("semi", "Expected ';' after isolate field declaration");
@@ -228,6 +246,8 @@ class Parser {
       msgParam,
       msgType,
       onBody,
+      timerParam,
+      timerBody,
       span: kw.span,
     };
   }
@@ -435,6 +455,11 @@ class Parser {
     }
 
     const tok = this.expect("ident", "Expected type name");
+    if (tok.lexeme === "Handle" && this.match("lt")) {
+      const isoTok = this.expect("ident", "Expected isolate name inside Handle<...>");
+      this.expect("gt", "Expected '>' after isolate name in Handle<...>");
+      return { kind: "handle", isolate: isoTok.lexeme };
+    }
     if (PRIMITIVE_TYPES.has(tok.lexeme)) {
       return { kind: "prim", name: tok.lexeme as PrimitiveType };
     }

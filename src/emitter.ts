@@ -322,6 +322,7 @@ function allBodies(prog: Program): Stmt[][] {
   for (const iso of prog.isolates ?? []) {
     if (iso.initBody) bodies.push(iso.initBody);
     if (iso.onBody) bodies.push(iso.onBody);
+    if (iso.timerBody) bodies.push(iso.timerBody);
   }
   return bodies;
 }
@@ -420,6 +421,8 @@ function emitValueType(t: ValueType): string {
       return t.name;
     case "named":
       return t.name;
+    case "handle":
+      return "i64";
     case "array":
       return `[${t.size}]${emitValueType(t.elem)}`;
     case "fn":
@@ -922,6 +925,9 @@ function emitExpr(expr: Expr, ctx: EmitCtx, expected?: TideType): string {
       if (expr.func === "send") {
         return `_tide_iso_send(${emitExpr(expr.args[0]!, ctx)}, ${emitExpr(expr.args[1]!, ctx)})`;
       }
+      if (expr.func === "after") {
+        return `_tina.ctx_register_timer(u64(${emitExpr(expr.args[0]!, ctx)}) * 1_000_000, _tina.Message_Tag(_TIDE_ISO_TIMER_BASE + u16(${emitExpr(expr.args[1]!, ctx)})))`;
+      }
       if (expr.func === "self_handle") {
         return `i64(u64(_tina.ctx_self_handle()))`;
       }
@@ -997,6 +1003,7 @@ function emitAnonJsonStruct(
 function emitIsolates(isolates: IsolateDecl[], global: GlobalCtx, lines: string[]): void {
   lines.push(
     "_TIDE_ISO_MSG_TAG :: _tina.Message_Tag(_tina.USER_MESSAGE_TAG_BASE + 1)",
+    "_TIDE_ISO_TIMER_BASE :: u16(_tina.USER_MESSAGE_TAG_BASE + 100)",
     "",
     "_Tide_Iso_Envelope :: struct($T: typeid) {",
     "    sender:  i64,",
@@ -1099,10 +1106,41 @@ function emitIsolates(isolates: IsolateDecl[], global: GlobalCtx, lines: string[
       );
       lines.push("");
     }
+    if (iso.timerBody && iso.timerParam) {
+      emitFunction(
+        {
+          name: `_tide_iso_timer_body_${iso.name}`,
+          params: [
+            {
+              name: "self",
+              type: { kind: "ref", mut: true, type: { kind: "named", name: iso.name } },
+            },
+            {
+              name: iso.timerParam,
+              type: { kind: "value", type: { kind: "prim", name: "i32" } },
+            },
+          ],
+          returnType: { kind: "void" },
+          body: iso.timerBody,
+        },
+        `_tide_iso_timer_body_${iso.name}`,
+        global,
+        lines
+      );
+      lines.push("");
+    }
     lines.push(
       `_tide_iso_handler_${iso.name} :: proc(self_raw: rawptr, message: ^_tina.Message) -> _tina.Isolate_Transition {`,
       `    self := _tina.self_as(${iso.name}, self_raw)`
     );
+    if (iso.timerBody && iso.timerParam) {
+      lines.push(
+        `    if u16(message.tag) >= _TIDE_ISO_TIMER_BASE {`,
+        `        _tide_iso_timer_body_${iso.name}(self, i32(u16(message.tag) - _TIDE_ISO_TIMER_BASE))`,
+        `        return _tina.ISOLATE_TRANSITION_WAIT_MESSAGE`,
+        `    }`
+      );
+    }
     if (iso.onBody && iso.msgParam && iso.msgType) {
       const msgOdinT = emitValueType(iso.msgType);
       lines.push(
@@ -1111,7 +1149,7 @@ function emitIsolates(isolates: IsolateDecl[], global: GlobalCtx, lines: string[
         `        _tide_iso_on_body_${iso.name}(self, env.sender, env.payload)`,
         "    }"
       );
-    } else {
+    } else if (!iso.timerBody) {
       lines.push("    _ = self");
     }
     lines.push("    return _tina.ISOLATE_TRANSITION_WAIT_MESSAGE", "}", "");

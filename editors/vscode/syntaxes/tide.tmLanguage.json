@@ -37,11 +37,11 @@
         },
         {
           "name": "keyword.declaration.tide",
-          "match": "\\b(pub|import|const|type|struct|enum|union|extern|function|fn|let|var|mut|as)\\b"
+          "match": "\\b(pub|import|const|type|struct|enum|union|isolate|test|extern|function|fn|let|var|mut|as|of)\\b"
         },
         {
           "name": "support.function.builtin.tide",
-          "match": "\\b(alloc|json|json_parse|print|println)\\b"
+          "match": "\\b(alloc|assert|json|json_parse|print|println|spawn|send|after|self_handle|stop_isolates|run_isolates)\\b"
         },
         {
           "name": "constant.language.boolean.tide",
@@ -53,7 +53,7 @@
       "patterns": [
         {
           "name": "storage.type.primitive.tide",
-          "match": "\\b(int|i8|i16|i32|i64|u8|u16|u32|u64|f32|f64|bool|string|void|Arena)\\b"
+          "match": "\\b(int|i8|i16|i32|i64|u8|u16|u32|u64|f32|f64|bool|string|void|Arena|Handle)\\b"
         },
         {
           "name": "entity.name.type.tide",

@@ -131,25 +131,34 @@ const TOKEN_TYPE_IDX: Record<(typeof SEMANTIC_TOKEN_TYPES)[number], number> = {
 };
 
 const KEYWORDS = [
-  "pub", "import", "const", "type", "struct", "enum", "union", "extern",
-  "function", "fn", "let", "var", "mut", "if", "else", "while", "for",
+  "pub", "import", "const", "type", "struct", "enum", "union", "isolate", "extern",
+  "function", "fn", "test", "let", "var", "mut", "if", "else", "while", "for", "of",
   "match", "case", "default", "arena", "defer", "break", "continue",
   "return", "as", "true", "false", "alloc", "json", "json_parse",
-  "print", "println",
+  "print", "println", "assert", "spawn", "send", "after", "self_handle",
+  "stop_isolates", "run_isolates",
 ];
 
 const PRIM_TYPES = [
   "int", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
-  "f32", "f64", "bool", "string", "void", "Arena",
+  "f32", "f64", "bool", "string", "void", "Arena", "Handle",
 ];
 
 const BUILTIN_DOCS: Record<string, string> = {
-  alloc: "```tide\nalloc(arena, T, count): T[]\n```\nAllocates a bounds-checked slice `T[]` of `count` elements inside `arena`. Automatically freed in $O(1)$ when the arena block exits (enforced by `INV-4`).",
+  alloc: "```tide\nalloc(arena, T, count): T[]\n```\nAllocates a bounds-checked slice `T[]` of `count` elements inside `arena`. Automatically freed in O(1) when the arena block exits (enforced by `INV-4`).",
+  assert: "```tide\nassert(cond: bool, msg?: string): void\n```\nRuntime assertion used in `test \"...\"` blocks and application code.",
   json: "```tide\njson { key: val, ... }: string\njson(expr): string\n```\nSerializes an inline object literal, struct, slice, array, or primitive to a JSON `string` using Odin's `core:encoding/json`.",
   json_parse: "```tide\njson_parse(StructType, jsonStr): StructType\n```\nDecodes a JSON `string` directly into a typed Tide `struct`.",
   print: "```tide\nprint(...args): void\n```\nWrites formatted values to stdout (lowers to `fmt.print`).",
   println: "```tide\nprintln(...args): void\n```\nWrites formatted values followed by a newline to stdout (lowers to `fmt.println`).",
   Arena: "```tide\nArena (parameter type: &mut Arena)\n```\nScoped bump allocator handle passed as `&mut Arena` (`mem.Allocator` in Odin).",
+  Handle: "```tide\nHandle<IsolateName>\n```\nTyped generational handle to a Tina isolate (`i64` at runtime). `send(handle, msg)` statically verifies that `msg` matches `IsolateName`'s `on (msg: T)` handler.",
+  spawn: "```tide\nspawn(IsolateName): Handle<IsolateName>\n```\nSpawns a new isolate instance in Tina's pre-allocated Grand Arena and returns its typed generational handle.",
+  send: "```tide\nsend(target: Handle<Iso> | i64, msg: T): i32\n```\nLock-free SPSC message send to an isolate. Returns `0` on success or `-1` on stale handle. Enforces `INV-1` (pure values only).",
+  after: "```tide\nafter(delay_ms: i32, tag: i32): void\n```\nSchedules a Tina Timer Wheel callback delivering `tag` to the current isolate's `on_timer (tag: i32)` handler after `delay_ms` milliseconds.",
+  self_handle: "```tide\nself_handle(): i64\n```\nReturns the generational handle of the currently executing isolate.",
+  stop_isolates: "```tide\nstop_isolates(): void\n```\nStops the Tina isolate runtime cleanly.",
+  run_isolates: "```tide\nrun_isolates(shards: i32, RootIsolate): void\n```\nBoots `shards` thread-per-core Tina shards with `RootIsolate` as the root child.",
 };
 
 // ============================================================================

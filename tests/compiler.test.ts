@@ -1502,17 +1502,40 @@ describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
       }
       function main(): void {
         arena a(128) {
+          let target: i64 = 1;
           var s = alloc(a, i32, 4);
-          send(1, s);
+          send(target, s);
         }
       }
       `,
       "INV-1"
     );
 
+    // TYPE: sending wrong message type to a typed Handle<Worker> is rejected at compile time
+    expectInvariant(
+      `
+      union Job { Run: i32; }
+      isolate Worker {
+        on (j: Job) {}
+      }
+      isolate Boss {
+        w: Handle<Worker>;
+        init() {
+          self.w = spawn(Worker);
+          send(self.w, 123);
+        }
+      }
+      function main(): void {
+        run_isolates(1, Boss);
+      }
+      `,
+      "TYPE"
+    );
+
     const isoPath = path.resolve(import.meta.dir, "../examples/isolates.tide");
     const interp = runTideFile(isoPath);
     expect(interp.stdout).toContain("Coordinator received 3 replies, final = 42");
+    expect(interp.stdout).toContain("Timer fired (tag = 1), shutting down worker");
     expect(interp.stdout).toContain("Worker finished with total = 42");
 
     if (ODIN_BIN) {
@@ -1527,6 +1550,7 @@ describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
       );
       const nativeOut = execSync(`"${outBin}"`, { encoding: "utf8" });
       expect(nativeOut).toContain("Coordinator received 3 replies, final = 42");
+      expect(nativeOut).toContain("Timer fired (tag = 1), shutting down worker");
       expect(nativeOut).toContain("Worker finished with total = 42");
     }
   }, 20_000);
