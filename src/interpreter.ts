@@ -542,6 +542,13 @@ export function interpretProgram(
         break;
       }
 
+      case "parallel": {
+        for (const t of stmt.tasks) {
+          evalExpr(t, env);
+        }
+        break;
+      }
+
       case "match": {
         const subj = evalExpr(stmt.subject, env);
         let matched = false;

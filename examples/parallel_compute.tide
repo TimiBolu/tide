@@ -1,0 +1,51 @@
+// Tide Multi-Core Compute — Zero-Copy `parallel for` + `parallel { task ... }`
+// Compiles to OS threads (`core:thread`) sharing the parent `arena` with compile-time
+// data-race freedom (`INV-3` + `INV-4`) and zero heap-allocated closures.
+
+struct Accum {
+    sum: i64;
+}
+
+function heavy_mix(seed: i32, rounds: i32): i32 {
+    var x: u32 = (seed as u32) + 1;
+    for (var r = 0; r < rounds; r += 1) {
+        x = (x * 1664525) + 1013904223;
+        x ^= (x >> 16);
+    }
+    return (x & 1023) as i32;
+}
+
+function sum_range(data: &i32[], lo: i32, hi: i32, out: &mut Accum): void {
+    var acc: i64 = 0;
+    for (var i = lo; i < hi; i += 1) {
+        acc += data[i] as i64;
+    }
+    out.sum = acc;
+}
+
+function main(): void {
+    let n = 4096;
+    let rounds = 4000;
+    arena buf(32768) {
+        var data = alloc(buf, i32, n);
+        for (var i = 0; i < n; i += 1) {
+            data[i] = i;
+        }
+
+        // 1. Data-parallel `parallel for` across all CPU cores (disjoint `data[i]` writes)
+        parallel for (let i, x of data) {
+            data[i] = heavy_mix(x, rounds);
+        }
+
+        // 2. Structured fork-join `parallel { task ... }` with zero-copy shared `&data`
+        var left = Accum { sum: 0 };
+        var right = Accum { sum: 0 };
+        let mid = n / 2;
+        parallel {
+            task sum_range(&data, 0, mid, &mut left);
+            task sum_range(&data, mid, n, &mut right);
+        }
+
+        println("Parallel compute total =", left.sum + right.sum);
+    }
+}

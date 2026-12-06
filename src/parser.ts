@@ -587,6 +587,9 @@ class Parser {
     if (tok.kind === "kw_for") {
       return this.parseForStmt();
     }
+    if (tok.kind === "kw_parallel") {
+      return this.parseParallelStmt();
+    }
     if (tok.kind === "kw_match") {
       return this.parseMatchStmt();
     }
@@ -712,6 +715,36 @@ class Parser {
     this.expect("rparen", "Expected ')' after while condition");
     const body = this.parseBlock();
     return { kind: "while", cond, body, span: kw.span };
+  }
+
+  private parseParallelStmt(): Stmt {
+    const kw = this.expect("kw_parallel");
+    if (this.check("kw_for")) {
+      const forStmt = this.parseForStmt();
+      if (forStmt.kind !== "for_of") {
+        throw new ParseError(kw.span, "'parallel for' only supports 'for (let [i,] item of seq)' loops");
+      }
+      return { ...forStmt, parallel: true, span: kw.span };
+    }
+    this.expect("lbrace", "Expected 'for' or '{' after 'parallel'");
+    const tasks: Extract<Expr, { kind: "call" }>[] = [];
+    while (!this.check("rbrace") && !this.check("eof")) {
+      const tTok = this.expect("ident", "Expected 'task' inside 'parallel { ... }' block");
+      if (tTok.lexeme !== "task") {
+        throw new ParseError(tTok.span, `Expected 'task' inside 'parallel' block, got '${tTok.lexeme}'`);
+      }
+      const callExpr = this.parseExpr();
+      if (callExpr.kind !== "call") {
+        throw new ParseError(tTok.span, "'task' inside 'parallel' block must be a function call");
+      }
+      this.expect("semi", "Expected ';' after parallel task call");
+      tasks.push(callExpr);
+    }
+    this.expect("rbrace", "Expected '}' to close 'parallel' block");
+    if (tasks.length === 0) {
+      throw new ParseError(kw.span, "'parallel' block must contain at least one 'task'");
+    }
+    return { kind: "parallel", tasks, span: kw.span };
   }
 
   private parseForStmt(): Stmt {

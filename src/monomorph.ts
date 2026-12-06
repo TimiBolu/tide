@@ -389,6 +389,11 @@ export function monomorphizeProgram(prog: Program): Program {
           iterable: substExpr(stmt.iterable, subst),
           body: stmt.body.map((s) => substStmt(s, subst)),
         };
+      case "parallel":
+        return {
+          ...stmt,
+          tasks: stmt.tasks.map((t) => substExpr(t, subst) as Extract<Expr, { kind: "call" }>),
+        };
       case "match":
         return {
           ...stmt,

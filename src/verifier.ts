@@ -96,6 +96,7 @@ class ScopeEnv {
   public scopeDepth = 0;
   public loopDepth = 0;
   public inDefer = false;
+  public parallelFor?: { seqName: string; indexVar?: string; minMutDepth: number };
 
   pushScope(): void {
     this.scopeDepth++;
@@ -842,6 +843,35 @@ function verifyStmt(
         );
       }
 
+      // INV-3: Data-race check inside `parallel for`
+      if (env.parallelFor && rootEntry.declDepth < env.parallelFor.minMutDepth) {
+        const pf = env.parallelFor;
+        // Walk to the first index on `seq` (allows `seq[i] = ...` or `seq[i].field = ...`)
+        let cur: LValue = stmt.target;
+        let isDisjointWrite = false;
+        while (cur.kind !== "var") {
+          if (
+            cur.kind === "index" &&
+            cur.target.kind === "var" &&
+            cur.target.name === pf.seqName &&
+            pf.indexVar !== undefined &&
+            cur.index.kind === "var" &&
+            cur.index.name === pf.indexVar
+          ) {
+            isDisjointWrite = true;
+            break;
+          }
+          cur = cur.target;
+        }
+        if (!isDisjointWrite) {
+          throw new VerificationError(
+            "INV-3",
+            `Data race in 'parallel for': cannot mutate outer variable '${rootName}' (only disjoint '${pf.seqName}[${pf.indexVar ?? "i"}]' writes are allowed)`,
+            stmt.span
+          );
+        }
+      }
+
       const targetType = resolveLValueType(stmt.target, env, ctx);
       const valInfo = inferExpr(stmt.value, env, ctx, targetType);
       if (valInfo.isRef) {
@@ -930,9 +960,101 @@ function verifyStmt(
       }
       env.pushScope();
       env.loopDepth++;
+      const prevParallelFor = env.parallelFor;
+      if (stmt.parallel) {
+        if (stmt.iterable.kind !== "var" || (iterType.kind !== "slice" && iterType.kind !== "array")) {
+          throw new VerificationError(
+            "TYPE",
+            `'parallel for' requires a slice or fixed-array variable as the iterable`,
+            stmt.span
+          );
+        }
+        env.parallelFor = {
+          seqName: stmt.iterable.name,
+          indexVar: stmt.indexVar,
+          minMutDepth: env.scopeDepth,
+        };
+      }
       verifyBlock(stmt.body, fn, env, ctx);
+      env.parallelFor = prevParallelFor;
       env.loopDepth--;
       env.popScope();
+      return false;
+    }
+
+    case "parallel": {
+      const mutRoots = new Map<string, number>(); // root -> task index
+      const readRoots = new Map<string, number>(); // root -> task index
+
+      const collectReadVars = (e: Expr, taskIdx: number) => {
+        switch (e.kind) {
+          case "var": {
+            if (env.lookup(e.name)) {
+              const prevMut = mutRoots.get(e.name);
+              if (prevMut !== undefined && prevMut !== taskIdx) {
+                throw new VerificationError(
+                  "INV-3",
+                  `Data race in 'parallel' block: '${e.name}' is mutably borrowed in one task and read in another`,
+                  e.span
+                );
+              }
+              readRoots.set(e.name, taskIdx);
+            }
+            break;
+          }
+          case "borrow": {
+            const root = lvalueRootName(e.target);
+            if (e.mut) {
+              const prevMut = mutRoots.get(root);
+              const prevRead = readRoots.get(root);
+              if (
+                (prevMut !== undefined && prevMut !== taskIdx) ||
+                (prevRead !== undefined && prevRead !== taskIdx)
+              ) {
+                throw new VerificationError(
+                  "INV-3",
+                  `Data race in 'parallel' block: conflicting '&mut ${root}' borrow across tasks`,
+                  e.span
+                );
+              }
+              mutRoots.set(root, taskIdx);
+            } else {
+              const prevMut = mutRoots.get(root);
+              if (prevMut !== undefined && prevMut !== taskIdx) {
+                throw new VerificationError(
+                  "INV-3",
+                  `Data race in 'parallel' block: '${root}' cannot be borrowed as both '&mut' and '&' across tasks`,
+                  e.span
+                );
+              }
+              readRoots.set(root, taskIdx);
+            }
+            break;
+          }
+          case "unary": collectReadVars(e.operand, taskIdx); break;
+          case "binary": collectReadVars(e.left, taskIdx); collectReadVars(e.right, taskIdx); break;
+          case "cast": collectReadVars(e.expr, taskIdx); break;
+          case "field": collectReadVars(e.target, taskIdx); break;
+          case "index": collectReadVars(e.target, taskIdx); collectReadVars(e.index, taskIdx); break;
+          case "slice_view": collectReadVars(e.target, taskIdx); collectReadVars(e.start, taskIdx); collectReadVars(e.end, taskIdx); break;
+          case "call": for (const a of e.args) collectReadVars(a, taskIdx); break;
+          case "member_call": collectReadVars(e.target, taskIdx); for (const a of e.args) collectReadVars(a, taskIdx); break;
+          case "array_lit": for (const el of e.elements) collectReadVars(el, taskIdx); break;
+          case "struct_init": for (const f of e.fields) collectReadVars(f.value, taskIdx); break;
+          case "json_obj": for (const f of e.fields) collectReadVars(f.value, taskIdx); break;
+          case "json_encode": collectReadVars(e.value, taskIdx); break;
+          case "json_parse": collectReadVars(e.source, taskIdx); break;
+          case "interp": for (const p of e.parts) if (typeof p !== "string") collectReadVars(p, taskIdx); break;
+        }
+      };
+
+      for (let i = 0; i < stmt.tasks.length; i++) {
+        const t = stmt.tasks[i]!;
+        inferExpr(t, env, ctx);
+        for (const arg of t.args) {
+          collectReadVars(arg, i);
+        }
+      }
       return false;
     }
 
@@ -949,9 +1071,101 @@ function verifyStmt(
       }
       verifyStmt(stmt.step, fn, env, ctx);
       env.loopDepth++;
+      const prevParallelFor = env.parallelFor;
+      if (stmt.parallel) {
+        if (stmt.iterable.kind !== "var" || (iterType.kind !== "slice" && iterType.kind !== "array")) {
+          throw new VerificationError(
+            "TYPE",
+            `'parallel for' requires a slice or fixed-array variable as the iterable`,
+            stmt.span
+          );
+        }
+        env.parallelFor = {
+          seqName: stmt.iterable.name,
+          indexVar: stmt.indexVar,
+          minMutDepth: env.scopeDepth,
+        };
+      }
       verifyBlock(stmt.body, fn, env, ctx);
+      env.parallelFor = prevParallelFor;
       env.loopDepth--;
       env.popScope();
+      return false;
+    }
+
+    case "parallel": {
+      const mutRoots = new Map<string, number>(); // root -> task index
+      const readRoots = new Map<string, number>(); // root -> task index
+
+      const collectReadVars = (e: Expr, taskIdx: number) => {
+        switch (e.kind) {
+          case "var": {
+            if (env.lookup(e.name)) {
+              const prevMut = mutRoots.get(e.name);
+              if (prevMut !== undefined && prevMut !== taskIdx) {
+                throw new VerificationError(
+                  "INV-3",
+                  `Data race in 'parallel' block: '${e.name}' is mutably borrowed in one task and read in another`,
+                  e.span
+                );
+              }
+              readRoots.set(e.name, taskIdx);
+            }
+            break;
+          }
+          case "borrow": {
+            const root = lvalueRootName(e.target);
+            if (e.mut) {
+              const prevMut = mutRoots.get(root);
+              const prevRead = readRoots.get(root);
+              if (
+                (prevMut !== undefined && prevMut !== taskIdx) ||
+                (prevRead !== undefined && prevRead !== taskIdx)
+              ) {
+                throw new VerificationError(
+                  "INV-3",
+                  `Data race in 'parallel' block: conflicting '&mut ${root}' borrow across tasks`,
+                  e.span
+                );
+              }
+              mutRoots.set(root, taskIdx);
+            } else {
+              const prevMut = mutRoots.get(root);
+              if (prevMut !== undefined && prevMut !== taskIdx) {
+                throw new VerificationError(
+                  "INV-3",
+                  `Data race in 'parallel' block: '${root}' cannot be borrowed as both '&mut' and '&' across tasks`,
+                  e.span
+                );
+              }
+              readRoots.set(root, taskIdx);
+            }
+            break;
+          }
+          case "unary": collectReadVars(e.operand, taskIdx); break;
+          case "binary": collectReadVars(e.left, taskIdx); collectReadVars(e.right, taskIdx); break;
+          case "cast": collectReadVars(e.expr, taskIdx); break;
+          case "field": collectReadVars(e.target, taskIdx); break;
+          case "index": collectReadVars(e.target, taskIdx); collectReadVars(e.index, taskIdx); break;
+          case "slice_view": collectReadVars(e.target, taskIdx); collectReadVars(e.start, taskIdx); collectReadVars(e.end, taskIdx); break;
+          case "call": for (const a of e.args) collectReadVars(a, taskIdx); break;
+          case "member_call": collectReadVars(e.target, taskIdx); for (const a of e.args) collectReadVars(a, taskIdx); break;
+          case "array_lit": for (const el of e.elements) collectReadVars(el, taskIdx); break;
+          case "struct_init": for (const f of e.fields) collectReadVars(f.value, taskIdx); break;
+          case "json_obj": for (const f of e.fields) collectReadVars(f.value, taskIdx); break;
+          case "json_encode": collectReadVars(e.value, taskIdx); break;
+          case "json_parse": collectReadVars(e.source, taskIdx); break;
+          case "interp": for (const p of e.parts) if (typeof p !== "string") collectReadVars(p, taskIdx); break;
+        }
+      };
+
+      for (let i = 0; i < stmt.tasks.length; i++) {
+        const t = stmt.tasks[i]!;
+        inferExpr(t, env, ctx);
+        for (const arg of t.args) {
+          collectReadVars(arg, i);
+        }
+      }
       return false;
     }
 
@@ -994,9 +1208,101 @@ function verifyStmt(
         stmt.span
       );
       env.loopDepth++;
+      const prevParallelFor = env.parallelFor;
+      if (stmt.parallel) {
+        if (stmt.iterable.kind !== "var" || (iterType.kind !== "slice" && iterType.kind !== "array")) {
+          throw new VerificationError(
+            "TYPE",
+            `'parallel for' requires a slice or fixed-array variable as the iterable`,
+            stmt.span
+          );
+        }
+        env.parallelFor = {
+          seqName: stmt.iterable.name,
+          indexVar: stmt.indexVar,
+          minMutDepth: env.scopeDepth,
+        };
+      }
       verifyBlock(stmt.body, fn, env, ctx);
+      env.parallelFor = prevParallelFor;
       env.loopDepth--;
       env.popScope();
+      return false;
+    }
+
+    case "parallel": {
+      const mutRoots = new Map<string, number>(); // root -> task index
+      const readRoots = new Map<string, number>(); // root -> task index
+
+      const collectReadVars = (e: Expr, taskIdx: number) => {
+        switch (e.kind) {
+          case "var": {
+            if (env.lookup(e.name)) {
+              const prevMut = mutRoots.get(e.name);
+              if (prevMut !== undefined && prevMut !== taskIdx) {
+                throw new VerificationError(
+                  "INV-3",
+                  `Data race in 'parallel' block: '${e.name}' is mutably borrowed in one task and read in another`,
+                  e.span
+                );
+              }
+              readRoots.set(e.name, taskIdx);
+            }
+            break;
+          }
+          case "borrow": {
+            const root = lvalueRootName(e.target);
+            if (e.mut) {
+              const prevMut = mutRoots.get(root);
+              const prevRead = readRoots.get(root);
+              if (
+                (prevMut !== undefined && prevMut !== taskIdx) ||
+                (prevRead !== undefined && prevRead !== taskIdx)
+              ) {
+                throw new VerificationError(
+                  "INV-3",
+                  `Data race in 'parallel' block: conflicting '&mut ${root}' borrow across tasks`,
+                  e.span
+                );
+              }
+              mutRoots.set(root, taskIdx);
+            } else {
+              const prevMut = mutRoots.get(root);
+              if (prevMut !== undefined && prevMut !== taskIdx) {
+                throw new VerificationError(
+                  "INV-3",
+                  `Data race in 'parallel' block: '${root}' cannot be borrowed as both '&mut' and '&' across tasks`,
+                  e.span
+                );
+              }
+              readRoots.set(root, taskIdx);
+            }
+            break;
+          }
+          case "unary": collectReadVars(e.operand, taskIdx); break;
+          case "binary": collectReadVars(e.left, taskIdx); collectReadVars(e.right, taskIdx); break;
+          case "cast": collectReadVars(e.expr, taskIdx); break;
+          case "field": collectReadVars(e.target, taskIdx); break;
+          case "index": collectReadVars(e.target, taskIdx); collectReadVars(e.index, taskIdx); break;
+          case "slice_view": collectReadVars(e.target, taskIdx); collectReadVars(e.start, taskIdx); collectReadVars(e.end, taskIdx); break;
+          case "call": for (const a of e.args) collectReadVars(a, taskIdx); break;
+          case "member_call": collectReadVars(e.target, taskIdx); for (const a of e.args) collectReadVars(a, taskIdx); break;
+          case "array_lit": for (const el of e.elements) collectReadVars(el, taskIdx); break;
+          case "struct_init": for (const f of e.fields) collectReadVars(f.value, taskIdx); break;
+          case "json_obj": for (const f of e.fields) collectReadVars(f.value, taskIdx); break;
+          case "json_encode": collectReadVars(e.value, taskIdx); break;
+          case "json_parse": collectReadVars(e.source, taskIdx); break;
+          case "interp": for (const p of e.parts) if (typeof p !== "string") collectReadVars(p, taskIdx); break;
+        }
+      };
+
+      for (let i = 0; i < stmt.tasks.length; i++) {
+        const t = stmt.tasks[i]!;
+        inferExpr(t, env, ctx);
+        for (const arg of t.args) {
+          collectReadVars(arg, i);
+        }
+      }
       return false;
     }
 
@@ -1037,6 +1343,13 @@ function verifyStmt(
           stmt.span
         );
       }
+      if (stmt.kind === "break" && env.parallelFor) {
+        throw new VerificationError(
+          "INV-5",
+          `'break' is forbidden inside a 'parallel for' loop`,
+          stmt.span
+        );
+      }
       if (env.loopDepth === 0) {
         throw new VerificationError(
           "INV-5",
@@ -1052,6 +1365,13 @@ function verifyStmt(
         throw new VerificationError(
           "INV-5",
           `'return' is forbidden inside a 'defer' block`,
+          stmt.span
+        );
+      }
+      if (env.parallelFor) {
+        throw new VerificationError(
+          "INV-5",
+          `'return' is forbidden inside a 'parallel for' loop`,
           stmt.span
         );
       }

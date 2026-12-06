@@ -1633,4 +1633,108 @@ describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
       expect(odinOut).toBe(interp.stdout);
     }
   }, 20_000);
+
+  test("parallel for and parallel { task ... } enforce INV-3 data-race freedom and match native multi-core Odin", () => {
+    // INV-3: mutating outer scalar inside `parallel for` is a data race
+    expectInvariant(
+      `
+      function main(): void {
+        let nums: [4]i32 = [1, 2, 3, 4];
+        var sum = 0;
+        parallel for (let i, n of nums) {
+          sum += n;
+        }
+      }
+      `,
+      "INV-3"
+    );
+
+    // INV-3: conflicting &mut borrow across tasks in `parallel { ... }`
+    expectInvariant(
+      `
+      struct Box { v: i32; }
+      function inc(b: &mut Box): void { b.v += 1; }
+      function main(): void {
+        var b = Box { v: 0 };
+        parallel {
+          task inc(&mut b);
+          task inc(&mut b);
+        }
+      }
+      `,
+      "INV-3"
+    );
+
+    // INV-3: read-write race (&mut + &) across tasks in `parallel { ... }`
+    expectInvariant(
+      `
+      struct Box { v: i32; }
+      function inc(b: &mut Box): void { b.v += 1; }
+      function read(b: &Box): void { println(b.v); }
+      function main(): void {
+        var b = Box { v: 0 };
+        parallel {
+          task inc(&mut b);
+          task read(&b);
+        }
+      }
+      `,
+      "INV-3"
+    );
+
+    // INV-5: break inside `parallel for` is forbidden
+    expectInvariant(
+      `
+      function main(): void {
+        var nums: [4]i32 = [1, 2, 3, 4];
+        parallel for (let i, n of nums) {
+          if (n == 2) { break; }
+          nums[i] = n * 2;
+        }
+      }
+      `,
+      "INV-5"
+    );
+
+    // Differential check: parallel for + parallel tasks match identically between interpreter and native Odin
+    const src = `
+      struct Out { val: i32; }
+      function sum_half(arr: &i32[], lo: i32, hi: i32, out: &mut Out): void {
+        var acc = 0;
+        for (var i = lo; i < hi; i += 1) {
+          acc += arr[i];
+        }
+        out.val = acc;
+      }
+      function main(): void {
+        arena a(4096) {
+          var data = alloc(a, i32, 64);
+          let factor = 3;
+          parallel for (let i, x of data) {
+            data[i] = (i + 1) * factor;
+          }
+          var left = Out { val: 0 };
+          var right = Out { val: 0 };
+          parallel {
+            task sum_half(&data, 0, 32, &mut left);
+            task sum_half(&data, 32, 64, &mut right);
+          }
+          println(left.val + right.val);
+        }
+      }
+    `;
+    const { ast, odin } = compileTide(src);
+    const interp = interpretProgram(ast);
+    expect(interp.stdout).toBe("6240\n");
+
+    checkOdinOracle(odin, "parallel_compute_diff");
+    if (ODIN_BIN) {
+      const outOdin = "/tmp/tide_parallel_compute_diff.odin";
+      const outBin = "/tmp/tide_parallel_compute_diff_bin";
+      fs.writeFileSync(outOdin, odin, "utf8");
+      execSync(`"${ODIN_BIN}" build "${outOdin}" -file -out:"${outBin}"`, { stdio: "pipe" });
+      const odinOut = execSync(`"${outBin}"`, { encoding: "utf8" });
+      expect(odinOut).toBe(interp.stdout);
+    }
+  }, 20_000);
 });

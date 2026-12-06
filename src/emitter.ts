@@ -24,6 +24,7 @@ interface GlobalCtx {
   unions: Map<string, UnionDecl>;
   consts: Map<string, TideType>;
   funcReturnTypes: Map<string, ReturnType>;
+  funcParams: Map<string, ParamType[]>;
   odinExternCalls: Map<string, string>; // Tide local name -> "_odin_pkg.sym"
 }
 
@@ -44,6 +45,7 @@ export function emitOdin(prog: Program): string {
   const usesJsonParse = programUsesJsonKind(prog, "parse");
   const usesJson = usesJsonEncode || usesJsonParse;
   const usesIsolates = (prog.isolates ?? []).length > 0;
+  const usesParallel = programUsesParallel(prog);
 
   // Collect Odin package externs (e.g. extern "core:math" function sqrt_f64(...))
   const odinPkgAliases = new Map<string, string>();
@@ -82,10 +84,15 @@ export function emitOdin(prog: Program): string {
     lines.push('import _tina "tide:tina"');
     lines.push('import _tina_os "core:os"');
   }
+  if (usesParallel) {
+    lines.push('import _tide_thread "core:thread"');
+    lines.push('import _tide_sync "core:sync"');
+    lines.push('import _tide_par_os "core:os"');
+  }
   for (const [pkg, alias] of usedPkgAliases) {
     lines.push(`import ${alias} "${pkg}"`);
   }
-  if (usesArena || usesFmt || usesJson || usesIsolates || usedPkgAliases.size > 0) lines.push("");
+  if (usesArena || usesFmt || usesJson || usesIsolates || usesParallel || usedPkgAliases.size > 0) lines.push("");
 
   if (usesJsonEncode) {
     lines.push(
@@ -119,6 +126,10 @@ export function emitOdin(prog: Program): string {
     funcReturnTypes: new Map([
       ...(prog.externs ?? []).map((f) => [f.name, f.returnType] as const),
       ...prog.functions.map((f) => [f.name, f.returnType] as const),
+    ]),
+    funcParams: new Map([
+      ...(prog.externs ?? []).map((f) => [f.name, f.params.map((p) => p.type)] as const),
+      ...prog.functions.map((f) => [f.name, f.params.map((p) => p.type)] as const),
     ]),
     odinExternCalls,
   };
@@ -350,6 +361,12 @@ function programUsesJsonKind(prog: Program, mode: "encode" | "parse"): boolean {
   );
 }
 
+function programUsesParallel(prog: Program): boolean {
+  return allBodies(prog).some((body) =>
+    walkStmts(body, (s) => s.kind === "parallel" || (s.kind === "for_of" && Boolean(s.parallel)))
+  );
+}
+
 function programUsesArena(prog: Program): boolean {
   return (
     prog.functions.some((f) => f.params.some((p) => p.type.type.kind === "arena")) ||
@@ -570,6 +587,11 @@ function emitStmt(
       const rawIter = `${emitExpr(stmt.iterable, ctx)}${isRef ? "^" : ""}`;
       const iterExpr = isStr ? `transmute([]u8)${rawIter}` : rawIter;
 
+      if (stmt.parallel && stmt.iterable.kind === "var") {
+        emitParallelForStmt(stmt, ctx, indent, lines);
+        break;
+      }
+
       if (stmt.indexVar) {
         lines.push(`${indent}for _tide_item, _tide_idx in ${iterExpr} {`);
         lines.push(`${indent}    ${stmt.indexVar}: i32 = i32(_tide_idx)`);
@@ -585,6 +607,11 @@ function emitStmt(
         emitBlock(stmt.body, ctx, indent + "    ", lines);
         lines.push(`${indent}}`);
       }
+      break;
+    }
+
+    case "parallel": {
+      emitParallelTasksStmt(stmt, ctx, indent, lines);
       break;
     }
 
@@ -1221,4 +1248,279 @@ function emitIsolates(isolates: IsolateDecl[], global: GlobalCtx, lines: string[
     "}",
     ""
   );
+}
+
+let _parSeqCounter = 0;
+
+function collectFreeVarsInStmts(stmts: Stmt[], bound: Set<string>, out: Set<string>): void {
+  const visitExpr = (e: Expr) => {
+    switch (e.kind) {
+      case "var":
+        if (!bound.has(e.name)) out.add(e.name);
+        break;
+      case "borrow": {
+        let cur: LValue = e.target;
+        while (cur.kind !== "var") {
+          if (cur.kind === "index") visitExpr(cur.index);
+          cur = cur.target;
+        }
+        if (!bound.has(cur.name)) out.add(cur.name);
+        break;
+      }
+      case "unary": visitExpr(e.operand); break;
+      case "binary": visitExpr(e.left); visitExpr(e.right); break;
+      case "cast": visitExpr(e.expr); break;
+      case "field": visitExpr(e.target); break;
+      case "index": visitExpr(e.target); visitExpr(e.index); break;
+      case "slice_view": visitExpr(e.target); visitExpr(e.start); visitExpr(e.end); break;
+      case "call": for (const a of e.args) visitExpr(a); break;
+      case "member_call": visitExpr(e.target); for (const a of e.args) visitExpr(a); break;
+      case "array_lit": for (const el of e.elements) visitExpr(el); break;
+      case "alloc": visitExpr(e.count); break;
+      case "struct_init": for (const f of e.fields) visitExpr(f.value); break;
+      case "json_obj": for (const f of e.fields) visitExpr(f.value); break;
+      case "json_encode": visitExpr(e.value); break;
+      case "json_parse": visitExpr(e.source); break;
+      case "interp": for (const p of e.parts) if (typeof p !== "string") visitExpr(p); break;
+    }
+  };
+  const visitLValue = (lv: LValue) => {
+    if (lv.kind === "var") {
+      if (!bound.has(lv.name)) out.add(lv.name);
+    } else if (lv.kind === "field") {
+      visitLValue(lv.target);
+    } else {
+      visitLValue(lv.target);
+      visitExpr(lv.index);
+    }
+  };
+  for (const s of stmts) {
+    switch (s.kind) {
+      case "var":
+        visitExpr(s.init);
+        bound.add(s.name);
+        break;
+      case "assign":
+        visitLValue(s.target);
+        visitExpr(s.value);
+        break;
+      case "if":
+        visitExpr(s.cond);
+        collectFreeVarsInStmts(s.thenBranch, new Set(bound), out);
+        if (s.elseBranch) collectFreeVarsInStmts(s.elseBranch, new Set(bound), out);
+        break;
+      case "while":
+        visitExpr(s.cond);
+        collectFreeVarsInStmts(s.body, new Set(bound), out);
+        break;
+      case "for": {
+        const inner = new Set(bound);
+        visitExpr(s.init.init);
+        inner.add(s.init.name);
+        visitExpr(s.cond);
+        visitExpr(s.step.value);
+        collectFreeVarsInStmts(s.body, inner, out);
+        break;
+      }
+      case "for_of": {
+        visitExpr(s.iterable);
+        const inner = new Set(bound);
+        if (s.indexVar) inner.add(s.indexVar);
+        inner.add(s.itemVar);
+        collectFreeVarsInStmts(s.body, inner, out);
+        break;
+      }
+      case "match":
+        visitExpr(s.subject);
+        for (const arm of s.arms) {
+          const inner = new Set(bound);
+          if (arm.binding) inner.add(arm.binding);
+          collectFreeVarsInStmts(arm.body, inner, out);
+        }
+        break;
+      case "arena":
+      case "defer":
+        collectFreeVarsInStmts(s.body, new Set(bound), out);
+        break;
+      case "return":
+        if (s.value) visitExpr(s.value);
+        break;
+      case "expr":
+        visitExpr(s.expr);
+        break;
+      case "parallel":
+        for (const t of s.tasks) visitExpr(t);
+        break;
+    }
+  }
+}
+
+function emitParallelTasksStmt(
+  stmt: Extract<Stmt, { kind: "parallel" }>,
+  ctx: EmitCtx,
+  indent: string,
+  lines: string[]
+): void {
+  const id = ++_parSeqCounter;
+  lines.push(`${indent}{`);
+  const inner = indent + "    ";
+  const wgVar = `_pwg_${id}`;
+  const spawned: string[] = [];
+
+  if (stmt.tasks.length > 1) {
+    lines.push(`${inner}${wgVar}: _tide_sync.Wait_Group`);
+    lines.push(`${inner}_tide_sync.wait_group_add(&${wgVar}, ${stmt.tasks.length - 1})`);
+  }
+
+  for (let i = 0; i < stmt.tasks.length; i++) {
+    const t = stmt.tasks[i]!;
+    const isLast = i === stmt.tasks.length - 1;
+    if (isLast) {
+      // Run last task directly on calling thread (avoids 1 unnecessary OS thread)
+      lines.push(`${inner}${emitExpr(t, ctx)}`);
+      continue;
+    }
+
+    const pTypes = ctx.global.funcParams.get(t.func) ?? [];
+    const ctxType = `_ParTask_${id}_${i}`;
+    const ctxVar = `_pt_${id}_${i}`;
+    const thVar = `_th_${id}_${i}`;
+
+    const fields = [
+      `_wg: ^_tide_sync.Wait_Group`,
+      ...t.args.map((_, idx) => {
+        const pt = pTypes[idx];
+        const odinT = pt ? emitParamType(pt) : "int";
+        return `a${idx}: ${odinT}`;
+      }),
+    ];
+    const inits = [
+      `_wg = &${wgVar}`,
+      ...t.args.map((arg, idx) => `a${idx} = ${emitExpr(arg, ctx)}`),
+    ];
+    const callArgs = t.args.map((_, idx) => `_c.a${idx}`).join(", ");
+    const targetName = ctx.global.odinExternCalls.get(t.func) ?? t.func;
+
+    lines.push(`${inner}${ctxType} :: struct { ${fields.join(", ")} }`);
+    lines.push(`${inner}${ctxVar} := ${ctxType}{ ${inits.join(", ")} }`);
+    lines.push(
+      `${inner}${thVar} := _tide_thread.create_and_start_with_data(&${ctxVar}, proc(_raw: rawptr) { _c := cast(^${ctxType})_raw; defer _tide_sync.wait_group_done(_c._wg); ${targetName}(${callArgs}) })`
+    );
+    spawned.push(thVar);
+  }
+
+  if (spawned.length > 0) {
+    lines.push(`${inner}_tide_sync.wait_group_wait(&${wgVar})`);
+  }
+  for (const thVar of spawned) {
+    lines.push(`${inner}_tide_thread.join(${thVar})`);
+    lines.push(`${inner}_tide_thread.destroy(${thVar})`);
+  }
+  lines.push(`${indent}}`);
+}
+
+function emitParallelForStmt(
+  stmt: Extract<Stmt, { kind: "for_of" }>,
+  ctx: EmitCtx,
+  indent: string,
+  lines: string[]
+): void {
+  const id = ++_parSeqCounter;
+  const seqName = (stmt.iterable as Extract<Expr, { kind: "var" }>).name;
+  const seqType = ctx.varTypes.get(seqName);
+  const seqIsRef = ctx.refParams.has(seqName);
+  const seqIsArray = seqType?.kind === "array";
+  const seqOdinType = seqType ? emitTideType(seqType) : "[]i32";
+
+  // Collect captured outer local variables (excluding seqName, indexVar, itemVar, consts, funcs, types)
+  const bound = new Set<string>([seqName, stmt.itemVar]);
+  if (stmt.indexVar) bound.add(stmt.indexVar);
+  const freeVars = new Set<string>();
+  collectFreeVarsInStmts(stmt.body, bound, freeVars);
+
+  const captures: { name: string; odinType: string; isRef: boolean }[] = [];
+  for (const v of freeVars) {
+    const vt = ctx.varTypes.get(v);
+    if (!vt) continue;
+    const isRef = ctx.refParams.has(v);
+    captures.push({ name: v, odinType: isRef ? `^${emitTideType(vt)}` : emitTideType(vt), isRef });
+  }
+
+  lines.push(`${indent}{`);
+  const inner = indent + "    ";
+  const sharedType = `_ParForShared_${id}`;
+  const chunkType = `_ParForChunk_${id}`;
+
+  const sharedFields = [
+    `${seqName}: ${seqIsArray ? `^${seqOdinType}` : seqOdinType}`,
+    ...captures.map((c) => `${c.name}: ${c.odinType}`),
+  ];
+  const sharedInits = [
+    `${seqName} = ${seqIsArray ? (seqIsRef ? seqName : `&${seqName}`) : seqIsRef ? `${seqName}^` : seqName}`,
+    ...captures.map((c) => `${c.name} = ${c.name}`),
+  ];
+
+  lines.push(`${inner}${sharedType} :: struct { ${sharedFields.join(", ")} }`);
+  lines.push(`${inner}${chunkType} :: struct { shared: ^${sharedType}, wg: ^_tide_sync.Wait_Group, start: int, end: int }`);
+  lines.push(`${inner}_pf_shared := ${sharedType}{ ${sharedInits.join(", ")} }`);
+  lines.push(`${inner}_pf_len := len(${seqIsRef ? `${seqName}^` : seqName})`);
+  lines.push(`${inner}_pf_workers := _tide_par_os.processor_core_count()`);
+  lines.push(`${inner}if _pf_workers < 1 { _pf_workers = 1 }`);
+  lines.push(`${inner}if _pf_workers > 16 { _pf_workers = 16 }`);
+  lines.push(`${inner}if _pf_workers > _pf_len { _pf_workers = _pf_len }`);
+  lines.push(`${inner}_pf_worker_fn :: proc(_raw: rawptr) {`);
+  lines.push(`${inner}    _c := cast(^${chunkType})_raw`);
+  lines.push(`${inner}    defer if _c.wg != nil { _tide_sync.wait_group_done(_c.wg) }`);
+  lines.push(`${inner}    ${seqName} := _c.shared.${seqName}`);
+  lines.push(`${inner}    _ = ${seqName}`);
+  for (const c of captures) {
+    lines.push(`${inner}    ${c.name} := _c.shared.${c.name}`);
+    lines.push(`${inner}    _ = ${c.name}`);
+  }
+  lines.push(`${inner}    for _tide_idx := _c.start; _tide_idx < _c.end; _tide_idx += 1 {`);
+  if (stmt.indexVar) {
+    lines.push(`${inner}        ${stmt.indexVar}: i32 = i32(_tide_idx)`);
+    lines.push(`${inner}        _ = ${stmt.indexVar}`);
+  }
+  lines.push(`${inner}        ${stmt.itemVar} := ${seqName}[_tide_idx]`);
+  lines.push(`${inner}        _ = ${stmt.itemVar}`);
+
+  // Emit body with worker ctx (seqName is a slice or ^[N]T, both directly indexable as seqName[i])
+  const workerCtx: EmitCtx = {
+    global: ctx.global,
+    refParams: new Map(captures.filter((c) => c.isRef).map((c) => [c.name, ctx.varTypes.get(c.name)!])),
+    varTypes: new Map(ctx.varTypes),
+    arenaParams: new Set(),
+    localArenas: new Set(),
+  };
+  emitBlock(stmt.body, workerCtx, inner + "        ", lines);
+
+  lines.push(`${inner}    }`);
+  lines.push(`${inner}}`);
+  lines.push(`${inner}if _pf_len > 0 {`);
+  lines.push(`${inner}    _pf_wg: _tide_sync.Wait_Group`);
+  lines.push(`${inner}    _pf_chunks: [16]${chunkType}`);
+  lines.push(`${inner}    _pf_threads: [16]^_tide_thread.Thread`);
+  lines.push(`${inner}    _pf_step := (_pf_len + _pf_workers - 1) / _pf_workers`);
+  lines.push(`${inner}    _pf_spawned := 0`);
+  lines.push(`${inner}    for _w := 0; _w < _pf_workers; _w += 1 {`);
+  lines.push(`${inner}        _s := _w * _pf_step`);
+  lines.push(`${inner}        if _s >= _pf_len { break }`);
+  lines.push(`${inner}        _e := _s + _pf_step`);
+  lines.push(`${inner}        if _e > _pf_len { _e = _pf_len }`);
+  lines.push(`${inner}        _pf_chunks[_w] = ${chunkType}{ shared = &_pf_shared, wg = _w > 0 ? &_pf_wg : nil, start = _s, end = _e }`);
+  lines.push(`${inner}        if _w > 0 {`);
+  lines.push(`${inner}            _tide_sync.wait_group_add(&_pf_wg, 1)`);
+  lines.push(`${inner}            _pf_threads[_pf_spawned] = _tide_thread.create_and_start_with_data(&_pf_chunks[_w], _pf_worker_fn)`);
+  lines.push(`${inner}            _pf_spawned += 1`);
+  lines.push(`${inner}        }`);
+  lines.push(`${inner}    }`);
+  lines.push(`${inner}    _pf_worker_fn(&_pf_chunks[0])`);
+  lines.push(`${inner}    if _pf_spawned > 0 { _tide_sync.wait_group_wait(&_pf_wg) }`);
+  lines.push(`${inner}    for _k := 0; _k < _pf_spawned; _k += 1 {`);
+  lines.push(`${inner}        _tide_thread.join(_pf_threads[_k])`);
+  lines.push(`${inner}        _tide_thread.destroy(_pf_threads[_k])`);
+  lines.push(`${inner}    }`);
+  lines.push(`${inner}}`);
+  lines.push(`${indent}}`);
 }

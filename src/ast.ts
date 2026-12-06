@@ -261,10 +261,16 @@ export type Stmt =
     }
   | {
       kind: "for_of";
+      parallel?: boolean;
       indexVar?: string;
       itemVar: string;
       iterable: Expr;
       body: Stmt[];
+      span?: Span;
+    }
+  | {
+      kind: "parallel";
+      tasks: Extract<Expr, { kind: "call" }>[];
       span?: Span;
     }
   | {
