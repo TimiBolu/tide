@@ -1,0 +1,75 @@
+// Tide Mini Write-Ahead Log (WAL) Storage Example
+// Demonstrates database-grade primitives:
+//   - `std/fs`: positional pread/pwrite, fsync durability, flock locking, atomic rename
+//   - `std/bytes`: little-endian framing + CRC32C (Castagnoli) frame verification
+//   - `pool`: reclaimable long-lived key -> offset index (Map<string, i64>)
+
+import "std/fs";
+import "std/bytes";
+
+const WAL_MAGIC: u32 = 0x4F574C31; // "OWL1"
+const FRAME_SIZE: i32 = 64;
+
+fn write_record(fd: i32, offset: i64, lsn: u64, key: string, val: string): bool {
+    arena frame_mem {
+        var buf = frame_mem.alloc(u8, FRAME_SIZE);
+        bytes_zero(buf);
+        bytes_write_u32_le(buf, 0, WAL_MAGIC);
+        bytes_write_u64_le(buf, 4, lsn);
+        bytes_write_u16_le(buf, 12, key.len as u16);
+        bytes_write_u16_le(buf, 14, val.len as u16);
+        _ = bytes_write_str(buf, 16, key);
+        _ = bytes_write_str(buf, 36, val);
+        let crc = bytes_crc32c(buf[0..60]);
+        bytes_write_u32_le(buf, 60, crc);
+        let written = fs_pwrite(fd, buf, offset);
+        return written == FRAME_SIZE && fs_sync(fd);
+    }
+}
+
+fn read_record_val(fd: i32, offset: i64): string {
+    arena frame_mem {
+        var buf = frame_mem.alloc(u8, FRAME_SIZE);
+        if (fs_pread(fd, buf, offset) != FRAME_SIZE) {
+            return "";
+        }
+        let magic = bytes_read_u32_le(buf, 0);
+        let stored_crc = bytes_read_u32_le(buf, 60);
+        let calc_crc = bytes_crc32c(buf[0..60]);
+        if (magic != WAL_MAGIC || stored_crc != calc_crc) {
+            return "<CORRUPT>";
+        }
+        let val_len = bytes_read_u16_le(buf, 14) as i32;
+        return bytes_read_str(buf, 36, val_len);
+    }
+}
+
+fn main(): void {
+    let wal_path = "/tmp/tide_mini_wal_example.wal";
+    let fd = fs_open(wal_path, FS_RDWR + FS_CREATE + FS_TRUNC);
+    assert(fd >= 0);
+    assert(fs_lock(fd, true));
+
+    pool db {
+        var index = db.map(string, i64, 16);
+        var next_off: i64 = 0;
+
+        assert(write_record(fd, next_off, 1, "user:1", "ada"));
+        index.set("user:1", next_off);
+        next_off += FRAME_SIZE as i64;
+
+        assert(write_record(fd, next_off, 2, "user:2", "grace"));
+        index.set("user:2", next_off);
+        next_off += FRAME_SIZE as i64;
+
+        println("WAL size: ${fs_size(fd)} bytes (${index.len} indexed keys)");
+        for (let k, off of index) {
+            let v = read_record_val(fd, off);
+            println("  ${k} @ offset ${off} -> ${v}");
+        }
+    }
+
+    _ = fs_unlock(fd);
+    _ = fs_close(fd);
+    _ = fs_remove(wal_path);
+}

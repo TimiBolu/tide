@@ -1,0 +1,122 @@
+// Tide v2.0 Language Showcase
+// Exercises: traits + bounded generics, generic impl<T>, struct embedding (`use`),
+// inline zero-GC lambdas, guarded & multi-pattern match, reclaimable `pool` with
+// List<T> & Map<K, V> iteration, `?` error propagation, and `json { ... }`.
+
+import "std/result";
+
+trait Summarizable {
+    fn summary(&self): string;
+}
+
+struct Meta {
+    env: string = "prod";
+    version: i32 = 1;
+}
+
+struct Service {
+    use Meta;
+    name: string;
+    latency_ms: i32;
+}
+
+impl Summarizable for Service {
+    fn summary(&self): string {
+        return `${self.name}[${self.env}@v${self.version}] (${self.latency_ms}ms)`;
+    }
+}
+
+struct Box<T> {
+    value: T;
+}
+
+impl<T> Box<T> {
+    fn get(&self): T {
+        return self.value;
+    }
+    fn set(&mut self, next: T): void {
+        self.value = next;
+    }
+}
+
+fn format_card<T: Summarizable>(item: &T): string {
+    return `[CARD] ${item.summary()}`;
+}
+
+fn classify_http(status: i32): string {
+    return match (status) {
+        case 200 | 201 | 204 => "ok",
+        case 400 | 401 | 403 | 404 => "client_err",
+        case 500 | 502 | 503 => "server_err",
+        default => "other"
+    };
+}
+
+fn parse_port(raw: i32): Result<i32, string> {
+    if (raw <= 0 || raw > 65535) {
+        return Err("invalid port");
+    }
+    return Ok(raw);
+}
+
+fn describe_port(raw: i32): string {
+    let res = parse_port(raw);
+    var out = "";
+    match (res) {
+        case Ok(p) if p < 1024 { out = "privileged:${p}"; }
+        case Ok(p) { out = "unprivileged:${p}"; }
+        case Err(e) { out = "error:${e}"; }
+    }
+    return out;
+}
+
+fn fold_slice(xs: i32[], init: i32, f: fn(i32, i32): i32): i32 {
+    var acc = init;
+    for (let x of xs) {
+        acc = f(acc, x);
+    }
+    return acc;
+}
+
+fn main(): void {
+    // 1. Traits, bounded generics & struct embedding
+    let svc = Service { name: "loggr-api", latency_ms: 14 };
+    println(format_card<Service>(&svc));
+
+    // 2. Generic impl<T>
+    var boxed = Box<i32> { value: 10 };
+    boxed.set(42);
+    println("boxed = ${boxed.get()}");
+
+    // 3. Multi-pattern & guarded match
+    println("http(201)=${classify_http(201)} http(404)=${classify_http(404)}");
+    println("port(443)=${describe_port(443)} port(8090)=${describe_port(8090)} port(-1)=${describe_port(-1)}");
+
+    // 4. Reclaimable `pool` with List<T> (.push, .pop, [a..b]), Map<K, V> iteration & inline lambdas
+    pool mem {
+        var nums = mem.list(i32, 8);
+        for (i in 1..=5) {
+            nums.push(i * 10);
+        }
+        let dropped = nums.pop();
+        let slice_sum = fold_slice(nums[0..nums.len], 0, fn(acc: i32, x: i32): i32 => acc + x);
+
+        var hits = mem.map(string, i32, 8);
+        hits.set("/health", 3);
+        hits.set("/ingest", 12);
+        var total_hits = 0;
+        for (let route, count of hits) {
+            if (route.starts_with("/")) {
+                total_hits += count;
+            }
+        }
+
+        let report = json {
+            service: svc.name,
+            dropped,
+            slice_sum,
+            total_hits
+        };
+        println(report);
+    }
+}
