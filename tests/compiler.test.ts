@@ -1738,3 +1738,249 @@ describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
     }
   }, 20_000);
 });
+
+describe("Tide v2.0 — Language Ergonomics", () => {
+  const RUNTIME_DIR = path.resolve(import.meta.dir, "..", "runtime");
+
+  function runDifferential(name: string, src: string, expectedStdout: string) {
+    const { ast, odin } = compileTide(src);
+    const interp = interpretProgram(ast);
+    expect(interp.stdout).toBe(expectedStdout);
+
+    if (ODIN_BIN) {
+      const outOdin = `/tmp/tide_v2_${name}.odin`;
+      const outBin = `/tmp/tide_v2_${name}_bin`;
+      fs.writeFileSync(outOdin, odin, "utf8");
+      execSync(
+        `"${ODIN_BIN}" build "${outOdin}" -file -collection:tide="${RUNTIME_DIR}" -out:"${outBin}"`,
+        { stdio: "pipe" }
+      );
+      const odinOut = execSync(`"${outBin}"`, { encoding: "utf8" });
+      expect(odinOut).toBe(expectedStdout);
+    }
+  }
+
+  test("raw backtick strings, nested quotes in interpolation, and string + concatenation", () => {
+    const src = `
+      function wrap(s: string): string {
+        return "[" + s + "]";
+      }
+      function main(): void {
+        let raw = \`{"hello": "world", "escaped": \\n}\`;
+        let multi = \`line1
+line2\`;
+        let interp = "id=\${wrap("abc")} ok";
+        let joined = "a" + "-" + "b";
+        println(raw);
+        println(multi);
+        println(interp);
+        println(joined);
+      }
+    `;
+    runDifferential(
+      "strings",
+      src,
+      `{"hello": "world", "escaped": \\n}\nline1\nline2\nid=[abc] ok\na-b\n`
+    );
+  }, 20_000);
+
+  test("? error propagation and inferred Ok/Err constructors", () => {
+    const src = `
+      union Result<T, E> {
+        Ok: T;
+        Err: E;
+      }
+
+      function parse_pos(n: i32): Result<i32, string> {
+        if (n <= 0) {
+          return Err("must be positive");
+        }
+        return Ok(n * 2);
+      }
+
+      function compute(a: i32, b: i32): Result<i32, string> {
+        let x = parse_pos(a)?;
+        let y = parse_pos(b)?;
+        return Ok(x + y);
+      }
+
+      function main(): void {
+        match (compute(3, 4)) {
+          case Ok(v) { println("ok=\${v}"); }
+          case Err(e) { println("err=\${e}"); }
+        }
+        match (compute(3, -1)) {
+          case Ok(v) { println("ok=\${v}"); }
+          case Err(e) { println("err=\${e}"); }
+        }
+      }
+    `;
+    runDifferential("try_result", src, `ok=14\nerr=must be positive\n`);
+  }, 20_000);
+
+  test("first-class Json dot/index/coalesce access and built-in string methods", () => {
+    const src = `
+      function main(): void {
+        let raw = \`{"user":{"slug":"  My-App  ","age":29,"active":true},"items":[{"name":"alpha"},{"name":"beta"}]}\`;
+        let doc = json_from(raw);
+        let slug = doc.user.slug.trim().lower();
+        let age = doc.user.age ?? 0;
+        let missing_s = doc.user.missing ?? "anon";
+        let missing_i = doc.user.missing_age ?? 42;
+        let active = doc.user.active ?? false;
+        let first = doc.items[0].name ?? "none";
+        let count = doc.items.len;
+        let has_user = doc.has("user");
+        let valid = doc.is_valid();
+
+        let s = "  Hello, Tide!  ";
+        let t = s.trim();
+        let up = t.upper();
+        let has_tide = t.contains("Tide");
+        let starts = t.starts_with("Hello");
+        let ends = t.ends_with("!");
+        let idx = t.index_of("Tide");
+        let sub = t.slice(7, 11);
+        let num = "123".parse_i64(-1);
+        let bad = "nope".parse_i64(-1);
+
+        println("\${slug}|\${age}|\${missing_s}|\${missing_i}|\${active}|\${first}|\${count}|\${has_user}|\${valid}");
+        println("\${up}|\${has_tide}|\${starts}|\${ends}|\${idx}|\${sub}|\${num}|\${bad}");
+      }
+    `;
+    runDifferential(
+      "json_and_strings",
+      src,
+      `my-app|29|anon|42|true|alpha|2|true|true\nHELLO, TIDE!|true|true|true|7|Tide|123|-1\n`
+    );
+  }, 20_000);
+
+  test("impl Struct methods, auto-reborrowing, and INV-2/INV-3 preservation", () => {
+    const src = `
+      struct Counter {
+        value: i32 = 10;
+      }
+
+      impl Counter {
+        function add(&mut self, delta: i32): void {
+          self.value += delta;
+        }
+        function get(&self): i32 {
+          return self.value;
+        }
+        function bump_twice(&mut self): void {
+          // Auto-reborrow &mut self into another &mut Counter call
+          helper_inc(self, 3);
+          self.add(2);
+        }
+      }
+
+      function helper_inc(c: &mut Counter, d: i32): void {
+        c.value += d;
+      }
+
+      function main(): void {
+        var c = Counter {};
+        c.bump_twice();
+        println(c.get());
+      }
+    `;
+    runDifferential("impl_reborrow", src, `15\n`);
+
+    // INV-2: calling &mut self method on immutable let binding must be rejected
+    expectInvariant(
+      `
+      struct Counter { value: i32 = 0; }
+      impl Counter {
+        function inc(&mut self): void { self.value += 1; }
+      }
+      function main(): void {
+        let c = Counter {};
+        c.inc();
+      }
+      `,
+      "INV-2"
+    );
+
+    // INV-2: auto-reborrowing &T into &mut T must be rejected
+    expectInvariant(
+      `
+      struct Counter { value: i32 = 0; }
+      function mut_it(c: &mut Counter): void { c.value += 1; }
+      function bad(c: &Counter): void { mut_it(c); }
+      function main(): void {
+        let c = Counter {};
+        bad(&c);
+      }
+      `,
+      "INV-2"
+    );
+  }, 20_000);
+
+  test("struct defaults, json_parse<T> defaults, shorthand {}, _ discard, and value match", () => {
+    const src = `
+      struct Config {
+        host: string = "127.0.0.1";
+        port: i32 = 8080;
+        debug: bool = false;
+      }
+
+      function side_effect(): i32 {
+        return 99;
+      }
+
+      function label(code: string): string {
+        match (code) {
+          case "ok" { return "green"; }
+          case "warn" { return "yellow"; }
+          default { return "red"; }
+        }
+      }
+
+      function main(): void {
+        _ = side_effect();
+        let port = 9090;
+        let c1 = Config { port };
+        let c2 = json_parse<Config>(\`{"host":"0.0.0.0"}\`);
+        let host = c2.host;
+        let j = json { host, port };
+        println("\${c1.host}:\${c1.port}:\${c1.debug}");
+        println("\${c2.host}:\${c2.port}:\${c2.debug}");
+        println(j);
+        println("\${label("ok")},\${label("warn")},\${label("err")}");
+      }
+    `;
+    runDifferential(
+      "defaults_shorthand_match",
+      src,
+      `127.0.0.1:9090:false\n0.0.0.0:8080:false\n{"host":"0.0.0.0","port":9090}\ngreen,yellow,red\n`
+    );
+  }, 20_000);
+
+  test("@embed compiles file contents into string literal", () => {
+    const tmpDir = "/tmp/tide_embed_test";
+    fs.mkdirSync(tmpDir, { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, "greeting.txt"), "Hello from @embed!", "utf8");
+    const mainFile = path.join(tmpDir, "main.tide");
+    fs.writeFileSync(
+      mainFile,
+      `function main(): void {\n  let msg = @embed("greeting.txt");\n  println(msg);\n}\n`,
+      "utf8"
+    );
+    const { ast, odin } = compileTideFile(mainFile);
+    const interp = interpretProgram(ast);
+    expect(interp.stdout).toBe("Hello from @embed!\n");
+
+    if (ODIN_BIN) {
+      const outOdin = path.join(tmpDir, "main.odin");
+      const outBin = path.join(tmpDir, "main_bin");
+      fs.writeFileSync(outOdin, odin, "utf8");
+      execSync(
+        `"${ODIN_BIN}" build "${outOdin}" -file -collection:tide="${RUNTIME_DIR}" -out:"${outBin}"`,
+        { stdio: "pipe" }
+      );
+      const odinOut = execSync(`"${outBin}"`, { encoding: "utf8" });
+      expect(odinOut).toBe("Hello from @embed!\n");
+    }
+  }, 20_000);
+});

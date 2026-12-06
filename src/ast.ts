@@ -22,7 +22,7 @@ export type FloatType = "f32" | "f64";
 
 export type NumericType = IntType | FloatType;
 
-export type PrimitiveType = NumericType | "bool" | "string";
+export type PrimitiveType = NumericType | "bool" | "string" | "Json";
 
 export const INT_TYPES = new Set<string>([
   "int",
@@ -43,6 +43,7 @@ export const PRIMITIVE_TYPES = new Set<string>([
   ...FLOAT_TYPES,
   "bool",
   "string",
+  "Json",
 ]);
 
 export type ArraySize = number | string; // literal int or const identifier
@@ -96,6 +97,7 @@ export interface ConstDecl {
 export interface FieldDecl {
   name: string;
   type: TideType; // Verifier enforces INV-1 (rejects slices in struct fields)
+  defaultValue?: Expr;
   span?: Span;
 }
 
@@ -306,6 +308,11 @@ export type Stmt =
       span?: Span;
     }
   | {
+      kind: "discard";
+      expr: Expr;
+      span?: Span;
+    }
+  | {
       kind: "expr";
       expr: Expr;
       span?: Span;
@@ -383,6 +390,22 @@ export type Expr =
       kind: "json_parse";
       targetType: ValueType;
       source: Expr;
+      span?: Span;
+    }
+  | {
+      kind: "try";
+      expr: Expr;
+      span?: Span;
+    }
+  | {
+      kind: "coalesce";
+      left: Expr;
+      right: Expr;
+      span?: Span;
+    }
+  | {
+      kind: "embed";
+      path: string;
       span?: Span;
     };
 

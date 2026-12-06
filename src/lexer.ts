@@ -35,11 +35,13 @@ export type TokenKind =
   | "kw_test"
   | "kw_isolate"
   | "kw_parallel"
+  | "kw_impl"
   | "ident"
   | "int"
   | "float"
   | "char"
   | "string"
+  | "raw_string"
   | "lbrace"
   | "rbrace"
   | "lparen"
@@ -82,6 +84,9 @@ export type TokenKind =
   | "star"
   | "slash"
   | "percent"
+  | "question"
+  | "question_question"
+  | "at"
   | "eof";
 
 export interface Token {
@@ -131,6 +136,7 @@ const KEYWORDS: Record<string, TokenKind> = {
   test: "kw_test",
   isolate: "kw_isolate",
   parallel: "kw_parallel",
+  impl: "kw_impl",
 };
 
 export function tokenize(source: string): Token[] {
@@ -214,7 +220,27 @@ export function tokenize(source: string): Token[] {
       continue;
     }
 
-    // String literals "..."
+    // Raw / multiline backtick strings `...` (no escape processing, no interpolation)
+    if (ch === "`") {
+      advance(); // consume opening `
+      let value = "";
+      let closed = false;
+      while (i < source.length) {
+        const c = advance();
+        if (c === "`") {
+          closed = true;
+          break;
+        }
+        value += c;
+      }
+      if (!closed) {
+        throw new LexError(span, "Unterminated raw string literal");
+      }
+      tokens.push({ kind: "raw_string", lexeme: value, span });
+      continue;
+    }
+
+    // String literals "..." (supports nested quotes & braces inside ${...})
     if (ch === '"') {
       advance(); // consume opening "
       let value = "";
@@ -227,6 +253,41 @@ export function tokenize(source: string): Token[] {
         }
         if (c === "\n") {
           throw new LexError(span, "Unterminated string literal");
+        }
+        if (c === "$" && peek() === "{") {
+          value += "${";
+          advance(); // consume '{'
+          let depth = 1;
+          while (i < source.length && depth > 0) {
+            const ic = advance();
+            value += ic;
+            if (ic === '"') {
+              // Nested string literal inside ${...}
+              while (i < source.length) {
+                const sc = advance();
+                value += sc;
+                if (sc === "\\" && i < source.length) {
+                  value += advance();
+                } else if (sc === '"') {
+                  break;
+                }
+              }
+            } else if (ic === "`") {
+              while (i < source.length) {
+                const sc = advance();
+                value += sc;
+                if (sc === "`") break;
+              }
+            } else if (ic === "{") {
+              depth++;
+            } else if (ic === "}") {
+              depth--;
+            }
+          }
+          if (depth !== 0) {
+            throw new LexError(span, "Unterminated '${...}' in string interpolation");
+          }
+          continue;
         }
         if (c === "\\") {
           if (i >= source.length) throw new LexError(span, "Unterminated escape sequence");
@@ -344,6 +405,7 @@ export function tokenize(source: string): Token[] {
       "&=": "amp_eq",
       "|=": "pipe_eq",
       "^=": "caret_eq",
+      "??": "question_question",
     };
     const twoKind = twoCharMap[two];
     if (twoKind) {
@@ -378,6 +440,8 @@ export function tokenize(source: string): Token[] {
       "*": "star",
       "/": "slash",
       "%": "percent",
+      "?": "question",
+      "@": "at",
     };
     const oneKind = oneCharMap[ch];
     if (oneKind) {

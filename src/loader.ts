@@ -21,6 +21,85 @@ const STD_DIR = path.resolve(import.meta.dir, "../std");
 // Content-addressed parsed AST cache (skips re-lexing & re-parsing unchanged files)
 const PARSED_AST_CACHE = new Map<string, Program>();
 
+function resolveEmbedsExpr(expr: Expr, baseDir: string): Expr {
+  switch (expr.kind) {
+    case "embed": {
+      const target = path.resolve(baseDir, expr.path);
+      if (!fs.existsSync(target)) {
+        throw new LoadError(`@embed file not found: '${expr.path}' (resolved: '${target}')`);
+      }
+      return { kind: "string", value: fs.readFileSync(target, "utf8"), span: expr.span };
+    }
+    case "interp":
+      return { ...expr, parts: expr.parts.map((p) => (typeof p === "string" ? p : resolveEmbedsExpr(p, baseDir))) };
+    case "unary":
+      return { ...expr, operand: resolveEmbedsExpr(expr.operand, baseDir) };
+    case "binary":
+      return { ...expr, left: resolveEmbedsExpr(expr.left, baseDir), right: resolveEmbedsExpr(expr.right, baseDir) };
+    case "coalesce":
+      return { ...expr, left: resolveEmbedsExpr(expr.left, baseDir), right: resolveEmbedsExpr(expr.right, baseDir) };
+    case "try":
+      return { ...expr, expr: resolveEmbedsExpr(expr.expr, baseDir) };
+    case "cast":
+      return { ...expr, expr: resolveEmbedsExpr(expr.expr, baseDir) };
+    case "field":
+      return { ...expr, target: resolveEmbedsExpr(expr.target, baseDir) };
+    case "index":
+      return { ...expr, target: resolveEmbedsExpr(expr.target, baseDir), index: resolveEmbedsExpr(expr.index, baseDir) };
+    case "slice_view":
+      return { ...expr, target: resolveEmbedsExpr(expr.target, baseDir), start: resolveEmbedsExpr(expr.start, baseDir), end: resolveEmbedsExpr(expr.end, baseDir) };
+    case "call":
+      return { ...expr, args: expr.args.map((a) => resolveEmbedsExpr(a, baseDir)) };
+    case "member_call":
+      return { ...expr, target: resolveEmbedsExpr(expr.target, baseDir), args: expr.args.map((a) => resolveEmbedsExpr(a, baseDir)) };
+    case "array_lit":
+      return { ...expr, elements: expr.elements.map((e) => resolveEmbedsExpr(e, baseDir)) };
+    case "alloc":
+      return { ...expr, count: resolveEmbedsExpr(expr.count, baseDir) };
+    case "struct_init":
+      return { ...expr, fields: expr.fields.map((f) => ({ name: f.name, value: resolveEmbedsExpr(f.value, baseDir) })) };
+    case "json_obj":
+      return { ...expr, fields: expr.fields.map((f) => ({ name: f.name, value: resolveEmbedsExpr(f.value, baseDir) })) };
+    case "json_encode":
+      return { ...expr, value: resolveEmbedsExpr(expr.value, baseDir) };
+    case "json_parse":
+      return { ...expr, source: resolveEmbedsExpr(expr.source, baseDir) };
+    default:
+      return expr;
+  }
+}
+
+function resolveEmbedsStmt(stmt: Stmt, baseDir: string): Stmt {
+  switch (stmt.kind) {
+    case "var": return { ...stmt, init: resolveEmbedsExpr(stmt.init, baseDir) };
+    case "assign": return { ...stmt, value: resolveEmbedsExpr(stmt.value, baseDir) };
+    case "if": return { ...stmt, cond: resolveEmbedsExpr(stmt.cond, baseDir), thenBranch: stmt.thenBranch.map((s) => resolveEmbedsStmt(s, baseDir)), elseBranch: stmt.elseBranch?.map((s) => resolveEmbedsStmt(s, baseDir)) };
+    case "while": return { ...stmt, cond: resolveEmbedsExpr(stmt.cond, baseDir), body: stmt.body.map((s) => resolveEmbedsStmt(s, baseDir)) };
+    case "for": return { ...stmt, init: resolveEmbedsStmt(stmt.init, baseDir) as Extract<Stmt, { kind: "var" }>, cond: resolveEmbedsExpr(stmt.cond, baseDir), step: resolveEmbedsStmt(stmt.step, baseDir) as Extract<Stmt, { kind: "assign" }>, body: stmt.body.map((s) => resolveEmbedsStmt(s, baseDir)) };
+    case "for_of": return { ...stmt, iterable: resolveEmbedsExpr(stmt.iterable, baseDir), body: stmt.body.map((s) => resolveEmbedsStmt(s, baseDir)) };
+    case "match": return { ...stmt, subject: resolveEmbedsExpr(stmt.subject, baseDir), arms: stmt.arms.map((a) => ({ ...a, body: a.body.map((s) => resolveEmbedsStmt(s, baseDir)) })) };
+    case "arena": return { ...stmt, body: stmt.body.map((s) => resolveEmbedsStmt(s, baseDir)) };
+    case "defer": return { ...stmt, body: stmt.body.map((s) => resolveEmbedsStmt(s, baseDir)) };
+    case "return": return { ...stmt, value: stmt.value ? resolveEmbedsExpr(stmt.value, baseDir) : undefined };
+    case "discard": return { ...stmt, expr: resolveEmbedsExpr(stmt.expr, baseDir) };
+    case "expr": return { ...stmt, expr: resolveEmbedsExpr(stmt.expr, baseDir) };
+    default: return stmt;
+  }
+}
+
+function resolveEmbedsInProgram(prog: Program, baseDir: string): Program {
+  return {
+    ...prog,
+    consts: prog.consts?.map((c) => ({ ...c, value: resolveEmbedsExpr(c.value, baseDir) })),
+    structs: prog.structs.map((s) => ({
+      ...s,
+      fields: s.fields.map((f) => (f.defaultValue ? { ...f, defaultValue: resolveEmbedsExpr(f.defaultValue, baseDir) } : f)),
+    })),
+    functions: prog.functions.map((f) => ({ ...f, body: f.body.map((s) => resolveEmbedsStmt(s, baseDir)) })),
+    tests: prog.tests?.map((t) => ({ ...t, body: t.body.map((s) => resolveEmbedsStmt(s, baseDir)) })),
+  };
+}
+
 function parseCached(source: string): Program {
   const hash = crypto.createHash("sha256").update(source).digest("hex");
   const hit = PARSED_AST_CACHE.get(hash);
@@ -92,7 +171,7 @@ export function loadProgramFromFile(entryPath: string): Program {
 
     visiting.add(resolved);
     const source = fs.readFileSync(resolved, "utf8");
-    const prog = parseCached(source);
+    const prog = resolveEmbedsInProgram(parseCached(source), path.dirname(resolved));
     const dir = path.dirname(resolved);
 
     // Compile-time per-package capability sandbox (pure by default!)

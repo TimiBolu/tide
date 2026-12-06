@@ -26,6 +26,11 @@ export interface FnVal {
   name: string;
 }
 
+export interface JsonVal {
+  __kind: "json";
+  raw: string;
+}
+
 export type RuntimeVal =
   | number
   | boolean
@@ -36,7 +41,8 @@ export type RuntimeVal =
   | UnionVal
   | ArrayVal
   | SliceVal
-  | FnVal;
+  | FnVal
+  | JsonVal;
 
 export interface StructVal {
   __kind: "struct";
@@ -256,6 +262,8 @@ export function interpretProgram(
         return { ...v };
       case "fn":
         return { ...v };
+      case "json":
+        return { ...v };
     }
   }
 
@@ -265,6 +273,9 @@ export function interpretProgram(
     switch (v.__kind) {
       case "enum":
         return v.variant;
+      case "json": {
+        try { return JSON.parse(v.raw); } catch { return v.raw; }
+      }
       case "struct": {
         const inner = Object.entries(v.fields)
           .map(([k, fv]) => `${k} = ${formatRuntimeVal(fv)}`)
@@ -286,6 +297,8 @@ export function interpretProgram(
       }
       case "fn":
         return `<fn ${v.name}>`;
+      case "json":
+        return v.raw;
     }
   }
 
@@ -313,6 +326,9 @@ export function interpretProgram(
       }
       case "enum":
         return v.variant;
+      case "json": {
+        try { return JSON.parse(v.raw); } catch { return v.raw; }
+      }
       case "union":
         return v.payload !== undefined ? runtimeValToPlain(v.payload) : v.variant;
       case "fn":
@@ -628,6 +644,10 @@ export function interpretProgram(
         throw new ReturnSignal(val);
       }
 
+      case "discard":
+        evalExpr(stmt.expr, env);
+        break;
+
       case "expr":
         evalExpr(stmt.expr, env);
         break;
@@ -800,6 +820,9 @@ export function interpretProgram(
               : l === r;
           return expr.op === "==" ? eq : !eq;
         }
+        if (expr.op === "+" && typeof l === "string" && typeof r === "string") {
+          return l + r;
+        }
         const a = l as number;
         const b = r as number;
         switch (expr.op) {
@@ -825,8 +848,15 @@ export function interpretProgram(
       }
 
       case "cast": {
-        const v = evalExpr(expr.expr, env) as number;
+        const rawV = evalExpr(expr.expr, env);
         const target = resolveValueType(expr.targetType);
+        if (target.kind === "prim" && target.name === "Json") {
+          return { __kind: "json", raw: typeof rawV === "string" ? rawV : (rawV as any)?.raw ?? "" };
+        }
+        if (target.kind === "prim" && target.name === "string") {
+          return typeof rawV === "string" ? rawV : (rawV as any)?.raw ?? "";
+        }
+        const v = rawV as number;
         if (isIntType(target)) {
           const truncated = Math.trunc(v);
           if (target.kind === "prim" && target.name === "u8") return truncated & 0xff;
@@ -847,6 +877,19 @@ export function interpretProgram(
           }
         }
         const target = evalExpr(expr.target, env);
+        if (target && typeof target === "object" && (target as any).__kind === "json") {
+          const raw = (target as any).raw as string;
+          try {
+            const parsed = JSON.parse(raw);
+            if (expr.field === "len") {
+              return Array.isArray(parsed) ? parsed.length : 0;
+            }
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && expr.field in parsed) {
+              return { __kind: "json", raw: JSON.stringify(parsed[expr.field]) };
+            }
+          } catch {}
+          return expr.field === "len" ? 0 : { __kind: "json", raw: "" };
+        }
         if (expr.field === "len") {
           if (typeof target === "string") return target.length;
           if (target && typeof target === "object") {
@@ -870,12 +913,68 @@ export function interpretProgram(
             payload,
           };
         }
+        const target = evalExpr(expr.target, env);
+        const m = expr.member;
+        const evalArgs = () => expr.args.map((a) => evalExpr(a, env));
+        if (target && typeof target === "object" && (target as any).__kind === "json") {
+          const raw = (target as any).raw as string;
+          const asStr = (): string => {
+            const t = raw.trim();
+            if (!t || t === "null") return "";
+            if (t.startsWith('"')) { try { return String(JSON.parse(t)); } catch { return ""; } }
+            return t;
+          };
+          if (m === "str") return asStr();
+          if (m === "raw") return raw;
+          if (m === "i64") { try { const v = JSON.parse(raw); return typeof v === "number" ? Math.trunc(v) : 0; } catch { return 0; } }
+          if (m === "bool") return raw.trim() === "true";
+          if (m === "is_valid") { try { JSON.parse(raw); return true; } catch { return false; } }
+          if (m === "has") { const k = evalArgs()[0] as string; try { const v = JSON.parse(raw); return Boolean(v && typeof v === "object" && k in v); } catch { return false; } }
+          if (m === "trim") return asStr().trim();
+          if (m === "lower") return asStr().toLowerCase();
+          if (m === "upper") return asStr().toUpperCase();
+          if (m === "contains") return asStr().includes(evalArgs()[0] as string);
+          if (m === "starts_with") return asStr().startsWith(evalArgs()[0] as string);
+          if (m === "ends_with") return asStr().endsWith(evalArgs()[0] as string);
+        }
+        if (typeof target === "string") {
+          if (m === "trim") return target.trim();
+          if (m === "lower") return target.toLowerCase();
+          if (m === "upper") return target.toUpperCase();
+          if (m === "contains") return target.includes(evalArgs()[0] as string);
+          if (m === "starts_with") return target.startsWith(evalArgs()[0] as string);
+          if (m === "ends_with") return target.endsWith(evalArgs()[0] as string);
+          if (m === "index_of") return target.indexOf(evalArgs()[0] as string);
+          if (m === "slice") { const [s, e] = evalArgs() as [number, number]; return target.slice(Math.max(0, s), e); }
+          if (m === "parse_i64") { const fb = evalArgs()[0] as number; const n = Number.parseInt(target.trim(), 10); return Number.isNaN(n) ? fb : n; }
+        }
+        if (target && typeof target === "object" && (target as any).__kind === "struct") {
+          const sName = (target as StructVal).name;
+          const mangled = `${sName}__${m}`;
+          const mFn = funcs.get(mangled);
+          if (mFn) {
+            const selfArg: Expr =
+              mFn.params[0]?.type.kind === "ref" && expr.target.kind === "var"
+                ? { kind: "borrow", mut: mFn.params[0].type.mut, target: { kind: "var", name: expr.target.name } }
+                : expr.target;
+            return evalExpr({ kind: "call", func: mangled, args: [selfArg, ...expr.args], span: expr.span }, env);
+          }
+        }
         throw new RuntimeError(`Unsupported member call '.${expr.member}'`);
       }
 
       case "index": {
         const target = evalExpr(expr.target, env);
         const idx = evalExpr(expr.index, env) as number;
+        if (target && typeof target === "object" && (target as any).__kind === "json") {
+          try {
+            const parsed = JSON.parse((target as any).raw);
+            if (Array.isArray(parsed) && idx >= 0 && idx < parsed.length) {
+              return { __kind: "json", raw: JSON.stringify(parsed[idx]) };
+            }
+          } catch {}
+          return { __kind: "json", raw: "" };
+        }
         if (typeof target === "string") {
           if (idx < 0 || idx >= target.length) {
             throw new RuntimeError(`String index ${idx} out of bounds (len ${target.length})`);
@@ -947,6 +1046,14 @@ export function interpretProgram(
 
       case "struct_init": {
         const fields: Record<string, RuntimeVal> = {};
+        const sDecl = structs.get(expr.name);
+        if (sDecl) {
+          for (const df of sDecl.fields) {
+            if (df.defaultValue) {
+              fields[df.name] = cloneValue(evalExpr(df.defaultValue, env));
+            }
+          }
+        }
         for (const f of expr.fields) {
           fields[f.name] = cloneValue(evalExpr(f.value, env));
         }
@@ -972,15 +1079,80 @@ export function interpretProgram(
       case "json_parse": {
         const raw = evalExpr(expr.source, env) as string;
         const base = defaultValueFor(expr.targetType);
+        if (expr.targetType.kind === "named") {
+          const sDecl = structs.get(expr.targetType.name);
+          if (sDecl && base && typeof base === "object" && (base as any).__kind === "struct") {
+            for (const df of sDecl.fields) {
+              if (df.defaultValue) {
+                (base as StructVal).fields[df.name] = cloneValue(evalExpr(df.defaultValue, env));
+              }
+            }
+          }
+        }
         try {
           const parsed = JSON.parse(raw);
-          return hydrateFromJson(parsed, expr.targetType);
+          const hydrated = hydrateFromJson(parsed, expr.targetType);
+          if (
+            expr.targetType.kind === "named" &&
+            parsed &&
+            typeof parsed === "object" &&
+            !Array.isArray(parsed) &&
+            hydrated &&
+            typeof hydrated === "object" &&
+            (hydrated as any).__kind === "struct" &&
+            base &&
+            typeof base === "object" &&
+            (base as any).__kind === "struct"
+          ) {
+            const sDecl = structs.get(expr.targetType.name);
+            for (const df of sDecl?.fields ?? []) {
+              if (!(df.name in parsed) && df.defaultValue) {
+                (hydrated as StructVal).fields[df.name] = (base as StructVal).fields[df.name]!;
+              }
+            }
+          }
+          return hydrated;
         } catch {
           return base;
         }
       }
 
+      case "coalesce": {
+        const lv = evalExpr(expr.left, env) as any;
+        const rv = evalExpr(expr.right, env);
+        const raw = (lv?.raw ?? "") as string;
+        const trimmed = raw.trim();
+        if (typeof rv === "boolean") {
+          if (trimmed === "true") return true;
+          if (trimmed === "false") return false;
+          return rv;
+        }
+        if (typeof rv === "number") {
+          try { const p = JSON.parse(trimmed); if (typeof p === "number") return Math.trunc(p); } catch {}
+          return rv;
+        }
+        if (!trimmed || trimmed === "null") return rv;
+        if (trimmed.startsWith('"')) {
+          try { return String(JSON.parse(trimmed)); } catch { return rv; }
+        }
+        return trimmed;
+      }
+
+      case "try": {
+        const inner = evalExpr(expr.expr, env) as UnionVal;
+        if (inner.variant === "Ok" || inner.variant === "Some") {
+          return inner.payload;
+        }
+        throw { __tide_try_err: inner };
+      }
+
+      case "embed":
+        return "";
+
       case "call": {
+        if (expr.func === "json_from") {
+          return { __kind: "json", raw: evalExpr(expr.args[0]!, env) as string };
+        }
         if (expr.func === "spawn" && expr.args[0]?.kind === "var") {
           return spawnIsolateRuntime(expr.args[0].name);
         }
@@ -1102,8 +1274,13 @@ export function interpretProgram(
           const arg = expr.args[i]!;
           if (param.type.type.kind === "arena" && arg.kind === "borrow" && arg.target.kind === "var") {
             callEnv.defineArena(param.name, env.lookupArena(arg.target.name), false);
+          } else if (param.type.type.kind === "arena" && arg.kind === "var") {
+            callEnv.defineArena(param.name, env.lookupArena(arg.name), false);
           } else if (arg.kind === "borrow") {
             callEnv.defineCell(param.name, getLValueCell(arg.target, env));
+          } else if (param.type.kind === "ref" && arg.kind === "var") {
+            // Auto-reborrow: pass existing cell directly
+            callEnv.defineCell(param.name, env.lookupCell(arg.name));
           } else {
             callEnv.define(param.name, cloneValue(evalExpr(arg, env)));
           }
@@ -1114,6 +1291,12 @@ export function interpretProgram(
         } catch (sig) {
           if (sig instanceof ReturnSignal) {
             return sig.value;
+          }
+          if (sig && typeof sig === "object" && "__tide_try_err" in sig) {
+            const errUnion = (sig as { __tide_try_err: UnionVal }).__tide_try_err;
+            const retUnionName =
+              fn.returnType.kind === "named" ? fn.returnType.name : errUnion.name;
+            return { ...errUnion, name: retUnionName };
           }
           throw sig;
         } finally {

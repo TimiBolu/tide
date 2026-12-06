@@ -75,6 +75,7 @@ interface ProgramCtx {
   resolveType: (t: TideType) => TideType;
   resolveValueType: (t: ValueType) => ValueType;
   resolveReturnType: (t: ReturnType) => ReturnType;
+  currentReturnType: ReturnType;
 }
 
 interface VarEntry {
@@ -282,6 +283,7 @@ export function verifyProgram(rawProg: Program): void {
     resolveType,
     resolveValueType,
     resolveReturnType,
+    currentReturnType: { kind: "void" },
   };
 
   // Validate type alias targets (cycle check + known targets)
@@ -693,9 +695,16 @@ function verifyFunction(
   }
 
   // Function body lives at scopeDepth 1
+  const prevRet = ctx.currentReturnType;
+  ctx.currentReturnType = fn.returnType;
   env.pushScope();
-  const alwaysReturns = verifyBlock(fn.body, fn, env, ctx, errors);
-  env.popScope();
+  let alwaysReturns = false;
+  try {
+    alwaysReturns = verifyBlock(fn.body, fn, env, ctx, errors);
+  } finally {
+    env.popScope();
+    ctx.currentReturnType = prevRet;
+  }
 
   if (fn.returnType.kind !== "void" && !alwaysReturns) {
     errors.push(
@@ -1409,6 +1418,11 @@ function verifyStmt(
       return true;
     }
 
+    case "discard": {
+      inferExpr(stmt.expr, env, ctx);
+      return false;
+    }
+
     case "expr": {
       inferExpr(stmt.expr, env, ctx);
       return false;
@@ -1833,7 +1847,24 @@ function inferExpr(
       }
 
       switch (expr.op) {
-        case "+":
+        case "+": {
+          const bothStr =
+            left.type.kind === "prim" &&
+            left.type.name === "string" &&
+            right.type.kind === "prim" &&
+            right.type.name === "string";
+          if (bothStr) {
+            return { type: { kind: "prim", name: "string" }, provenanceDepth: 0, isRef: false };
+          }
+          if (!isNumericType(left.type) || !typesEqual(left.type, right.type)) {
+            throw new VerificationError(
+              "TYPE",
+              `Operator '+' requires matching numeric or string types, got '${formatType(left.type)}' and '${formatType(right.type)}'`,
+              expr.span
+            );
+          }
+          return { type: left.type, provenanceDepth: 0, isRef: false };
+        }
         case "-":
         case "*":
         case "/": {
@@ -1914,11 +1945,17 @@ function inferExpr(
       const resolvedSrc = ctx.resolveReturnType(srcInfo.type);
       const srcIsEnum = resolvedSrc.kind === "named" && ctx.enums.has(resolvedSrc.name);
       const dstIsEnum = resolvedTarget.kind === "named" && ctx.enums.has(resolvedTarget.name);
+      const strJsonCast =
+        resolvedSrc.kind === "prim" &&
+        resolvedTarget.kind === "prim" &&
+        ((resolvedSrc.name === "string" && resolvedTarget.name === "Json") ||
+          (resolvedSrc.name === "Json" && resolvedTarget.name === "string"));
       const valid =
         typesEqual(resolvedSrc, resolvedTarget, ctx.resolveSize) ||
         (isNumericType(resolvedSrc) && isNumericType(resolvedTarget)) ||
         (srcIsEnum && isIntType(resolvedTarget)) ||
-        (isIntType(resolvedSrc) && dstIsEnum);
+        (isIntType(resolvedSrc) && dstIsEnum) ||
+        strJsonCast;
 
       if (!valid) {
         throw new VerificationError(
@@ -1966,6 +2003,12 @@ function inferExpr(
       }
 
       const targetInfo = inferExpr(expr.target, env, ctx);
+      if (targetInfo.type.kind === "prim" && targetInfo.type.name === "Json") {
+        if (expr.field === "len") {
+          return { type: { kind: "prim", name: "i32" }, provenanceDepth: 0, isRef: false };
+        }
+        return { type: { kind: "prim", name: "Json" }, provenanceDepth: 0, isRef: false };
+      }
       if (
         (targetInfo.type.kind === "slice" ||
           targetInfo.type.kind === "array" ||
@@ -2043,9 +2086,137 @@ function inferExpr(
           };
         }
       }
+      // Built-in string & Json methods, plus `impl Struct` methods
+      const targetInfo = inferExpr(expr.target, env, ctx);
+      const isStr = targetInfo.type.kind === "prim" && targetInfo.type.name === "string";
+      const isJson = targetInfo.type.kind === "prim" && targetInfo.type.name === "Json";
+
+      if (isJson) {
+        const m = expr.member;
+        if (m === "str" || m === "raw" || m === "trim" || m === "lower" || m === "upper") {
+          if (expr.args.length !== 0) {
+            throw new VerificationError("TYPE", `Json.${m}() takes 0 arguments`, expr.span);
+          }
+          return { type: { kind: "prim", name: "string" }, provenanceDepth: 0, isRef: false };
+        }
+        if (m === "i64") {
+          if (expr.args.length !== 0) {
+            throw new VerificationError("TYPE", `Json.i64() takes 0 arguments`, expr.span);
+          }
+          return { type: { kind: "prim", name: "i64" }, provenanceDepth: 0, isRef: false };
+        }
+        if (m === "bool" || m === "is_valid") {
+          if (expr.args.length !== 0) {
+            throw new VerificationError("TYPE", `Json.${m}() takes 0 arguments`, expr.span);
+          }
+          return { type: { kind: "prim", name: "bool" }, provenanceDepth: 0, isRef: false };
+        }
+        if (m === "has" || m === "contains" || m === "starts_with" || m === "ends_with") {
+          if (expr.args.length !== 1) {
+            throw new VerificationError("TYPE", `Json.${m}(s) expects 1 string argument`, expr.span);
+          }
+          const a0 = inferExpr(expr.args[0]!, env, ctx, { kind: "prim", name: "string" });
+          if (!typesEqual(a0.type, { kind: "prim", name: "string" })) {
+            throw new VerificationError("TYPE", `Json.${m}() expects 'string', got '${formatType(a0.type)}'`, expr.span);
+          }
+          return { type: { kind: "prim", name: "bool" }, provenanceDepth: 0, isRef: false };
+        }
+      }
+
+      if (isStr) {
+        const m = expr.member;
+        if (m === "trim" || m === "lower" || m === "upper") {
+          if (expr.args.length !== 0) {
+            throw new VerificationError("TYPE", `string.${m}() takes 0 arguments`, expr.span);
+          }
+          return { type: { kind: "prim", name: "string" }, provenanceDepth: 0, isRef: false };
+        }
+        if (m === "contains" || m === "starts_with" || m === "ends_with") {
+          if (expr.args.length !== 1) {
+            throw new VerificationError("TYPE", `string.${m}(s) expects 1 string argument`, expr.span);
+          }
+          const a0 = inferExpr(expr.args[0]!, env, ctx, { kind: "prim", name: "string" });
+          if (!typesEqual(a0.type, { kind: "prim", name: "string" })) {
+            throw new VerificationError("TYPE", `string.${m}() expects 'string', got '${formatType(a0.type)}'`, expr.span);
+          }
+          return { type: { kind: "prim", name: "bool" }, provenanceDepth: 0, isRef: false };
+        }
+        if (m === "index_of") {
+          if (expr.args.length !== 1) {
+            throw new VerificationError("TYPE", `string.index_of(s) expects 1 string argument`, expr.span);
+          }
+          inferExpr(expr.args[0]!, env, ctx, { kind: "prim", name: "string" });
+          return { type: { kind: "prim", name: "i32" }, provenanceDepth: 0, isRef: false };
+        }
+        if (m === "slice") {
+          if (expr.args.length !== 2) {
+            throw new VerificationError("TYPE", `string.slice(start, end) expects 2 integer arguments`, expr.span);
+          }
+          inferExpr(expr.args[0]!, env, ctx, { kind: "prim", name: "i32" });
+          inferExpr(expr.args[1]!, env, ctx, { kind: "prim", name: "i32" });
+          return { type: { kind: "prim", name: "string" }, provenanceDepth: 0, isRef: false };
+        }
+        if (m === "parse_i64") {
+          if (expr.args.length !== 1) {
+            throw new VerificationError("TYPE", `string.parse_i64(fallback) expects 1 i64 argument`, expr.span);
+          }
+          inferExpr(expr.args[0]!, env, ctx, { kind: "prim", name: "i64" });
+          return { type: { kind: "prim", name: "i64" }, provenanceDepth: 0, isRef: false };
+        }
+      }
+
+      // User `impl StructName` method call: target.method(args...) -> StructName__method(self, args...)
+      if (targetInfo.type.kind === "named") {
+        const mangled = `${targetInfo.type.name}__${expr.member}`;
+        const mFn = ctx.funcs.get(mangled);
+        if (mFn) {
+          const hasSelf = mFn.params.length > 0 && mFn.params[0]!.name === "self";
+          const expectedArgCount = hasSelf ? mFn.params.length - 1 : mFn.params.length;
+          if (expr.args.length !== expectedArgCount) {
+            throw new VerificationError(
+              "TYPE",
+              `Method '${targetInfo.type.name}.${expr.member}' expects ${expectedArgCount} args, got ${expr.args.length}`,
+              expr.span
+            );
+          }
+          if (hasSelf && mFn.params[0]!.type.kind === "ref" && mFn.params[0]!.type.mut) {
+            // Ensure target root binding is mutable (INV-2)
+            if (expr.target.kind === "var") {
+              const ve = env.lookup(expr.target.name);
+              if (ve && !ve.mutable) {
+                throw new VerificationError(
+                  "INV-2",
+                  `Cannot call '&mut self' method '${expr.member}' on immutable binding '${expr.target.name}'`,
+                  expr.span
+                );
+              }
+            }
+          }
+          const offset = hasSelf ? 1 : 0;
+          for (let i = 0; i < expr.args.length; i++) {
+            const p = mFn.params[i + offset]!;
+            const a = expr.args[i]!;
+            if (p.type.kind === "value") {
+              const expectedT = ctx.resolveType(p.type.type);
+              const aInfo = inferExpr(a, env, ctx, expectedT);
+              if (!typesEqual(ctx.resolveReturnType(aInfo.type), expectedT, ctx.resolveSize)) {
+                throw new VerificationError(
+                  "TYPE",
+                  `Method '${expr.member}' arg '${p.name}' expects '${formatType(p.type.type)}', got '${formatType(aInfo.type)}'`,
+                  a.span
+                );
+              }
+            } else {
+              inferExpr(a, env, ctx);
+            }
+          }
+          return { type: ctx.resolveReturnType(mFn.returnType), provenanceDepth: 0, isRef: false };
+        }
+      }
+
       throw new VerificationError(
         "TYPE",
-        `Unknown member call '.${expr.member}(...)' (Tide has no methods; only union constructors)`,
+        `Unknown method '.${expr.member}(...)' on type '${formatType(targetInfo.type)}'`,
         expr.span
       );
     }
@@ -2053,7 +2224,8 @@ function inferExpr(
     case "index": {
       const targetInfo = inferExpr(expr.target, env, ctx);
       const isStr = targetInfo.type.kind === "prim" && targetInfo.type.name === "string";
-      if (targetInfo.type.kind !== "slice" && targetInfo.type.kind !== "array" && !isStr) {
+      const isJson = targetInfo.type.kind === "prim" && targetInfo.type.name === "Json";
+      if (targetInfo.type.kind !== "slice" && targetInfo.type.kind !== "array" && !isStr && !isJson) {
         throw new VerificationError(
           "TYPE",
           `Cannot index type '${formatType(targetInfo.type)}'`,
@@ -2070,6 +2242,9 @@ function inferExpr(
       }
       if (isStr) {
         return { type: { kind: "prim", name: "u8" }, provenanceDepth: 0, isRef: false };
+      }
+      if (isJson) {
+        return { type: { kind: "prim", name: "Json" }, provenanceDepth: 0, isRef: false };
       }
       return { type: (targetInfo.type as { elem: ValueType }).elem, provenanceDepth: 0, isRef: false };
     }
@@ -2187,7 +2362,7 @@ function inferExpr(
         provided.set(f.name, f.value);
       }
       for (const declField of s.fields) {
-        const valExpr = provided.get(declField.name);
+        const valExpr = provided.get(declField.name) ?? declField.defaultValue;
         if (!valExpr) {
           throw new VerificationError(
             "INV-5",
@@ -2272,7 +2447,95 @@ function inferExpr(
       };
     }
 
+    case "try": {
+      const innerInfo = inferExpr(expr.expr, env, ctx);
+      if (innerInfo.type.kind !== "named") {
+        throw new VerificationError(
+          "TYPE",
+          `Operator '?' requires a Result/Option union type, got '${formatType(innerInfo.type)}'`,
+          expr.span
+        );
+      }
+      const uDecl = ctx.unions.get(innerInfo.type.name);
+      const okVar = uDecl?.variants.find((v) => v.name === "Ok" || v.name === "Some");
+      const errVar = uDecl?.variants.find((v) => v.name === "Err" || v.name === "None");
+      if (!uDecl || !okVar || !errVar) {
+        throw new VerificationError(
+          "TYPE",
+          `Operator '?' requires a union with Ok/Err or Some/None variants, got '${innerInfo.type.name}'`,
+          expr.span
+        );
+      }
+      const fnRet = ctx.resolveReturnType(ctx.currentReturnType);
+      if (fnRet.kind !== "named" || !ctx.unions.has(fnRet.name)) {
+        throw new VerificationError(
+          "TYPE",
+          `Operator '?' can only be used inside a function returning a Result/Option union (current return type: '${formatType(ctx.currentReturnType)}')`,
+          expr.span
+        );
+      }
+      const retUnion = ctx.unions.get(fnRet.name)!;
+      const retErr = retUnion.variants.find((v) => v.name === errVar.name);
+      if (!retErr) {
+        throw new VerificationError(
+          "TYPE",
+          `Enclosing function return union '${fnRet.name}' has no '${errVar.name}' variant for '?' propagation`,
+          expr.span
+        );
+      }
+      if (errVar.payload && retErr.payload) {
+        const e1 = ctx.resolveType(errVar.payload);
+        const e2 = ctx.resolveType(retErr.payload);
+        if (!typesEqual(e1, e2, ctx.resolveSize)) {
+          throw new VerificationError(
+            "TYPE",
+            `Error type mismatch in '?': expression has '${formatType(e1)}' but function returns '${formatType(e2)}'`,
+            expr.span
+          );
+        }
+      }
+      const okType: ReturnType = okVar.payload ? ctx.resolveType(okVar.payload) : { kind: "void" };
+      return { type: okType, provenanceDepth: 0, isRef: false };
+    }
+
+    case "coalesce": {
+      const leftInfo = inferExpr(expr.left, env, ctx);
+      const rightInfo = inferExpr(expr.right, env, ctx);
+      if (leftInfo.type.kind === "prim" && leftInfo.type.name === "Json") {
+        if (
+          rightInfo.type.kind === "prim" &&
+          (rightInfo.type.name === "string" || rightInfo.type.name === "bool" || isIntType(rightInfo.type))
+        ) {
+          return { type: rightInfo.type, provenanceDepth: 0, isRef: false };
+        }
+        throw new VerificationError(
+          "TYPE",
+          `Operator '??' on Json expects a string, integer, or bool fallback, got '${formatType(rightInfo.type)}'`,
+          expr.span
+        );
+      }
+      throw new VerificationError(
+        "TYPE",
+        `Operator '??' requires a 'Json' left-hand side, got '${formatType(leftInfo.type)}'`,
+        expr.span
+      );
+    }
+
+    case "embed": {
+      return { type: { kind: "prim", name: "string" }, provenanceDepth: 0, isRef: false };
+    }
+
     case "call": {
+      if (expr.func === "json_from") {
+        if (expr.args.length !== 1) {
+          throw new VerificationError("TYPE", `'json_from' expects 1 string argument`, expr.span);
+        }
+        const a0 = inferExpr(expr.args[0]!, env, ctx, { kind: "prim", name: "string" });
+        if (!typesEqual(a0.type, { kind: "prim", name: "string" })) {
+          throw new VerificationError("TYPE", `'json_from' expects 'string', got '${formatType(a0.type)}'`, expr.span);
+        }
+        return { type: { kind: "prim", name: "Json" }, provenanceDepth: 0, isRef: false };
+      }
       // Built-in isolate primitives: spawn, send, after, self_handle, stop_isolates, run_isolates
       if (expr.func === "spawn") {
         if (expr.args.length !== 1 || expr.args[0]!.kind !== "var") {
@@ -2558,7 +2821,39 @@ function inferExpr(
             );
           }
         } else {
-          if (expectedParam.type.kind !== "value") {
+          if (expectedParam.type.kind === "ref") {
+            // Auto-reborrow: allow passing an existing `&T` / `&mut T` parameter directly
+            if (arg.kind === "var") {
+              const varEntry = env.lookup(arg.name);
+              if (varEntry && varEntry.paramType.kind === "ref") {
+                if (expectedParam.type.mut && !varEntry.mutable) {
+                  throw new VerificationError(
+                    "INV-2",
+                    `Cannot pass immutable reference '${arg.name}' as '&mut' to '${expectedParam.name}'`,
+                    arg.span
+                  );
+                }
+                const existing = activeBorrows.get(arg.name);
+                if (existing === "mut" || (existing === "shared" && expectedParam.type.mut)) {
+                  throw new VerificationError(
+                    "INV-3",
+                    `Aliasing violation: '${arg.name}' cannot be borrowed with '&mut' alongside another borrow in the same call`,
+                    arg.span
+                  );
+                }
+                activeBorrows.set(arg.name, expectedParam.type.mut ? "mut" : "shared");
+                const actualResolved = ctx.resolveType(varEntry.paramType.type);
+                const expectedResolved = ctx.resolveType(expectedParam.type.type);
+                if (!typesEqual(actualResolved, expectedResolved, ctx.resolveSize)) {
+                  throw new VerificationError(
+                    "TYPE",
+                    `Reference type mismatch for '${expectedParam.name}' of '${expr.func}': expected '${formatType(expectedParam.type.type)}', got '${formatType(varEntry.paramType.type)}'`,
+                    arg.span
+                  );
+                }
+                continue;
+              }
+            }
             throw new VerificationError(
               "TYPE",
               `Parameter '${expectedParam.name}' of '${expr.func}' expects reference '${formatParamType(expectedParam.type)}'`,

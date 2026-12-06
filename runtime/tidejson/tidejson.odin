@@ -198,3 +198,38 @@ array_push_raw :: proc(arr_json: string, item_json: string) -> string {
 	}
 	return fmt.tprintf("[%s,%s]", inner, item_json)
 }
+
+// Coerces a raw JSON value (e.g. from `doc.field`) to an unquoted string, or `fallback`.
+as_str :: proc(raw: string, fallback: string) -> string {
+	trimmed := strings.trim_space(raw)
+	if len(trimmed) == 0 || trimmed == "null" do return fallback
+	if trimmed[0] == '"' {
+		v, err := json.parse(transmute([]u8)trimmed, json.DEFAULT_SPECIFICATION, true, context.temp_allocator)
+		if err == .None {
+			if s, ok := v.(json.String); ok {
+				return s
+			}
+		}
+		return fallback
+	}
+	return trimmed
+}
+
+// Coerces a raw JSON value to i64, or `fallback`.
+as_i64 :: proc(raw: string, fallback: i64) -> i64 {
+	trimmed := strings.trim_space(raw)
+	if len(trimmed) == 0 || trimmed == "null" do return fallback
+	v, err := json.parse(transmute([]u8)trimmed, json.DEFAULT_SPECIFICATION, true, context.temp_allocator)
+	if err != .None do return fallback
+	if iv, ok := v.(json.Integer); ok do return i64(iv)
+	if fv, ok := v.(json.Float); ok do return i64(fv)
+	return fallback
+}
+
+// Coerces a raw JSON value to bool, or `fallback`.
+as_bool :: proc(raw: string, fallback: bool) -> bool {
+	trimmed := strings.trim_space(raw)
+	if trimmed == "true" do return true
+	if trimmed == "false" do return false
+	return fallback
+}

@@ -54,7 +54,81 @@ function mangleInstance(base: string, args: ValueType[]): string {
   return `${base}__${args.map(mangleValueType).join("__")}`;
 }
 
-export function monomorphizeProgram(prog: Program): Program {
+// Rewrite bare `Ok(v)` / `Err(e)` / `Some(v)` / `None()` calls inside functions
+// returning a union type (e.g. `Result<T, E>` or `Option<T>`) into explicit constructors.
+function desugarInferredConstructors(prog: Program): Program {
+  const unionVariants = new Map<string, Set<string>>();
+  for (const u of prog.unions ?? []) {
+    unionVariants.set(u.name, new Set(u.variants.map((v) => v.name)));
+  }
+
+  function rewriteExpr(expr: Expr, retType: ReturnType): Expr {
+    if (
+      retType.kind === "named" &&
+      unionVariants.has(retType.name) &&
+      expr.kind === "call" &&
+      (!expr.typeArgs || expr.typeArgs.length === 0) &&
+      unionVariants.get(retType.name)!.has(expr.func)
+    ) {
+      return {
+        kind: "member_call",
+        target: { kind: "var", name: retType.name, typeArgs: retType.typeArgs, span: expr.span },
+        member: expr.func,
+        args: expr.args.map((a) => rewriteExpr(a, retType)),
+        span: expr.span,
+      };
+    }
+    switch (expr.kind) {
+      case "interp": return { ...expr, parts: expr.parts.map((p) => (typeof p === "string" ? p : rewriteExpr(p, retType))) };
+      case "unary": return { ...expr, operand: rewriteExpr(expr.operand, retType) };
+      case "binary": return { ...expr, left: rewriteExpr(expr.left, retType), right: rewriteExpr(expr.right, retType) };
+      case "coalesce": return { ...expr, left: rewriteExpr(expr.left, retType), right: rewriteExpr(expr.right, retType) };
+      case "try": return { ...expr, expr: rewriteExpr(expr.expr, retType) };
+      case "cast": return { ...expr, expr: rewriteExpr(expr.expr, retType) };
+      case "field": return { ...expr, target: rewriteExpr(expr.target, retType) };
+      case "index": return { ...expr, target: rewriteExpr(expr.target, retType), index: rewriteExpr(expr.index, retType) };
+      case "slice_view": return { ...expr, target: rewriteExpr(expr.target, retType), start: rewriteExpr(expr.start, retType), end: rewriteExpr(expr.end, retType) };
+      case "call": return { ...expr, args: expr.args.map((a) => rewriteExpr(a, retType)) };
+      case "member_call": return { ...expr, target: rewriteExpr(expr.target, retType), args: expr.args.map((a) => rewriteExpr(a, retType)) };
+      case "array_lit": return { ...expr, elements: expr.elements.map((e) => rewriteExpr(e, retType)) };
+      case "alloc": return { ...expr, count: rewriteExpr(expr.count, retType) };
+      case "struct_init": return { ...expr, fields: expr.fields.map((f) => ({ name: f.name, value: rewriteExpr(f.value, retType) })) };
+      case "json_obj": return { ...expr, fields: expr.fields.map((f) => ({ name: f.name, value: rewriteExpr(f.value, retType) })) };
+      case "json_encode": return { ...expr, value: rewriteExpr(expr.value, retType) };
+      case "json_parse": return { ...expr, source: rewriteExpr(expr.source, retType) };
+      default: return expr;
+    }
+  }
+
+  function rewriteStmt(stmt: Stmt, retType: ReturnType): Stmt {
+    switch (stmt.kind) {
+      case "var": return { ...stmt, init: rewriteExpr(stmt.init, retType) };
+      case "assign": return { ...stmt, value: rewriteExpr(stmt.value, retType) };
+      case "if": return { ...stmt, cond: rewriteExpr(stmt.cond, retType), thenBranch: stmt.thenBranch.map((s) => rewriteStmt(s, retType)), elseBranch: stmt.elseBranch?.map((s) => rewriteStmt(s, retType)) };
+      case "while": return { ...stmt, cond: rewriteExpr(stmt.cond, retType), body: stmt.body.map((s) => rewriteStmt(s, retType)) };
+      case "for": return { ...stmt, init: rewriteStmt(stmt.init, retType) as Extract<Stmt, { kind: "var" }>, cond: rewriteExpr(stmt.cond, retType), step: rewriteStmt(stmt.step, retType) as Extract<Stmt, { kind: "assign" }>, body: stmt.body.map((s) => rewriteStmt(s, retType)) };
+      case "for_of": return { ...stmt, iterable: rewriteExpr(stmt.iterable, retType), body: stmt.body.map((s) => rewriteStmt(s, retType)) };
+      case "match": return { ...stmt, subject: rewriteExpr(stmt.subject, retType), arms: stmt.arms.map((a) => ({ ...a, body: a.body.map((s) => rewriteStmt(s, retType)) })) };
+      case "arena": return { ...stmt, body: stmt.body.map((s) => rewriteStmt(s, retType)) };
+      case "defer": return { ...stmt, body: stmt.body.map((s) => rewriteStmt(s, retType)) };
+      case "return": return { ...stmt, value: stmt.value ? rewriteExpr(stmt.value, retType) : undefined };
+      case "discard": return { ...stmt, expr: rewriteExpr(stmt.expr, retType) };
+      case "expr": return { ...stmt, expr: rewriteExpr(stmt.expr, retType) };
+      default: return stmt;
+    }
+  }
+
+  return {
+    ...prog,
+    functions: prog.functions.map((f) => ({
+      ...f,
+      body: f.body.map((s) => rewriteStmt(s, f.returnType)),
+    })),
+  };
+}
+
+export function monomorphizeProgram(rawProg: Program): Program {
+  const prog = desugarInferredConstructors(rawProg);
   const genericAliases = new Map<string, TypeAliasDecl>();
   const genericStructs = new Map<string, StructDecl>();
   const genericUnions = new Map<string, UnionDecl>();
@@ -352,6 +426,19 @@ export function monomorphizeProgram(prog: Program): Program {
         return { kind: "slice", elem: expr.elemType };
       case "json_parse":
         return expr.targetType;
+      case "try": {
+        const inner = inferConcreteType(expr.expr, varTypes);
+        if (inner?.kind === "named") {
+          const u = lookupUnion(inner.name);
+          const okV = u?.variants.find((v) => v.name === "Ok" || v.name === "Some");
+          if (okV?.payload) return okV.payload;
+        }
+        return undefined;
+      }
+      case "coalesce":
+        return inferConcreteType(expr.right, varTypes);
+      case "embed":
+        return { kind: "prim", name: "string" };
       case "array_lit": {
         const first = expr.elements[0] ? inferConcreteType(expr.elements[0], varTypes) : undefined;
         if (first && first.kind !== "slice" && first.kind !== "arena") {
@@ -621,6 +708,16 @@ export function monomorphizeProgram(prog: Program): Program {
           targetType: substValueType(expr.targetType, subst, expr.span),
           source: substExpr(expr.source, subst, varTypes),
         };
+      case "try":
+        return { ...expr, expr: substExpr(expr.expr, subst, varTypes) };
+      case "coalesce":
+        return {
+          ...expr,
+          left: substExpr(expr.left, subst, varTypes),
+          right: substExpr(expr.right, subst, varTypes),
+        };
+      case "embed":
+        return expr;
     }
   }
 
@@ -710,6 +807,8 @@ export function monomorphizeProgram(prog: Program): Program {
         return stmt;
       case "return":
         return { ...stmt, value: stmt.value ? substExpr(stmt.value, subst, varTypes) : undefined };
+      case "discard":
+        return { ...stmt, expr: substExpr(stmt.expr, subst, varTypes) };
       case "expr":
         return { ...stmt, expr: substExpr(stmt.expr, subst, varTypes) };
     }
