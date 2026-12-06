@@ -1,0 +1,6 @@
+// Tide Standard Library — Time & Clocks (backed by Odin `core:time`)
+
+extern "tide:tidetime" function unix_ms(): i64 as time_unix_ms;
+extern "tide:tidetime" function unix_sec(): i64 as time_unix_sec;
+extern "tide:tidetime" function now_rfc3339(): string as time_now_rfc3339;
+extern "tide:tidetime" function sleep_ms(ms: i32): void as time_sleep_ms;

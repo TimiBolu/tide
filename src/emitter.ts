@@ -784,7 +784,11 @@ function emitMatchStmt(
           if (variant?.payload) {
             ctx.varTypes.set(arm.binding, variant.payload);
           }
-          lines.push(`${indent}    ${arm.binding} := _m.value`);
+          if (arm.binding === "_") {
+            lines.push(`${indent}    _ = _m.value`);
+          } else {
+            lines.push(`${indent}    ${arm.binding} := _m.value`);
+          }
         }
         emitBlock(arm.body, ctx, indent + "    ", lines);
       }
@@ -857,7 +861,7 @@ function emitExpr(expr: Expr, ctx: EmitCtx, expected?: TideType): string {
       const fmtArgs: string[] = [];
       for (const p of expr.parts) {
         if (typeof p === "string") {
-          fmtStr += p.replaceAll("%", "%%");
+          fmtStr += p.replaceAll("%", "%%").replaceAll("{", "{{").replaceAll("}", "}}");
         } else {
           fmtStr += "%v";
           fmtArgs.push(emitExpr(p, ctx));

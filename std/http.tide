@@ -42,3 +42,6 @@ extern "tide:tidehttp" function res_json(req: i32, status: i32, body: string): v
 extern "tide:tidehttp" function res_text(req: i32, status: i32, body: string): void as res_text;
 extern "tide:tidehttp" function res_error(req: i32, status: i32, msg: string): void as res_error;
 extern "tide:tidehttp" function res_no_content(req: i32): void as res_no_content;
+extern "tide:tidehttp" function res_static_dir(req: i32, root_dir: string): bool as res_static_dir;
+extern "tide:tidehttp" function res_sse_subscribe(req: i32, topic: string): void as res_sse_subscribe;
+extern "tide:tidehttp" function sse_publish(topic: string, event: string, data: string): i32 as sse_publish;

@@ -1,0 +1,6 @@
+// Tide Standard Library — Cryptography & Auth Primitives (backed by Odin `core:crypto`)
+
+extern "tide:tidecrypto" function rand_hex(n_bytes: i32): string as crypto_rand_hex;
+extern "tide:tidecrypto" function sha256_hex(data: string): string as crypto_sha256_hex;
+extern "tide:tidecrypto" function hmac_sha256_hex(key: string, msg: string): string as crypto_hmac_sha256_hex;
+extern "tide:tidecrypto" function const_eq(a: string, b: string): bool as crypto_const_eq;

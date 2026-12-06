@@ -38,6 +38,7 @@ ConnPhase :: enum u8 {
 	Upstream_Send,
 	Upstream_Recv,
 	Client_Send,
+	Sse_Streaming,
 }
 
 @(private = "file")
@@ -49,7 +50,7 @@ g_tina_addr: [4]u8
 @(private = "file")
 g_tina_port: u16
 
-@(private = "file", thread_local)
+@(private, thread_local)
 g_active_conn: ^ConnIsolate
 
 @(private = "file", thread_local)
@@ -236,6 +237,9 @@ _conn_close_upstream :: #force_inline proc(self: ^ConnIsolate) {
 
 @(private = "file")
 _conn_close :: #force_inline proc(self: ^ConnIsolate) -> tina.Isolate_Transition {
+	if self.phase == .Sse_Streaming {
+		_sse_unregister(tina.ctx_self_handle())
+	}
 	_conn_close_upstream(self)
 	if self.fd != tina.FD_HANDLE_NONE {
 		if tina.ctx_submit_io(tina.IoOp_Close{fd = self.fd}) == .ok {
@@ -359,12 +363,35 @@ _conn_handler :: proc(self_raw: rawptr, message: ^tina.Message) -> tina.Isolate_
 
 		g_active_conn = self
 		g_fetch_pending = false
+		g_sse_pending = false
+		g_sse_topic = ""
 		if g_tina_handler != nil {
 			g_tina_handler(1)
 		}
 		pending := g_fetch_pending
+		sse_wanted := g_sse_pending
+		sse_topic := g_sse_topic
 		g_active_conn = nil
 		g_fetch_pending = false
+		g_sse_pending = false
+
+		if sse_wanted {
+			_ = _sse_register(tina.ctx_self_handle(), sse_topic)
+			self.phase = .Sse_Streaming
+			self.keep_alive = true
+			g_req.active = false
+			send_slot := tina.ctx_claim_send_slot()
+			hdr := fmt.bprintf(
+				send_slot,
+				"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\nX-Accel-Buffering: no\r\n\r\nevent: connected\ndata: {{\"topic\":%q}}\n\n",
+				sse_topic,
+			)
+			tina.ctx_register_timer(25_000 * 1_000_000, SSE_KEEPALIVE_TAG)
+			if tina.ctx_io_send_staged(self.fd, u32(len(hdr))) != .ok {
+				return _conn_close(self)
+			}
+			return tina.ISOLATE_TRANSITION_WAIT_IO
+		}
 
 		if pending {
 			up_fd, serr := tina.ctx_socket(.AF_INET, .STREAM, .TCP)
@@ -428,6 +455,12 @@ _conn_handler :: proc(self_raw: rawptr, message: ^tina.Message) -> tina.Isolate_
 		return tina.ISOLATE_TRANSITION_WAIT_IO
 
 	case tina.IO_TAG_SEND_COMPLETE:
+		if self.phase == .Sse_Streaming {
+			if message.io.result < 0 {
+				return _conn_close(self)
+			}
+			return tina.ISOLATE_TRANSITION_WAIT_MESSAGE
+		}
 		if self.phase == .Upstream_Send {
 			if message.io.result < 0 {
 				return _finish_upstream_callback(self, 502, "")
@@ -445,6 +478,30 @@ _conn_handler :: proc(self_raw: rawptr, message: ^tina.Message) -> tina.Isolate_
 		}
 		self.phase = .Client_Recv
 		if tina.ctx_submit_io(tina.IoOp_Recv{fd = self.fd, buffer_size_max = 4096}) != .ok {
+			return _conn_close(self)
+		}
+		return tina.ISOLATE_TRANSITION_WAIT_IO
+
+	case SSE_EVENT_TAG:
+		if self.phase != .Sse_Streaming {
+			return tina.ISOLATE_TRANSITION_WAIT_MESSAGE
+		}
+		ref := tina.payload_as(SseEventRef, message.user.payload[:])
+		send_slot := tina.ctx_claim_send_slot()
+		chunk := _sse_format_ring_entry(ref.ring_idx, send_slot)
+		if tina.ctx_io_send_staged(self.fd, u32(len(chunk))) != .ok {
+			return _conn_close(self)
+		}
+		return tina.ISOLATE_TRANSITION_WAIT_IO
+
+	case SSE_KEEPALIVE_TAG:
+		if self.phase != .Sse_Streaming {
+			return tina.ISOLATE_TRANSITION_WAIT_MESSAGE
+		}
+		tina.ctx_register_timer(25_000 * 1_000_000, SSE_KEEPALIVE_TAG)
+		send_slot := tina.ctx_claim_send_slot()
+		chunk := fmt.bprintf(send_slot, ": keepalive\n\n")
+		if tina.ctx_io_send_staged(self.fd, u32(len(chunk))) != .ok {
 			return _conn_close(self)
 		}
 		return tina.ISOLATE_TRANSITION_WAIT_IO

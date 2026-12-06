@@ -1,0 +1,26 @@
+// Tide Standard Library — Full HTTP/HTTPS Client (backed by system libcurl)
+// Supports TLS/HTTPS, DNS, custom headers (newline-separated), and timeouts.
+
+extern "tide:tideclient" function request(
+    method: string,
+    url: string,
+    body: string,
+    headers: string,
+    timeout_ms: i32
+): i32 as http_client_request;
+
+extern "tide:tideclient" function get(
+    url: string,
+    headers: string,
+    timeout_ms: i32
+): i32 as http_client_get;
+
+extern "tide:tideclient" function post(
+    url: string,
+    body: string,
+    headers: string,
+    timeout_ms: i32
+): i32 as http_client_post;
+
+extern "tide:tideclient" function last_body(): string as http_client_last_body;
+extern "tide:tideclient" function last_error(): string as http_client_last_error;

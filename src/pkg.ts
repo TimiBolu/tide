@@ -181,7 +181,7 @@ export function detectProgramCapabilities(prog: Program): {
     const norm = imp.path.replace(/\.tide$/, "");
     if (norm === "std/io") {
       found.push({ cap: "io", reason: `import "${imp.path}"` });
-    } else if (norm === "std/net" || norm === "std/http") {
+    } else if (norm === "std/net" || norm === "std/http" || norm === "std/http_client") {
       found.push({ cap: "net", reason: `import "${imp.path}"` });
     } else if (norm === "std/os") {
       found.push({ cap: "os", reason: `import "${imp.path}"` });
@@ -196,7 +196,8 @@ export function detectProgramCapabilities(prog: Program): {
     } else if (
       ex.odinPkg === "core:net" ||
       ex.odinPkg === "tide:tidenet" ||
-      ex.odinPkg === "tide:tidehttp"
+      ex.odinPkg === "tide:tidehttp" ||
+      ex.odinPkg === "tide:tideclient"
     ) {
       found.push({ cap: "net", reason: `extern "${ex.odinPkg}" function ${ex.name}` });
     } else if (ex.odinPkg === "core:os") {
