@@ -273,10 +273,11 @@ class Parser {
   private parseTypeAliasDecl(): TypeAliasDecl {
     const kw = this.expect("kw_type");
     const name = this.expect("ident", "Expected type alias name").lexeme;
+    const typeParams = this.parseTypeParams();
     this.expect("eq", "Expected '=' in type alias declaration");
     const target = this.parseTideType();
     this.expect("semi", "Expected ';' after type alias declaration");
-    return { name, target, span: kw.span };
+    return { name, typeParams, target, span: kw.span };
   }
 
   private parseConstDecl(): ConstDecl {

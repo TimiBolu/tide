@@ -33,7 +33,7 @@
       "patterns": [
         {
           "name": "keyword.control.tide",
-          "match": "\\b(if|else|while|for|match|case|default|break|continue|return|defer|arena)\\b"
+          "match": "\\b(if|else|while|for|parallel|task|match|case|default|break|continue|return|defer|arena)\\b"
         },
         {
           "name": "keyword.declaration.tide",

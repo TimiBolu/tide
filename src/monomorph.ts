@@ -11,15 +11,17 @@ import {
   type Stmt,
   type StructDecl,
   type TideType,
+  type TypeAliasDecl,
   type UnionDecl,
   type ValueType,
 } from "./ast";
 import { VerificationError } from "./verifier";
 
 // ============================================================================
-// Tide Generics — Compile-Time Monomorphization Pass
-// Expands generic structs, unions, and functions into concrete specializations
-// before static safety verification (INV-1..INV-5), Odin emission, and interp.
+// Tide Generics — Compile-Time Monomorphization + Call-Site Type Inference
+// Expands generic structs, unions, type aliases, and functions into concrete
+// specializations before static safety verification (INV-1..INV-5), Odin
+// emission, and interpretation.
 // ============================================================================
 
 function mangleValueType(t: ValueType): string {
@@ -53,14 +55,20 @@ function mangleInstance(base: string, args: ValueType[]): string {
 }
 
 export function monomorphizeProgram(prog: Program): Program {
+  const genericAliases = new Map<string, TypeAliasDecl>();
   const genericStructs = new Map<string, StructDecl>();
   const genericUnions = new Map<string, UnionDecl>();
   const genericFuncs = new Map<string, FuncDecl>();
 
+  const concreteAliases: TypeAliasDecl[] = [];
   const concreteStructs: StructDecl[] = [];
   const concreteUnions: UnionDecl[] = [];
   const concreteFuncs: FuncDecl[] = [];
 
+  for (const a of prog.typeAliases ?? []) {
+    if (a.typeParams && a.typeParams.length > 0) genericAliases.set(a.name, a);
+    else concreteAliases.push(a);
+  }
   for (const s of prog.structs) {
     if (s.typeParams && s.typeParams.length > 0) genericStructs.set(s.name, s);
     else concreteStructs.push(s);
@@ -75,7 +83,12 @@ export function monomorphizeProgram(prog: Program): Program {
   }
 
   // Fast path: no generic declarations in this program
-  if (genericStructs.size === 0 && genericUnions.size === 0 && genericFuncs.size === 0) {
+  if (
+    genericAliases.size === 0 &&
+    genericStructs.size === 0 &&
+    genericUnions.size === 0 &&
+    genericFuncs.size === 0
+  ) {
     return prog;
   }
 
@@ -85,6 +98,14 @@ export function monomorphizeProgram(prog: Program): Program {
   const funcOrder: string[] = [];
   const structOrder: string[] = [];
   const unionOrder: string[] = [];
+
+  // Tracks `MangledName -> { base, args }` for call-site type inference
+  const mangledOrigins = new Map<string, { base: string; args: ValueType[] }>();
+
+  const enumNames = new Set((prog.enums ?? []).map((e) => e.name));
+  const constTypes = new Map<string, TideType>();
+  const funcReturnTypes = new Map<string, ReturnType>();
+  for (const ex of prog.externs ?? []) funcReturnTypes.set(ex.name, ex.returnType);
 
   const emptySubst = new Map<string, ValueType>();
 
@@ -109,6 +130,20 @@ export function monomorphizeProgram(prog: Program): Program {
     return m;
   }
 
+  function expandGenericAlias(name: string, args: ValueType[], span?: Span): ValueType {
+    const decl = genericAliases.get(name)!;
+    const subst = buildSubst("type alias", name, decl.typeParams!, args, span);
+    const expanded = substTideType(decl.target, subst, span);
+    if (expanded.kind === "slice" || expanded.kind === "arena") {
+      throw new VerificationError(
+        "INV-1",
+        `Generic type alias '${name}' cannot expand to '${formatType(expanded)}'`,
+        span
+      );
+    }
+    return expanded;
+  }
+
   function instantiateStruct(name: string, args: ValueType[], span?: Span): string {
     const decl = genericStructs.get(name);
     if (!decl) {
@@ -117,8 +152,13 @@ export function monomorphizeProgram(prog: Program): Program {
     const subst = buildSubst("struct", name, decl.typeParams!, args, span);
     const mangled = mangleInstance(name, args);
     if (!emittedStructs.has(mangled)) {
-      // Reserve slot first for self-referential safety
-      const stub: StructDecl = { name: mangled, fields: [], exported: decl.exported, span: decl.span };
+      mangledOrigins.set(mangled, { base: name, args });
+      const stub: StructDecl = {
+        name: mangled,
+        fields: [],
+        exported: decl.exported,
+        span: decl.span,
+      };
       emittedStructs.set(mangled, stub);
       structOrder.push(mangled);
       stub.fields = decl.fields.map((f) => ({
@@ -137,7 +177,13 @@ export function monomorphizeProgram(prog: Program): Program {
     const subst = buildSubst("union", name, decl.typeParams!, args, span);
     const mangled = mangleInstance(name, args);
     if (!emittedUnions.has(mangled)) {
-      const stub: UnionDecl = { name: mangled, variants: [], exported: decl.exported, span: decl.span };
+      mangledOrigins.set(mangled, { base: name, args });
+      const stub: UnionDecl = {
+        name: mangled,
+        variants: [],
+        exported: decl.exported,
+        span: decl.span,
+      };
       emittedUnions.set(mangled, stub);
       unionOrder.push(mangled);
       stub.variants = decl.variants.map((v) => ({
@@ -156,19 +202,24 @@ export function monomorphizeProgram(prog: Program): Program {
     const subst = buildSubst("function", name, decl.typeParams!, args, span);
     const mangled = mangleInstance(name, args);
     if (!emittedFuncs.has(mangled)) {
+      const concreteParams = decl.params.map((p) => substParam(p, subst));
+      const concreteRet = substReturnType(decl.returnType, subst, decl.span);
+      funcReturnTypes.set(mangled, concreteRet);
+
       const stub: FuncDecl = {
         name: mangled,
-        params: [],
-        returnType: { kind: "void" },
+        params: concreteParams,
+        returnType: concreteRet,
         body: [],
         exported: decl.exported,
         span: decl.span,
       };
       emittedFuncs.set(mangled, stub);
       funcOrder.push(mangled);
-      stub.params = decl.params.map((p) => substParam(p, subst));
-      stub.returnType = substReturnType(decl.returnType, subst, decl.span);
-      stub.body = decl.body.map((s) => substStmt(s, subst));
+
+      const fnVars = new Map<string, TideType>();
+      for (const p of concreteParams) fnVars.set(p.name, p.type.type);
+      stub.body = decl.body.map((s) => substStmt(s, subst, fnVars));
     }
     return mangled;
   }
@@ -184,6 +235,9 @@ export function monomorphizeProgram(prog: Program): Program {
         }
         if (t.typeArgs && t.typeArgs.length > 0) {
           const resolvedArgs = t.typeArgs.map((a) => substValueType(a, subst, span));
+          if (genericAliases.has(t.name)) {
+            return expandGenericAlias(t.name, resolvedArgs, span);
+          }
           if (genericStructs.has(t.name)) {
             return { kind: "named", name: instantiateStruct(t.name, resolvedArgs, span) };
           }
@@ -232,18 +286,207 @@ export function monomorphizeProgram(prog: Program): Program {
     };
   }
 
-  function substLValue(lv: LValue, subst: Map<string, ValueType>): LValue {
+  // ==========================================================================
+  // Lightweight Type Inference & Unification for Call-Site Type Argument Inference
+  // ==========================================================================
+
+  function lookupStruct(name: string): StructDecl | undefined {
+    return emittedStructs.get(name) ?? concreteStructs.find((s) => s.name === name);
+  }
+
+  function lookupUnion(name: string): UnionDecl | undefined {
+    return emittedUnions.get(name) ?? concreteUnions.find((u) => u.name === name);
+  }
+
+  function inferLValueType(lv: LValue, varTypes: Map<string, TideType>): TideType | undefined {
+    switch (lv.kind) {
+      case "var":
+        return varTypes.get(lv.name) ?? constTypes.get(lv.name);
+      case "field": {
+        const base = inferLValueType(lv.target, varTypes);
+        if (base?.kind === "named") {
+          return lookupStruct(base.name)?.fields.find((f) => f.name === lv.field)?.type;
+        }
+        return undefined;
+      }
+      case "index": {
+        const base = inferLValueType(lv.target, varTypes);
+        if (base?.kind === "prim" && base.name === "string") return { kind: "prim", name: "u8" };
+        if (base?.kind === "slice" || base?.kind === "array") return base.elem;
+        return undefined;
+      }
+    }
+  }
+
+  function inferConcreteType(expr: Expr, varTypes: Map<string, TideType>): TideType | undefined {
+    switch (expr.kind) {
+      case "int":
+        return { kind: "prim", name: "i32" };
+      case "float":
+        return { kind: "prim", name: "f64" };
+      case "char":
+        return { kind: "prim", name: "u8" };
+      case "string":
+      case "interp":
+      case "json_obj":
+      case "json_encode":
+        return { kind: "prim", name: "string" };
+      case "bool":
+        return { kind: "prim", name: "bool" };
+      case "var":
+        return varTypes.get(expr.name) ?? constTypes.get(expr.name);
+      case "borrow":
+        return inferLValueType(expr.target, varTypes);
+      case "unary":
+        return expr.op === "!" ? { kind: "prim", name: "bool" } : inferConcreteType(expr.operand, varTypes);
+      case "binary":
+        if (["==", "!=", "<", "<=", ">", ">=", "&&", "||"].includes(expr.op)) {
+          return { kind: "prim", name: "bool" };
+        }
+        return inferConcreteType(expr.left, varTypes);
+      case "cast":
+        return expr.targetType;
+      case "struct_init":
+        return { kind: "named", name: expr.name };
+      case "alloc":
+        return { kind: "slice", elem: expr.elemType };
+      case "json_parse":
+        return expr.targetType;
+      case "array_lit": {
+        const first = expr.elements[0] ? inferConcreteType(expr.elements[0], varTypes) : undefined;
+        if (first && first.kind !== "slice" && first.kind !== "arena") {
+          return { kind: "array", size: expr.elements.length, elem: first };
+        }
+        return undefined;
+      }
+      case "call": {
+        if (expr.func === "spawn" && expr.args[0]?.kind === "var") {
+          return { kind: "handle", isolate: expr.args[0].name };
+        }
+        const rt = funcReturnTypes.get(expr.func);
+        return rt && rt.kind !== "void" ? rt : undefined;
+      }
+      case "field": {
+        if (expr.field === "len") return { kind: "prim", name: "i32" };
+        if (expr.target.kind === "var") {
+          if (enumNames.has(expr.target.name) || lookupUnion(expr.target.name)) {
+            return { kind: "named", name: expr.target.name };
+          }
+        }
+        const base = inferConcreteType(expr.target, varTypes);
+        if (base?.kind === "named") {
+          return lookupStruct(base.name)?.fields.find((f) => f.name === expr.field)?.type;
+        }
+        return undefined;
+      }
+      case "member_call": {
+        if (expr.target.kind === "var" && lookupUnion(expr.target.name)) {
+          return { kind: "named", name: expr.target.name };
+        }
+        return undefined;
+      }
+      case "index": {
+        const base = inferConcreteType(expr.target, varTypes);
+        if (base?.kind === "prim" && base.name === "string") return { kind: "prim", name: "u8" };
+        if (base?.kind === "slice" || base?.kind === "array") return base.elem;
+        return undefined;
+      }
+      case "slice_view": {
+        const base = inferConcreteType(expr.target, varTypes);
+        if (base?.kind === "prim" && base.name === "string") return base;
+        if (base?.kind === "slice" || base?.kind === "array") {
+          return { kind: "slice", elem: base.elem };
+        }
+        return undefined;
+      }
+    }
+  }
+
+  function unifyPattern(
+    pattern: TideType,
+    actual: TideType,
+    typeParamSet: Set<string>,
+    inferred: Map<string, ValueType>
+  ): void {
+    if (pattern.kind === "named" && (!pattern.typeArgs || pattern.typeArgs.length === 0)) {
+      if (typeParamSet.has(pattern.name)) {
+        if (!inferred.has(pattern.name) && actual.kind !== "slice" && actual.kind !== "arena") {
+          inferred.set(pattern.name, actual);
+        }
+        return;
+      }
+    }
+    if (pattern.kind === "slice" && actual.kind === "slice") {
+      unifyPattern(pattern.elem, actual.elem, typeParamSet, inferred);
+      return;
+    }
+    if (pattern.kind === "array" && actual.kind === "array") {
+      unifyPattern(pattern.elem, actual.elem, typeParamSet, inferred);
+      return;
+    }
+    if (pattern.kind === "named" && pattern.typeArgs && pattern.typeArgs.length > 0 && actual.kind === "named") {
+      const origin = mangledOrigins.get(actual.name);
+      if (origin && origin.base === pattern.name && origin.args.length === pattern.typeArgs.length) {
+        for (let i = 0; i < pattern.typeArgs.length; i++) {
+          unifyPattern(pattern.typeArgs[i]!, origin.args[i]!, typeParamSet, inferred);
+        }
+      }
+    }
+  }
+
+  function inferCallTypeArgs(
+    decl: FuncDecl,
+    concreteArgs: Expr[],
+    varTypes: Map<string, TideType>,
+    span?: Span
+  ): ValueType[] {
+    const typeParams = decl.typeParams!;
+    const typeParamSet = new Set(typeParams);
+    const inferred = new Map<string, ValueType>();
+
+    const count = Math.min(decl.params.length, concreteArgs.length);
+    for (let i = 0; i < count; i++) {
+      const actualType = inferConcreteType(concreteArgs[i]!, varTypes);
+      if (actualType) {
+        unifyPattern(decl.params[i]!.type.type, actualType, typeParamSet, inferred);
+      }
+    }
+
+    const result: ValueType[] = [];
+    for (const tp of typeParams) {
+      const bound = inferred.get(tp);
+      if (!bound) {
+        throw new VerificationError(
+          "TYPE",
+          `Cannot infer type argument '${tp}' for call to '${decl.name}'; specify it explicitly as ${decl.name}<...>(...)`,
+          span
+        );
+      }
+      result.push(bound);
+    }
+    return result;
+  }
+
+  // ==========================================================================
+  // Expression & Statement Substitution
+  // ==========================================================================
+
+  function substLValue(lv: LValue, subst: Map<string, ValueType>, varTypes: Map<string, TideType>): LValue {
     switch (lv.kind) {
       case "var":
         return lv;
       case "field":
-        return { ...lv, target: substLValue(lv.target, subst) };
+        return { ...lv, target: substLValue(lv.target, subst, varTypes) };
       case "index":
-        return { ...lv, target: substLValue(lv.target, subst), index: substExpr(lv.index, subst) };
+        return {
+          ...lv,
+          target: substLValue(lv.target, subst, varTypes),
+          index: substExpr(lv.index, subst, varTypes),
+        };
     }
   }
 
-  function substExpr(expr: Expr, subst: Map<string, ValueType>): Expr {
+  function substExpr(expr: Expr, subst: Map<string, ValueType>, varTypes: Map<string, TideType>): Expr {
     switch (expr.kind) {
       case "int":
       case "float":
@@ -254,11 +497,17 @@ export function monomorphizeProgram(prog: Program): Program {
       case "interp":
         return {
           ...expr,
-          parts: expr.parts.map((p) => (typeof p === "string" ? p : substExpr(p, subst))),
+          parts: expr.parts.map((p) => (typeof p === "string" ? p : substExpr(p, subst, varTypes))),
         };
       case "var": {
         if (expr.typeArgs && expr.typeArgs.length > 0) {
           const resolvedArgs = expr.typeArgs.map((a) => substValueType(a, subst, expr.span));
+          if (genericAliases.has(expr.name)) {
+            const expanded = expandGenericAlias(expr.name, resolvedArgs, expr.span);
+            if (expanded.kind === "named") {
+              return { kind: "var", name: expanded.name, span: expr.span };
+            }
+          }
           if (genericUnions.has(expr.name)) {
             return {
               kind: "var",
@@ -278,33 +527,48 @@ export function monomorphizeProgram(prog: Program): Program {
         return expr;
       }
       case "borrow":
-        return { ...expr, target: substLValue(expr.target, subst) };
+        return { ...expr, target: substLValue(expr.target, subst, varTypes) };
       case "unary":
-        return { ...expr, operand: substExpr(expr.operand, subst) };
+        return { ...expr, operand: substExpr(expr.operand, subst, varTypes) };
       case "binary":
-        return { ...expr, left: substExpr(expr.left, subst), right: substExpr(expr.right, subst) };
+        return {
+          ...expr,
+          left: substExpr(expr.left, subst, varTypes),
+          right: substExpr(expr.right, subst, varTypes),
+        };
       case "cast":
         return {
           ...expr,
-          expr: substExpr(expr.expr, subst),
+          expr: substExpr(expr.expr, subst, varTypes),
           targetType: substValueType(expr.targetType, subst, expr.span),
         };
       case "field":
-        return { ...expr, target: substExpr(expr.target, subst) };
+        return { ...expr, target: substExpr(expr.target, subst, varTypes) };
       case "index":
-        return { ...expr, target: substExpr(expr.target, subst), index: substExpr(expr.index, subst) };
+        return {
+          ...expr,
+          target: substExpr(expr.target, subst, varTypes),
+          index: substExpr(expr.index, subst, varTypes),
+        };
       case "slice_view":
         return {
           ...expr,
-          target: substExpr(expr.target, subst),
-          start: substExpr(expr.start, subst),
-          end: substExpr(expr.end, subst),
+          target: substExpr(expr.target, subst, varTypes),
+          start: substExpr(expr.start, subst, varTypes),
+          end: substExpr(expr.end, subst, varTypes),
         };
       case "call": {
-        const args = expr.args.map((a) => substExpr(a, subst));
+        const args = expr.args.map((a) => substExpr(a, subst, varTypes));
         if (expr.typeArgs && expr.typeArgs.length > 0) {
           const resolvedArgs = expr.typeArgs.map((a) => substValueType(a, subst, expr.span));
           const mangled = instantiateFunc(expr.func, resolvedArgs, expr.span);
+          return { kind: "call", func: mangled, args, span: expr.span };
+        }
+        // Call-site type inference when calling a generic function without `<...>`
+        const genDecl = genericFuncs.get(expr.func);
+        if (genDecl) {
+          const inferredArgs = inferCallTypeArgs(genDecl, args, varTypes, expr.span);
+          const mangled = instantiateFunc(expr.func, inferredArgs, expr.span);
           return { kind: "call", func: mangled, args, span: expr.span };
         }
         return { ...expr, args };
@@ -312,21 +576,30 @@ export function monomorphizeProgram(prog: Program): Program {
       case "member_call":
         return {
           ...expr,
-          target: substExpr(expr.target, subst),
-          args: expr.args.map((a) => substExpr(a, subst)),
+          target: substExpr(expr.target, subst, varTypes),
+          args: expr.args.map((a) => substExpr(a, subst, varTypes)),
         };
       case "array_lit":
-        return { ...expr, elements: expr.elements.map((e) => substExpr(e, subst)) };
+        return { ...expr, elements: expr.elements.map((e) => substExpr(e, subst, varTypes)) };
       case "alloc":
         return {
           ...expr,
           elemType: substValueType(expr.elemType, subst, expr.span),
-          count: substExpr(expr.count, subst),
+          count: substExpr(expr.count, subst, varTypes),
         };
       case "struct_init": {
-        const fields = expr.fields.map((f) => ({ name: f.name, value: substExpr(f.value, subst) }));
+        const fields = expr.fields.map((f) => ({
+          name: f.name,
+          value: substExpr(f.value, subst, varTypes),
+        }));
         if (expr.typeArgs && expr.typeArgs.length > 0) {
           const resolvedArgs = expr.typeArgs.map((a) => substValueType(a, subst, expr.span));
+          if (genericAliases.has(expr.name)) {
+            const expanded = expandGenericAlias(expr.name, resolvedArgs, expr.span);
+            if (expanded.kind === "named") {
+              return { kind: "struct_init", name: expanded.name, fields, span: expr.span };
+            }
+          }
           const mangled = instantiateStruct(expr.name, resolvedArgs, expr.span);
           return { kind: "struct_init", name: mangled, fields, span: expr.span };
         }
@@ -335,95 +608,120 @@ export function monomorphizeProgram(prog: Program): Program {
       case "json_obj":
         return {
           ...expr,
-          fields: expr.fields.map((f) => ({ name: f.name, value: substExpr(f.value, subst) })),
+          fields: expr.fields.map((f) => ({
+            name: f.name,
+            value: substExpr(f.value, subst, varTypes),
+          })),
         };
       case "json_encode":
-        return { ...expr, value: substExpr(expr.value, subst) };
+        return { ...expr, value: substExpr(expr.value, subst, varTypes) };
       case "json_parse":
         return {
           ...expr,
           targetType: substValueType(expr.targetType, subst, expr.span),
-          source: substExpr(expr.source, subst),
+          source: substExpr(expr.source, subst, varTypes),
         };
     }
   }
 
-  function substStmt(stmt: Stmt, subst: Map<string, ValueType>): Stmt {
+  function substStmt(stmt: Stmt, subst: Map<string, ValueType>, varTypes: Map<string, TideType>): Stmt {
     switch (stmt.kind) {
-      case "var":
-        return {
-          ...stmt,
-          type: stmt.type ? substTideType(stmt.type, subst, stmt.span) : undefined,
-          init: substExpr(stmt.init, subst),
-        };
+      case "var": {
+        const resolvedType = stmt.type ? substTideType(stmt.type, subst, stmt.span) : undefined;
+        const resolvedInit = substExpr(stmt.init, subst, varTypes);
+        const inferred = resolvedType ?? inferConcreteType(resolvedInit, varTypes);
+        if (inferred) varTypes.set(stmt.name, inferred);
+        return { ...stmt, type: resolvedType, init: resolvedInit };
+      }
       case "assign":
         return {
           ...stmt,
-          target: substLValue(stmt.target, subst),
-          value: substExpr(stmt.value, subst),
+          target: substLValue(stmt.target, subst, varTypes),
+          value: substExpr(stmt.value, subst, varTypes),
         };
       case "if":
         return {
           ...stmt,
-          cond: substExpr(stmt.cond, subst),
-          thenBranch: stmt.thenBranch.map((s) => substStmt(s, subst)),
-          elseBranch: stmt.elseBranch?.map((s) => substStmt(s, subst)),
+          cond: substExpr(stmt.cond, subst, varTypes),
+          thenBranch: stmt.thenBranch.map((s) => substStmt(s, subst, new Map(varTypes))),
+          elseBranch: stmt.elseBranch?.map((s) => substStmt(s, subst, new Map(varTypes))),
         };
       case "while":
         return {
           ...stmt,
-          cond: substExpr(stmt.cond, subst),
-          body: stmt.body.map((s) => substStmt(s, subst)),
+          cond: substExpr(stmt.cond, subst, varTypes),
+          body: stmt.body.map((s) => substStmt(s, subst, new Map(varTypes))),
         };
-      case "for":
+      case "for": {
+        const inner = new Map(varTypes);
+        const init = substStmt(stmt.init, subst, inner) as Extract<Stmt, { kind: "var" }>;
         return {
           ...stmt,
-          init: substStmt(stmt.init, subst) as Extract<Stmt, { kind: "var" }>,
-          cond: substExpr(stmt.cond, subst),
-          step: substStmt(stmt.step, subst) as Extract<Stmt, { kind: "assign" }>,
-          body: stmt.body.map((s) => substStmt(s, subst)),
+          init,
+          cond: substExpr(stmt.cond, subst, inner),
+          step: substStmt(stmt.step, subst, inner) as Extract<Stmt, { kind: "assign" }>,
+          body: stmt.body.map((s) => substStmt(s, subst, inner)),
         };
-      case "for_of":
+      }
+      case "for_of": {
+        const iterable = substExpr(stmt.iterable, subst, varTypes);
+        const inner = new Map(varTypes);
+        if (stmt.indexVar) inner.set(stmt.indexVar, { kind: "prim", name: "i32" });
+        const itT = inferConcreteType(iterable, varTypes);
+        if (itT?.kind === "slice" || itT?.kind === "array") inner.set(stmt.itemVar, itT.elem);
+        else if (itT?.kind === "prim" && itT.name === "string") inner.set(stmt.itemVar, { kind: "prim", name: "u8" });
         return {
           ...stmt,
-          iterable: substExpr(stmt.iterable, subst),
-          body: stmt.body.map((s) => substStmt(s, subst)),
+          iterable,
+          body: stmt.body.map((s) => substStmt(s, subst, inner)),
         };
+      }
       case "parallel":
         return {
           ...stmt,
-          tasks: stmt.tasks.map((t) => substExpr(t, subst) as Extract<Expr, { kind: "call" }>),
+          tasks: stmt.tasks.map((t) => substExpr(t, subst, varTypes) as Extract<Expr, { kind: "call" }>),
         };
-      case "match":
+      case "match": {
+        const subject = substExpr(stmt.subject, subst, varTypes);
+        const subjT = inferConcreteType(subject, varTypes);
+        const unionDecl = subjT?.kind === "named" ? lookupUnion(subjT.name) : undefined;
         return {
           ...stmt,
-          subject: substExpr(stmt.subject, subst),
-          arms: stmt.arms.map((arm) => ({
-            ...arm,
-            body: arm.body.map((s) => substStmt(s, subst)),
-          })),
+          subject,
+          arms: stmt.arms.map((arm) => {
+            const inner = new Map(varTypes);
+            if (arm.binding && arm.variant && unionDecl) {
+              const v = unionDecl.variants.find((vd) => vd.name === arm.variant);
+              if (v?.payload) inner.set(arm.binding, v.payload);
+            }
+            return {
+              ...arm,
+              body: arm.body.map((s) => substStmt(s, subst, inner)),
+            };
+          }),
         };
+      }
       case "arena":
-        return { ...stmt, body: stmt.body.map((s) => substStmt(s, subst)) };
+        return { ...stmt, body: stmt.body.map((s) => substStmt(s, subst, new Map(varTypes))) };
       case "defer":
-        return { ...stmt, body: stmt.body.map((s) => substStmt(s, subst)) };
+        return { ...stmt, body: stmt.body.map((s) => substStmt(s, subst, new Map(varTypes))) };
       case "break":
       case "continue":
         return stmt;
       case "return":
-        return { ...stmt, value: stmt.value ? substExpr(stmt.value, subst) : undefined };
+        return { ...stmt, value: stmt.value ? substExpr(stmt.value, subst, varTypes) : undefined };
       case "expr":
-        return { ...stmt, expr: substExpr(stmt.expr, subst) };
+        return { ...stmt, expr: substExpr(stmt.expr, subst, varTypes) };
     }
   }
 
-  // Rewrite all concrete declarations, triggering monomorphization on demand
-  const outConsts = (prog.consts ?? []).map((c) => ({
-    ...c,
-    type: substTideType(c.type, emptySubst, c.span),
-    value: substExpr(c.value, emptySubst),
-  }));
-  const outAliases = (prog.typeAliases ?? []).map((a) => ({
+  // Rewrite all concrete declarations, registering return/const types first for inference
+  const outConsts = (prog.consts ?? []).map((c) => {
+    const t = substTideType(c.type, emptySubst, c.span);
+    constTypes.set(c.name, t);
+    return { ...c, type: t, value: substExpr(c.value, emptySubst, new Map()) };
+  });
+  const outAliases = concreteAliases.map((a) => ({
     ...a,
     target: substTideType(a.target, emptySubst, a.span),
   }));
@@ -438,24 +736,52 @@ export function monomorphizeProgram(prog: Program): Program {
       payload: v.payload ? substTideType(v.payload, emptySubst, v.span) : undefined,
     })),
   }));
-  const outIsolates: IsolateDecl[] = (prog.isolates ?? []).map((iso) => ({
-    ...iso,
-    fields: iso.fields.map((f) => ({ ...f, type: substTideType(f.type, emptySubst, f.span) })),
-    msgType: iso.msgType ? substValueType(iso.msgType, emptySubst, iso.span) : undefined,
-    initBody: iso.initBody?.map((s) => substStmt(s, emptySubst)),
-    onBody: iso.onBody?.map((s) => substStmt(s, emptySubst)),
-    timerBody: iso.timerBody?.map((s) => substStmt(s, emptySubst)),
-  }));
-  const outConcreteFuncs = concreteFuncs.map((f) => ({
-    ...f,
-    params: f.params.map((p) => substParam(p, emptySubst)),
-    returnType: substReturnType(f.returnType, emptySubst, f.span),
-    body: f.body.map((s) => substStmt(s, emptySubst)),
-  }));
-  const outTests = (prog.tests ?? []).map((t) => ({
-    ...t,
-    body: t.body.map((s) => substStmt(s, emptySubst)),
-  }));
+
+  // Pre-populate concrete function signatures before walking bodies so call-site inference knows return types
+  const preparedFuncs = concreteFuncs.map((f) => {
+    const params = f.params.map((p) => substParam(p, emptySubst));
+    const returnType = substReturnType(f.returnType, emptySubst, f.span);
+    funcReturnTypes.set(f.name, returnType);
+    return { f, params, returnType };
+  });
+
+  const outConcreteFuncs = preparedFuncs.map(({ f, params, returnType }) => {
+    const fnVars = new Map<string, TideType>();
+    for (const p of params) fnVars.set(p.name, p.type.type);
+    return {
+      ...f,
+      params,
+      returnType,
+      body: f.body.map((s) => substStmt(s, emptySubst, fnVars)),
+    };
+  });
+
+  const outIsolates: IsolateDecl[] = (prog.isolates ?? []).map((iso) => {
+    const fields = iso.fields.map((f) => ({ ...f, type: substTideType(f.type, emptySubst, f.span) }));
+    const msgType = iso.msgType ? substValueType(iso.msgType, emptySubst, iso.span) : undefined;
+    const baseVars = new Map<string, TideType>([["self", { kind: "named", name: iso.name }]]);
+    const onVars = new Map(baseVars);
+    onVars.set("sender", { kind: "prim", name: "i64" });
+    if (iso.msgParam && msgType) onVars.set(iso.msgParam, msgType);
+    const timerVars = new Map(baseVars);
+    if (iso.timerParam) timerVars.set(iso.timerParam, { kind: "prim", name: "i32" });
+    return {
+      ...iso,
+      fields,
+      msgType,
+      initBody: iso.initBody?.map((s) => substStmt(s, emptySubst, new Map(baseVars))),
+      onBody: iso.onBody?.map((s) => substStmt(s, emptySubst, onVars)),
+      timerBody: iso.timerBody?.map((s) => substStmt(s, emptySubst, timerVars)),
+    };
+  });
+
+  const outTests = (prog.tests ?? []).map((t) => {
+    const testVars = new Map<string, TideType>();
+    return {
+      ...t,
+      body: t.body.map((s) => substStmt(s, emptySubst, testVars)),
+    };
+  });
 
   return {
     imports: prog.imports,

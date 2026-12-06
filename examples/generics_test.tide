@@ -62,16 +62,30 @@ test "generic struct Pair<A, B>, nested generics, and json round-trip" {
     assert(decoded.second == "ocean");
 }
 
+type ApiResult<T> = Result<T, string>;
+
 test "generic function with &mut Box<T> references (swap_box<T>)" {
     var x = Box<i32> { val: 10 };
     var y = Box<i32> { val: 25 };
-    swap_box<i32>(&mut x, &mut y);
+    // Call-site type inference: no `<i32>` required!
+    swap_box(&mut x, &mut y);
     assert(x.val == 25, "x.val should be 25");
     assert(y.val == 10, "y.val should be 10");
 
     var s1 = Box<string> { val: "first" };
     var s2 = Box<string> { val: "second" };
-    swap_box<string>(&mut s1, &mut s2);
+    swap_box(&mut s1, &mut s2);
     assert(s1.val == "second");
     assert(s2.val == "first");
+}
+
+test "call-site type inference and generic type aliases" {
+    let opt = Option<i32>.Some(77);
+    assert(unwrap_or(opt, 0) == 77, "inferred unwrap_or(Option<i32>, 0)");
+
+    let res: ApiResult<i32> = ApiResult<i32>.Ok(99);
+    assert(result_or(res, -1) == 99, "inferred result_or(ApiResult<i32>, -1)");
+
+    let failed: ApiResult<i32> = ApiResult<i32>.Err("timeout");
+    assert(result_or(failed, -1) == -1);
 }

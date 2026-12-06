@@ -133,7 +133,7 @@ const TOKEN_TYPE_IDX: Record<(typeof SEMANTIC_TOKEN_TYPES)[number], number> = {
 const KEYWORDS = [
   "pub", "import", "const", "type", "struct", "enum", "union", "isolate", "extern",
   "function", "fn", "test", "let", "var", "mut", "if", "else", "while", "for", "of",
-  "match", "case", "default", "arena", "defer", "break", "continue",
+  "parallel", "task", "match", "case", "default", "arena", "defer", "break", "continue",
   "return", "as", "true", "false", "alloc", "json", "json_parse",
   "print", "println", "assert", "spawn", "send", "after", "self_handle",
   "stop_isolates", "run_isolates",
@@ -159,6 +159,7 @@ const BUILTIN_DOCS: Record<string, string> = {
   self_handle: "```tide\nself_handle(): i64\n```\nReturns the generational handle of the currently executing isolate.",
   stop_isolates: "```tide\nstop_isolates(): void\n```\nStops the Tina isolate runtime cleanly.",
   run_isolates: "```tide\nrun_isolates(shards: i32, RootIsolate): void\n```\nBoots `shards` thread-per-core Tina shards with `RootIsolate` as the root child.",
+  parallel: "```tide\nparallel for (let i, x of seq) { ... }\nparallel { task f1(...); task f2(...); }\n```\nZero-copy multi-core fork-join compute across OS threads with compile-time `INV-3` data-race freedom.",
 };
 
 // ============================================================================

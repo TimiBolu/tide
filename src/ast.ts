@@ -79,6 +79,7 @@ export interface ImportDecl {
 
 export interface TypeAliasDecl {
   name: string;
+  typeParams?: string[];
   target: TideType; // Verifier enforces INV-1 (must be ValueType)
   exported?: boolean;
   span?: Span;

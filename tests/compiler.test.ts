@@ -1588,7 +1588,7 @@ describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
     const genResults = runTideTestsFile(
       path.resolve(import.meta.dir, "../examples/generics_test.tide")
     );
-    expect(genResults.length).toBe(4);
+    expect(genResults.length).toBe(5);
     expect(genResults.every((r) => r.passed)).toBe(true);
 
     // Differential check: generic structs + Result<T, E> + swap_box<T> compile natively to Odin and match interpreter
