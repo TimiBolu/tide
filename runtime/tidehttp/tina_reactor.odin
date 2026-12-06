@@ -1,5 +1,6 @@
 package tidehttp
 
+import "base:runtime"
 import tina "tide:tina"
 import "core:fmt"
 import "core:mem"
@@ -83,6 +84,8 @@ ConnIsolate :: struct {
 	up_path_len:   u16,
 	up_body:       [512]u8,
 	up_body_len:   u16,
+	large_resp:    []u8,
+	large_off:     int,
 }
 
 // ============================================================================
@@ -220,7 +223,7 @@ _conn_init :: proc(self_raw: rawptr, args: []u8) -> tina.Isolate_Transition {
 	}
 
 	_ = tina.ctx_setsockopt(self.fd, .IPPROTO_TCP, .TCP_NODELAY, true)
-	if tina.ctx_submit_io(tina.IoOp_Recv{fd = self.fd, buffer_size_max = 4096}) != .ok {
+	if tina.ctx_submit_io(tina.IoOp_Recv{fd = self.fd, buffer_size_max = 16384}) != .ok {
 		_ = tina.ctx_close_fd(self.fd)
 		return tina.ISOLATE_TRANSITION_DONE
 	}
@@ -237,6 +240,11 @@ _conn_close_upstream :: #force_inline proc(self: ^ConnIsolate) {
 
 @(private = "file")
 _conn_close :: #force_inline proc(self: ^ConnIsolate) -> tina.Isolate_Transition {
+	if len(self.large_resp) > 0 {
+		delete(self.large_resp, runtime.default_allocator())
+		self.large_resp = nil
+		self.large_off = 0
+	}
 	if self.phase == .Sse_Streaming {
 		_sse_unregister(tina.ctx_self_handle())
 	}
@@ -253,27 +261,76 @@ _conn_close :: #force_inline proc(self: ^ConnIsolate) -> tina.Isolate_Transition
 }
 
 @(private = "file")
+_send_next_large_chunk :: proc(self: ^ConnIsolate, slot_in: []u8 = nil) -> tina.Isolate_Transition {
+	rem := len(self.large_resp) - self.large_off
+	if rem <= 0 {
+		delete(self.large_resp, runtime.default_allocator())
+		self.large_resp = nil
+		self.large_off = 0
+		if !self.keep_alive {
+			return _conn_close(self)
+		}
+		self.phase = .Client_Recv
+		if tina.ctx_submit_io(tina.IoOp_Recv{fd = self.fd, buffer_size_max = 16384}) != .ok {
+			return _conn_close(self)
+		}
+		return tina.ISOLATE_TRANSITION_WAIT_IO
+	}
+	send_slot := slot_in
+	if len(send_slot) == 0 {
+		send_slot = tina.ctx_claim_send_slot()
+	}
+	n := rem
+	if n > len(send_slot) {
+		n = len(send_slot)
+	}
+	copy(send_slot[:n], self.large_resp[self.large_off:self.large_off + n])
+	self.large_off += n
+	self.phase = .Client_Send
+	if tina.ctx_io_send_staged(self.fd, u32(n)) != .ok {
+		return _conn_close(self)
+	}
+	return tina.ISOLATE_TRANSITION_WAIT_IO
+}
+
+@(private = "file")
 _flush_client_response :: proc(self: ^ConnIsolate) -> tina.Isolate_Transition {
 	conn_str := self.keep_alive ? "keep-alive" : "close"
 	reason := status_reason(g_req.status)
-	send_slot := tina.ctx_claim_send_slot()
-	resp := fmt.bprintf(
-		send_slot,
-		"HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nAccess-Control-Allow-Origin: *\r\nConnection: %s\r\n\r\n%s",
+	hdr := fmt.aprintf(
+		"HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, X-Loggr-Key\r\nAccess-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n%sConnection: %s\r\n\r\n",
 		g_req.status,
 		reason,
 		g_req.resp_ctype,
 		len(g_req.resp_body),
+		g_req.extra_headers,
 		conn_str,
-		g_req.resp_body,
+		allocator = context.temp_allocator,
 	)
-	g_req.active = false
-	self.phase = .Client_Send
+	total_len := len(hdr) + len(g_req.resp_body)
+	send_slot := tina.ctx_claim_send_slot()
 
-	if tina.ctx_io_send_staged(self.fd, u32(len(resp))) != .ok {
-		return _conn_close(self)
+	if total_len <= len(send_slot) {
+		copy(send_slot[:len(hdr)], transmute([]u8)hdr)
+		copy(send_slot[len(hdr):total_len], transmute([]u8)g_req.resp_body)
+		g_req.active = false
+		self.phase = .Client_Send
+		if tina.ctx_io_send_staged(self.fd, u32(total_len)) != .ok {
+			return _conn_close(self)
+		}
+		return tina.ISOLATE_TRANSITION_WAIT_IO
 	}
-	return tina.ISOLATE_TRANSITION_WAIT_IO
+
+	// Large response (> 16KB, e.g. static JS bundle or big JSON list): stream in chunks
+	if len(self.large_resp) > 0 {
+		delete(self.large_resp, runtime.default_allocator())
+	}
+	self.large_resp = make([]u8, total_len, runtime.default_allocator())
+	copy(self.large_resp[:len(hdr)], transmute([]u8)hdr)
+	copy(self.large_resp[len(hdr):total_len], transmute([]u8)g_req.resp_body)
+	self.large_off = 0
+	g_req.active = false
+	return _send_next_large_chunk(self, send_slot)
 }
 
 @(private = "file")
@@ -366,7 +423,10 @@ _conn_handler :: proc(self_raw: rawptr, message: ^tina.Message) -> tina.Isolate_
 		g_sse_pending = false
 		g_sse_topic = ""
 		if g_tina_handler != nil {
+			prev_alloc := context.allocator
+			context.allocator = context.temp_allocator
 			g_tina_handler(1)
+			context.allocator = prev_alloc
 		}
 		pending := g_fetch_pending
 		sse_wanted := g_sse_pending
@@ -473,11 +533,17 @@ _conn_handler :: proc(self_raw: rawptr, message: ^tina.Message) -> tina.Isolate_
 		}
 
 		// Client_Send
-		if message.io.result < 0 || !self.keep_alive {
+		if message.io.result < 0 {
+			return _conn_close(self)
+		}
+		if len(self.large_resp) > 0 {
+			return _send_next_large_chunk(self)
+		}
+		if !self.keep_alive {
 			return _conn_close(self)
 		}
 		self.phase = .Client_Recv
-		if tina.ctx_submit_io(tina.IoOp_Recv{fd = self.fd, buffer_size_max = 4096}) != .ok {
+		if tina.ctx_submit_io(tina.IoOp_Recv{fd = self.fd, buffer_size_max = 16384}) != .ok {
 			return _conn_close(self)
 		}
 		return tina.ISOLATE_TRANSITION_WAIT_IO
@@ -534,7 +600,7 @@ serve :: proc(host: string, port: i32, shards: i32, handler: HttpHandlerFn) {
 	n_shards := shards > 0 ? int(shards) : 1
 	if n_shards > 8 do n_shards = 8
 
-	max_conns_per_shard :: 1024
+	max_conns_per_shard :: 512
 
 	types := [2]tina.IsolateTypeDescriptor {
 		{
@@ -594,16 +660,16 @@ serve :: proc(host: string, port: i32, shards: i32, handler: HttpHandlerFn) {
 		timer_entry_count         = 256,
 		log_ring_size             = 65536,
 		default_ring_size         = 16,
-		scratch_memory_size       = 65536,
+		scratch_memory_size       = 2 * 1024 * 1024,
 		fd_table_slot_count       = max_conns_per_shard * 2 + 32,
 		fd_entry_size             = size_of(tina.FD_Entry),
 		supervision_groups_max    = 4,
 		reactor_buffer_slot_count = max_conns_per_shard,
-		reactor_buffer_slot_size  = 4096,
+		reactor_buffer_slot_size  = 16384,
 		staging_slot_count        = max_conns_per_shard,
-		staging_slot_size         = 4096,
+		staging_slot_size         = 16384,
 		transfer_slot_count       = 16,
-		transfer_slot_size        = 4096,
+		transfer_slot_size        = 16384,
 		shutdown_timeout_ms       = 2_000,
 	}
 

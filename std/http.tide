@@ -18,6 +18,7 @@ extern "tide:tidehttp" function req_param(req: i32, key: string): string as req_
 extern "tide:tidehttp" function req_param_i32(req: i32, key: string): i32 as req_param_i32;
 extern "tide:tidehttp" function req_query(req: i32, key: string): string as req_query;
 extern "tide:tidehttp" function req_header(req: i32, key: string): string as req_header;
+extern "tide:tidehttp" function req_cookie(req: i32, name: string): string as req_cookie;
 extern "tide:tidehttp" function req_json_has(req: i32, key: string): bool as req_json_has;
 
 // Non-blocking outbound HTTP inside http_serve handlers (Tina reactor)
@@ -38,6 +39,7 @@ extern "tide:tidehttp" function fetch_post(
 ): void as http_fetch_post;
 
 // Response writers
+extern "tide:tidehttp" function res_set_header(req: i32, name: string, value: string): void as res_set_header;
 extern "tide:tidehttp" function res_json(req: i32, status: i32, body: string): void as res_json;
 extern "tide:tidehttp" function res_text(req: i32, status: i32, body: string): void as res_text;
 extern "tide:tidehttp" function res_error(req: i32, status: i32, msg: string): void as res_error;

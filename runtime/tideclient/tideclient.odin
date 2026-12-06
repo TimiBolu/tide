@@ -37,6 +37,7 @@ CURLINFO_RESPONSE_CODE :: CURLINFO(0x200002)
 @(default_calling_convention = "c")
 foreign libcurl {
 	curl_easy_init     :: proc() -> CURL ---
+	curl_easy_reset    :: proc(handle: CURL) ---
 	curl_easy_cleanup  :: proc(handle: CURL) ---
 	curl_easy_perform  :: proc(handle: CURL) -> CURLcode ---
 	curl_easy_strerror :: proc(code: CURLcode) -> cstring ---
@@ -45,6 +46,9 @@ foreign libcurl {
 	curl_slist_append  :: proc(list: ^curl_slist, str: cstring) -> ^curl_slist ---
 	curl_slist_free_all :: proc(list: ^curl_slist) ---
 }
+
+@(private = "file", thread_local)
+_tl_curl: CURL
 
 @(private = "file", thread_local)
 _tl_last_body: string
@@ -69,22 +73,33 @@ request :: proc(
 	headers_nl: string,
 	timeout_ms: i32,
 ) -> i32 {
-	_tl_last_body = ""
-	_tl_last_error = ""
-
-	h := curl_easy_init()
-	if h == nil {
-		_tl_last_error = "curl_easy_init failed"
-		return 0
+	heap := runtime.default_allocator()
+	if len(_tl_last_body) > 0 {
+		delete(_tl_last_body, heap)
+		_tl_last_body = ""
 	}
-	defer curl_easy_cleanup(h)
+	if len(_tl_last_error) > 0 {
+		delete(_tl_last_error, heap)
+		_tl_last_error = ""
+	}
 
-	c_url := strings.clone_to_cstring(url)
-	defer delete(c_url)
-	c_method := strings.clone_to_cstring(method)
-	defer delete(c_method)
+	if _tl_curl == nil {
+		_tl_curl = curl_easy_init()
+		if _tl_curl == nil {
+			_tl_last_error = strings.clone("curl_easy_init failed", heap)
+			return 0
+		}
+	} else {
+		curl_easy_reset(_tl_curl)
+	}
+	h := _tl_curl
 
-	resp_builder := strings.builder_make()
+	c_url := strings.clone_to_cstring(url, heap)
+	defer delete(c_url, heap)
+	c_method := strings.clone_to_cstring(method, heap)
+	defer delete(c_method, heap)
+
+	resp_builder := strings.builder_make(heap)
 	defer strings.builder_destroy(&resp_builder)
 
 	curl_easy_setopt(h, CURLOPT_URL, c_url)
@@ -108,14 +123,14 @@ request :: proc(
 		curl_slist_free_all(hdr_list)
 	}
 	if len(headers_nl) > 0 {
-		lines := strings.split(headers_nl, "\n")
-		defer delete(lines)
+		lines := strings.split(headers_nl, "\n", heap)
+		defer delete(lines, heap)
 		for line in lines {
 			trimmed := strings.trim_space(line)
 			if len(trimmed) == 0 do continue
-			c_hdr := strings.clone_to_cstring(trimmed)
+			c_hdr := strings.clone_to_cstring(trimmed, heap)
 			hdr_list = curl_slist_append(hdr_list, c_hdr)
-			delete(c_hdr)
+			delete(c_hdr, heap)
 		}
 		if hdr_list != nil {
 			curl_easy_setopt(h, CURLOPT_HTTPHEADER, hdr_list)
@@ -124,13 +139,13 @@ request :: proc(
 
 	res := curl_easy_perform(h)
 	if res != 0 {
-		_tl_last_error = strings.clone(string(curl_easy_strerror(res)))
+		_tl_last_error = strings.clone(string(curl_easy_strerror(res)), heap)
 		return 0
 	}
 
 	status_code: c.long = 0
 	curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &status_code)
-	_tl_last_body = strings.clone(strings.to_string(resp_builder))
+	_tl_last_body = strings.clone(strings.to_string(resp_builder), heap)
 	return i32(status_code)
 }
 

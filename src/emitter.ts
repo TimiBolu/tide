@@ -426,6 +426,13 @@ function programUsesFmt(prog: Program): boolean {
       if (s.kind === "expr") return exprHasInterp(s.expr);
       if (s.kind === "var") return exprHasInterp(s.init);
       if (s.kind === "assign") return exprHasInterp(s.value);
+      if (s.kind === "if") return exprHasInterp(s.cond);
+      if (s.kind === "while") return exprHasInterp(s.cond);
+      if (s.kind === "for") {
+        return exprHasInterp(s.init.init) || exprHasInterp(s.cond) || exprHasInterp(s.step.value);
+      }
+      if (s.kind === "for_of") return exprHasInterp(s.iterable);
+      if (s.kind === "match") return exprHasInterp(s.subject);
       if (s.kind === "return" && s.value) return exprHasInterp(s.value);
       return false;
     })
@@ -867,7 +874,7 @@ function emitExpr(expr: Expr, ctx: EmitCtx, expected?: TideType): string {
           fmtArgs.push(emitExpr(p, ctx));
         }
       }
-      return `fmt.aprintf(${JSON.stringify(fmtStr)}, ${fmtArgs.join(", ")}, allocator = context.temp_allocator)`;
+      return `fmt.tprintf(${JSON.stringify(fmtStr)}, ${fmtArgs.join(", ")})`;
     }
     case "bool":
       return `${expr.value}`;

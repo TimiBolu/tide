@@ -1,6 +1,8 @@
 package tideio
 
+import "core:fmt"
 import "core:os"
+import "core:strconv"
 import "core:strings"
 
 read_file :: proc(path: string) -> string {
@@ -22,11 +24,100 @@ delete_file :: proc(path: string) -> bool {
 }
 
 get_env :: proc(key: string, fallback: string) -> string {
-	val, found := os.lookup_env(key)
+	val, found := os.lookup_env(key, context.temp_allocator)
 	if !found || len(val) == 0 do return fallback
 	return val
 }
 
 append_line :: proc(base: string, line: string) -> string {
 	return strings.concatenate({base, line, "\n"}, context.temp_allocator)
+}
+
+args_len :: proc() -> i32 {
+	return i32(len(os.args))
+}
+
+arg_at :: proc(i: i32) -> string {
+	if i < 0 || int(i) >= len(os.args) do return ""
+	return os.args[int(i)]
+}
+
+@(private = "file")
+g_stdin_eof := false
+
+stdin_eof :: proc() -> bool {
+	return g_stdin_eof
+}
+
+read_stdin_line :: proc() -> string {
+	b := strings.builder_make(context.temp_allocator)
+	ch: [1]u8
+	for {
+		n, err := os.read(os.stdin, ch[:])
+		if err != os.ERROR_NONE || n == 0 {
+			g_stdin_eof = true
+			break
+		}
+		if ch[0] == '\n' {
+			break
+		}
+		if ch[0] != '\r' {
+			strings.write_byte(&b, ch[0])
+		}
+	}
+	return strings.to_string(b)
+}
+
+str_trim :: proc(s: string) -> string {
+	return strings.trim_space(s)
+}
+
+str_lower :: proc(s: string) -> string {
+	return strings.to_lower(s, context.temp_allocator)
+}
+
+str_upper :: proc(s: string) -> string {
+	return strings.to_upper(s, context.temp_allocator)
+}
+
+str_slice :: proc(s: string, start: i32, end: i32) -> string {
+	st := int(start)
+	en := int(end)
+	if st < 0 do st = 0
+	if en < 0 || en > len(s) do en = len(s)
+	if st >= en || st >= len(s) do return ""
+	return s[st:en]
+}
+
+str_split_len :: proc(s: string, sep: string) -> i32 {
+	if len(s) == 0 do return 0
+	parts := strings.split(s, sep, context.temp_allocator)
+	return i32(len(parts))
+}
+
+str_split_at :: proc(s: string, sep: string, idx: i32) -> string {
+	if len(s) == 0 || idx < 0 do return ""
+	parts := strings.split(s, sep, context.temp_allocator)
+	if int(idx) >= len(parts) do return ""
+	return parts[int(idx)]
+}
+
+str_parse_i64 :: proc(s: string, fallback: i64) -> i64 {
+	v, ok := strconv.parse_i64(strings.trim_space(s))
+	if !ok do return fallback
+	return v
+}
+
+url_encode :: proc(s: string) -> string {
+	b := strings.builder_make(context.temp_allocator)
+	for i in 0 ..< len(s) {
+		c := s[i]
+		is_unreserved := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+		if is_unreserved {
+			strings.write_byte(&b, c)
+		} else {
+			fmt.sbprintf(&b, "%%%02X", c)
+		}
+	}
+	return strings.to_string(b)
 }

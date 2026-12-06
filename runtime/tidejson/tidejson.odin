@@ -67,7 +67,7 @@ get_str :: proc(raw: string, key: string, fallback: string) -> string {
 	val, exists := obj[key]
 	if !exists do return fallback
 	if s, sok := val.(json.String); sok {
-		return strings.clone(s)
+		return strings.clone(s, context.temp_allocator)
 	}
 	return fallback
 }
@@ -125,11 +125,11 @@ quote_str :: proc(s: string) -> string {
 array_push_raw :: proc(arr_json: string, item_json: string) -> string {
 	trimmed := strings.trim_space(arr_json)
 	if len(trimmed) < 2 || trimmed[0] != '[' || trimmed[len(trimmed) - 1] != ']' {
-		return fmt.aprintf("[%s]", item_json)
+		return fmt.tprintf("[%s]", item_json)
 	}
 	inner := strings.trim_space(trimmed[1 : len(trimmed) - 1])
 	if len(inner) == 0 {
-		return fmt.aprintf("[%s]", item_json)
+		return fmt.tprintf("[%s]", item_json)
 	}
-	return fmt.aprintf("[%s,%s]", inner, item_json)
+	return fmt.tprintf("[%s,%s]", inner, item_json)
 }

@@ -36,11 +36,12 @@ Request_State :: struct {
 	query_map:   map[string]string,
 	json_root:   json.Value,
 	has_json:    bool,
-	status:      i32,
-	resp_body:   string,
-	resp_ctype:  string,
-	sent:        bool,
-	active:      bool,
+	status:        i32,
+	resp_body:     string,
+	resp_ctype:    string,
+	extra_headers: string,
+	sent:          bool,
+	active:        bool,
 }
 
 @(private)
@@ -291,6 +292,31 @@ req_query :: proc(req_id: i32, key: string) -> string {
 req_header :: proc(req_id: i32, key: string) -> string {
 	k := strings.to_lower(key, context.temp_allocator)
 	return g_req.headers[k] or_else ""
+}
+
+req_cookie :: proc(req_id: i32, name: string) -> string {
+	raw := g_req.headers["cookie"] or_else ""
+	if len(raw) == 0 do return ""
+	ta := context.temp_allocator
+	parts := strings.split(raw, ";", ta)
+	for p in parts {
+		trimmed := strings.trim_space(p)
+		eq := strings.index_byte(trimmed, '=')
+		if eq > 0 && trimmed[:eq] == name {
+			return trimmed[eq + 1:]
+		}
+	}
+	return ""
+}
+
+res_set_header :: proc(req_id: i32, name: string, value: string) {
+	if len(name) == 0 do return
+	line := fmt.aprintf("%s: %s\r\n", name, value, allocator = context.temp_allocator)
+	if len(g_req.extra_headers) == 0 {
+		g_req.extra_headers = line
+	} else {
+		g_req.extra_headers = strings.concatenate({g_req.extra_headers, line}, context.temp_allocator)
+	}
 }
 
 req_json_str :: proc(req_id: i32, key: string) -> string {

@@ -3,4 +3,9 @@
 extern "tide:tidetime" function unix_ms(): i64 as time_unix_ms;
 extern "tide:tidetime" function unix_sec(): i64 as time_unix_sec;
 extern "tide:tidetime" function now_rfc3339(): string as time_now_rfc3339;
+extern "tide:tidetime" function rfc3339_add_sec(offset_sec: i64): string as time_rfc3339_add_sec;
+extern "tide:tidetime" function parse_rfc3339_unix(ts: string): i64 as time_parse_rfc3339_unix;
+extern "tide:tidetime" function format_hm(unix_sec: i64): string as time_format_hm;
+extern "tide:tidetime" function format_md(unix_sec: i64): string as time_format_md;
 extern "tide:tidetime" function sleep_ms(ms: i32): void as time_sleep_ms;
+extern "tide:tidetime" function spawn_interval(interval_ms: i32, cb: fn(): void): void as time_spawn_interval;

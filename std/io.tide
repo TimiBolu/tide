@@ -1,7 +1,19 @@
-// Tide Standard Library — Safe File I/O & Environment Variables (backed by `runtime/tideio`)
+// Tide Standard Library — Safe File I/O, Environment, CLI Args & String Helpers (backed by `runtime/tideio`)
 
 extern "tide:tideio" function read_file(path: string): string as io_read_file;
 extern "tide:tideio" function write_file(path: string, content: string): bool as io_write_file;
 extern "tide:tideio" function file_exists(path: string): bool as io_file_exists;
 extern "tide:tideio" function delete_file(path: string): bool as io_delete_file;
 extern "tide:tideio" function get_env(key: string, fallback: string): string as io_env;
+extern "tide:tideio" function args_len(): i32 as io_args_len;
+extern "tide:tideio" function arg_at(i: i32): string as io_arg;
+extern "tide:tideio" function read_stdin_line(): string as io_read_stdin_line;
+extern "tide:tideio" function stdin_eof(): bool as io_stdin_eof;
+extern "tide:tideio" function str_trim(s: string): string as str_trim;
+extern "tide:tideio" function str_lower(s: string): string as str_lower;
+extern "tide:tideio" function str_upper(s: string): string as str_upper;
+extern "tide:tideio" function str_slice(s: string, start: i32, end: i32): string as str_slice;
+extern "tide:tideio" function str_split_len(s: string, sep: string): i32 as str_split_len;
+extern "tide:tideio" function str_split_at(s: string, sep: string, idx: i32): string as str_split_at;
+extern "tide:tideio" function str_parse_i64(s: string, fallback: i64): i64 as str_parse_i64;
+extern "tide:tideio" function url_encode(s: string): string as url_encode;
