@@ -233,3 +233,33 @@ as_bool :: proc(raw: string, fallback: bool) -> bool {
 	if trimmed == "false" do return false
 	return fallback
 }
+
+// Removes all insignificant whitespace/newlines outside JSON strings (ideal for NDJSON/stdio JSON-RPC).
+compact :: proc(raw: string) -> string {
+	b: strings.Builder
+	strings.builder_init(&b, context.temp_allocator)
+	in_str := false
+	esc := false
+	for i := 0; i < len(raw); i += 1 {
+		c := raw[i]
+		if in_str {
+			strings.write_byte(&b, c)
+			if esc {
+				esc = false
+			} else if c == '\\' {
+				esc = true
+			} else if c == '"' {
+				in_str = false
+			}
+		} else {
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+				continue
+			}
+			strings.write_byte(&b, c)
+			if c == '"' {
+				in_str = true
+			}
+		}
+	}
+	return strings.to_string(b)
+}

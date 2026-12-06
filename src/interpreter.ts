@@ -926,6 +926,7 @@ export function interpretProgram(
           };
           if (m === "str") return asStr();
           if (m === "raw") return raw;
+          if (m === "compact") { try { return JSON.stringify(JSON.parse(raw)); } catch { return raw; } }
           if (m === "i64") { try { const v = JSON.parse(raw); return typeof v === "number" ? Math.trunc(v) : 0; } catch { return 0; } }
           if (m === "bool") return raw.trim() === "true";
           if (m === "is_valid") { try { JSON.parse(raw); return true; } catch { return false; } }

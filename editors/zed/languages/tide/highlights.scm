@@ -1,6 +1,15 @@
 ; Tide v2.0 syntax highlighting for Zed (using bundled TypeScript Tree-sitter grammar)
 ; Note: more specific rules come AFTER generic fallbacks so they take precedence.
 
+; Strings & Template Strings first so child captures (${...}, \n escapes) take precedence
+(string) @string
+(string_fragment) @string
+(template_string) @string
+(escape_sequence) @string.escape
+(template_substitution
+  "${" @punctuation.special
+  "}" @punctuation.special)
+
 ; Generic variable fallback
 (identifier) @variable
 
@@ -74,13 +83,6 @@
 
 ; Literals & Comments
 (comment) @comment
-(string) @string
-(string_fragment) @string
-(template_string) @string
-(escape_sequence) @string.escape
-(template_substitution
-  "${" @punctuation.special
-  "}" @punctuation.special)
 (number) @number
 [
   (true)

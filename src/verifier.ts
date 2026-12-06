@@ -2093,7 +2093,7 @@ function inferExpr(
 
       if (isJson) {
         const m = expr.member;
-        if (m === "str" || m === "raw" || m === "trim" || m === "lower" || m === "upper") {
+        if (m === "str" || m === "raw" || m === "compact" || m === "trim" || m === "lower" || m === "upper") {
           if (expr.args.length !== 0) {
             throw new VerificationError("TYPE", `Json.${m}() takes 0 arguments`, expr.span);
           }

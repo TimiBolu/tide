@@ -1186,6 +1186,7 @@ function emitExpr(expr: Expr, ctx: EmitCtx, expected?: TideType): string {
       if (targetType?.kind === "prim" && targetType.name === "Json") {
         if (m === "str") return `_tide_erg_json.as_str(${tStr}, "")`;
         if (m === "raw") return tStr;
+        if (m === "compact") return `_tide_erg_json.compact(${tStr})`;
         if (m === "i64") return `_tide_erg_json.as_i64(${tStr}, 0)`;
         if (m === "bool") return `_tide_erg_json.as_bool(${tStr}, false)`;
         if (m === "is_valid") return `_tide_erg_json.is_valid(${tStr})`;
