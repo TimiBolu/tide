@@ -1310,26 +1310,24 @@ export class TideLanguageServer {
           const col0 = relLine0 === 0 ? baseCol0 + relCol0 : relCol0;
           const absStart = rawStartOffset + sliceOffset(relLine0, relCol0);
 
-          if (tok.kind === "raw_string") {
-            let end = absStart + 1;
-            while (end < src.length && src[end] !== "`") end++;
-            if (end < src.length) end++;
-            pushMultilineSpan(absStart, end, TOKEN_TYPE_IDX.string);
-            continue;
-          }
-
-          if (tok.kind === "string") {
-            // Walk the exact raw "..." literal, splitting out ${...} interpolations
+          if (tok.kind === "raw_string" || tok.kind === "string") {
+            const quoteCh = tok.kind === "raw_string" ? "`" : '"';
+            const isRaw = tok.kind === "raw_string";
+            // Walk the exact raw literal, splitting out ${...} interpolations
             let pos = absStart + 1;
             let segStart = absStart;
             let braceDepth = 0;
             while (pos < src.length) {
               const ch = src[pos]!;
-              if (ch === "\\" && pos + 1 < src.length) {
+              if (!isRaw && ch === "\\" && pos + 1 < src.length) {
                 pos += 2;
                 continue;
               }
-              if (ch === '"' && braceDepth === 0) {
+              if (isRaw && ch === "\\" && src[pos + 1] === "$" && src[pos + 2] === "{") {
+                pos += 2;
+                continue;
+              }
+              if (ch === quoteCh && braceDepth === 0) {
                 pos++;
                 pushMultilineSpan(segStart, pos, TOKEN_TYPE_IDX.string);
                 break;

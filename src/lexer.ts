@@ -220,7 +220,7 @@ export function tokenize(source: string): Token[] {
       continue;
     }
 
-    // Raw / multiline backtick strings `...` (no escape processing, no interpolation)
+    // Raw / multiline template strings `...` (no quote escaping needed; supports ${...} interpolation & \${ escape)
     if (ch === "`") {
       advance(); // consume opening `
       let value = "";
@@ -230,6 +230,45 @@ export function tokenize(source: string): Token[] {
         if (c === "`") {
           closed = true;
           break;
+        }
+        if (c === "\\" && peek() === "$" && peek(1) === "{") {
+          advance(); // consume $
+          value += "\u0000ESC_DOLLAR\u0000";
+          continue;
+        }
+        if (c === "$" && peek() === "{") {
+          value += "${";
+          advance(); // consume '{'
+          let depth = 1;
+          while (i < source.length && depth > 0) {
+            const ic = advance();
+            value += ic;
+            if (ic === '"') {
+              while (i < source.length) {
+                const sc = advance();
+                value += sc;
+                if (sc === "\\" && i < source.length) {
+                  value += advance();
+                } else if (sc === '"') {
+                  break;
+                }
+              }
+            } else if (ic === "`") {
+              while (i < source.length) {
+                const sc = advance();
+                value += sc;
+                if (sc === "`") break;
+              }
+            } else if (ic === "{") {
+              depth++;
+            } else if (ic === "}") {
+              depth--;
+            }
+          }
+          if (depth !== 0) {
+            throw new LexError(span, "Unterminated '${...}' in template string interpolation");
+          }
+          continue;
         }
         value += c;
       }

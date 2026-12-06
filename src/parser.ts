@@ -1114,12 +1114,7 @@ class Parser {
       };
     }
 
-    if (tok.kind === "raw_string") {
-      this.advance();
-      return { kind: "string", value: tok.lexeme, span: tok.span };
-    }
-
-    if (tok.kind === "string") {
+    if (tok.kind === "raw_string" || tok.kind === "string") {
       this.advance();
       return this.parseStringOrInterp(tok.lexeme, tok.span);
     }
