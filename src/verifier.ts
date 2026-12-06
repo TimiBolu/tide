@@ -2207,7 +2207,66 @@ function inferExpr(
                 );
               }
             } else {
-              inferExpr(a, env, ctx);
+              // Ref parameter (&T or &mut T) in `impl` method call
+              const expectedT = ctx.resolveType(p.type.type);
+              if (a.kind === "borrow") {
+                if (p.type.mut && !a.mut) {
+                  throw new VerificationError(
+                    "INV-2",
+                    `Method '${expr.member}' arg '${p.name}' requires '&mut', got '&'`,
+                    a.span
+                  );
+                }
+                const borrowedType = resolveLValueType(a.target, env, ctx);
+                if (a.mut) {
+                  let root: LValue = a.target;
+                  while (root.kind !== "var") root = root.target;
+                  const rootEntry = env.lookup(root.name);
+                  if (rootEntry && !rootEntry.mutable) {
+                    throw new VerificationError(
+                      "INV-2",
+                      `Cannot mutably borrow immutable binding '${root.name}'`,
+                      a.span
+                    );
+                  }
+                }
+                if (!typesEqual(ctx.resolveType(borrowedType), expectedT, ctx.resolveSize)) {
+                  throw new VerificationError(
+                    "TYPE",
+                    `Method '${expr.member}' arg '${p.name}' expects '${formatType(p.type.type)}', got '${formatType(borrowedType)}'`,
+                    a.span
+                  );
+                }
+              } else if (a.kind === "var") {
+                const entry = env.lookup(a.name);
+                if (!entry || entry.paramType.kind !== "ref") {
+                  throw new VerificationError(
+                    "TYPE",
+                    `Method '${expr.member}' arg '${p.name}' expects a borrow ('&' / '&mut')`,
+                    a.span
+                  );
+                }
+                if (p.type.mut && !entry.mutable) {
+                  throw new VerificationError(
+                    "INV-2",
+                    `Cannot pass immutable reference '${a.name}' to '&mut' parameter '${p.name}'`,
+                    a.span
+                  );
+                }
+                if (!typesEqual(ctx.resolveType(entry.paramType.type), expectedT, ctx.resolveSize)) {
+                  throw new VerificationError(
+                    "TYPE",
+                    `Method '${expr.member}' arg '${p.name}' expects '${formatType(p.type.type)}', got '${formatType(entry.paramType.type)}'`,
+                    a.span
+                  );
+                }
+              } else {
+                throw new VerificationError(
+                  "TYPE",
+                  `Method '${expr.member}' arg '${p.name}' expects a borrow ('&' / '&mut')`,
+                  a.span
+                );
+              }
             }
           }
           return { type: ctx.resolveReturnType(mFn.returnType), provenanceDepth: 0, isRef: false };

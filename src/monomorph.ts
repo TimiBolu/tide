@@ -57,24 +57,49 @@ function mangleInstance(base: string, args: ValueType[]): string {
 // Rewrite bare `Ok(v)` / `Err(e)` / `Some(v)` / `None()` calls inside functions
 // returning a union type (e.g. `Result<T, E>` or `Option<T>`) into explicit constructors.
 function desugarInferredConstructors(prog: Program): Program {
-  const unionVariants = new Map<string, Set<string>>();
+  const unionDecls = new Map<string, UnionDecl>();
   for (const u of prog.unions ?? []) {
-    unionVariants.set(u.name, new Set(u.variants.map((v) => v.name)));
+    unionDecls.set(u.name, u);
+  }
+
+  function applySub(t: ValueType, sub: Map<string, ValueType>): ValueType {
+    if (t.kind === "named") {
+      if (sub.has(t.name) && (!t.typeArgs || t.typeArgs.length === 0)) return sub.get(t.name)!;
+      if (t.typeArgs && t.typeArgs.length > 0) {
+        return { ...t, typeArgs: t.typeArgs.map((a) => applySub(a, sub)) };
+      }
+    }
+    return t;
+  }
+
+  function resolveVariantPayload(retType: Extract<ReturnType, { kind: "named" }>, variantName: string): ReturnType {
+    const uDecl = unionDecls.get(retType.name);
+    const vDecl = uDecl?.variants.find((v) => v.name === variantName);
+    if (!uDecl || !vDecl?.payload) return retType;
+    if (uDecl.typeParams && uDecl.typeParams.length > 0 && retType.typeArgs) {
+      const sub = new Map<string, ValueType>();
+      for (let i = 0; i < uDecl.typeParams.length; i++) {
+        if (retType.typeArgs[i]) sub.set(uDecl.typeParams[i]!, retType.typeArgs[i]!);
+      }
+      return applySub(vDecl.payload as ValueType, sub);
+    }
+    return vDecl.payload;
   }
 
   function rewriteExpr(expr: Expr, retType: ReturnType): Expr {
     if (
       retType.kind === "named" &&
-      unionVariants.has(retType.name) &&
+      unionDecls.has(retType.name) &&
       expr.kind === "call" &&
       (!expr.typeArgs || expr.typeArgs.length === 0) &&
-      unionVariants.get(retType.name)!.has(expr.func)
+      unionDecls.get(retType.name)!.variants.some((v) => v.name === expr.func)
     ) {
+      const childRet = resolveVariantPayload(retType, expr.func);
       return {
         kind: "member_call",
         target: { kind: "var", name: retType.name, typeArgs: retType.typeArgs, span: expr.span },
         member: expr.func,
-        args: expr.args.map((a) => rewriteExpr(a, retType)),
+        args: expr.args.map((a) => rewriteExpr(a, childRet)),
         span: expr.span,
       };
     }
