@@ -1345,16 +1345,30 @@ function emitExpr(expr: Expr, ctx: EmitCtx, expected?: TideType): string {
   }
 }
 
+const ODIN_RESERVED_FIELDS = new Set([
+  "context", "map", "in", "not_in", "matrix", "proc", "struct", "enum", "union",
+  "package", "import", "foreign", "when", "defer", "cast", "transmute", "auto_cast",
+  "distinct", "dynamic", "bit_set", "bit_field", "using", "or_else", "or_return",
+  "or_break", "or_continue", "where", "switch", "case", "fallthrough", "for",
+  "if", "else", "return", "break", "continue", "asm", "typeid", "any", "nil",
+]);
+
+function safeOdinFieldName(name: string): string {
+  return ODIN_RESERVED_FIELDS.has(name) ? `_f_${name}` : name;
+}
+
 function emitAnonJsonStructType(
   expr: Extract<Expr, { kind: "json_obj" }>,
   ctx: EmitCtx
 ): string {
   const fieldDefs = expr.fields.map((f) => {
+    const oName = safeOdinFieldName(f.name);
+    const tag = oName !== f.name ? ` \`json:"${f.name}"\`` : "";
     if (f.value.kind === "json_obj") {
-      return `${f.name}: ${emitAnonJsonStructType(f.value, ctx)}`;
+      return `${oName}: ${emitAnonJsonStructType(f.value, ctx)}${tag}`;
     }
     const t = guessExprType(f.value, ctx);
-    return `${f.name}: ${t ? emitTideType(t) : "i32"}`;
+    return `${oName}: ${t ? emitTideType(t) : "i32"}${tag}`;
   });
   return `struct{${fieldDefs.join(", ")}}`;
 }
@@ -1365,11 +1379,12 @@ function emitAnonJsonStruct(
 ): string {
   const typeStr = emitAnonJsonStructType(expr, ctx);
   const initFields = expr.fields.map((f) => {
+    const oName = safeOdinFieldName(f.name);
     if (f.value.kind === "json_obj") {
-      return `${f.name} = ${emitAnonJsonStruct(f.value, ctx)}`;
+      return `${oName} = ${emitAnonJsonStruct(f.value, ctx)}`;
     }
     const isRef = f.value.kind === "var" && ctx.refParams.has(f.value.name);
-    return `${f.name} = ${emitExpr(f.value, ctx)}${isRef ? "^" : ""}`;
+    return `${oName} = ${emitExpr(f.value, ctx)}${isRef ? "^" : ""}`;
   });
   return `${typeStr}{${initFields.join(", ")}}`;
 }

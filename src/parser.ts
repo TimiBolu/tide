@@ -1335,9 +1335,10 @@ class Parser {
     this.expect("lbrace", "Expected '{' for json object");
     const fields: { name: string; value: Expr }[] = [];
     while (!this.check("rbrace") && !this.check("eof")) {
-      const keyTok = this.check("string")
-        ? this.advance()
-        : this.expect("ident", "Expected field name in json object");
+      const keyTok =
+        this.check("string") || this.peek().kind.startsWith("kw_")
+          ? this.advance()
+          : this.expect("ident", "Expected field name in json object");
       let value: Expr;
       if (this.match("colon")) {
         value = this.check("lbrace")
