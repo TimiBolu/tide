@@ -1,8 +1,10 @@
 import { parseSource } from "./parser";
 
 // ============================================================================
-// Tide v2.0 Source Formatter (Prettier-style, Multiline-String & Comment Safe)
+// Tide v2.0 Source Formatter (Prettier/rustfmt-style, Multiline-String Safe)
 // ============================================================================
+
+const MAX_LINE_LEN = 100;
 
 interface LineScanState {
   inRawString: boolean;
@@ -15,16 +17,16 @@ interface LineMetrics {
   endState: LineScanState;
 }
 
-/**
- * Splits a single non-raw-string line into code segments vs protected literals
- * (strings, chars, raw strings, comments) so spacing normalization never
- * touches anything inside quotes, backticks, or comments.
- */
 interface Segment {
   kind: "code" | "protected";
   text: string;
 }
 
+/**
+ * Splits a single line into code segments vs protected literals
+ * (strings, chars, raw template strings, comments) so formatting rules
+ * never mutate text inside quotes, backticks, or comments.
+ */
 function splitLineSegments(line: string, startState: LineScanState): { segments: Segment[]; endState: LineScanState } {
   const segments: Segment[] = [];
   let inRaw = startState.inRawString;
@@ -69,14 +71,12 @@ function splitLineSegments(line: string, startState: LineScanState): { segments:
       continue;
     }
 
-    // Line comment: rest of line is protected
     if (ch === "/" && next === "/") {
       flush();
       segments.push({ kind: "protected", text: line.slice(i) });
       return { segments, endState: { inRawString: false, inBlockComment: false } };
     }
 
-    // Block comment start
     if (ch === "/" && next === "*") {
       flush();
       mode = "protected";
@@ -86,7 +86,6 @@ function splitLineSegments(line: string, startState: LineScanState): { segments:
       continue;
     }
 
-    // Raw backtick string start
     if (ch === "`") {
       flush();
       mode = "protected";
@@ -96,7 +95,6 @@ function splitLineSegments(line: string, startState: LineScanState): { segments:
       continue;
     }
 
-    // Double-quoted string (with nested ${...} quotes handled)
     if (ch === '"') {
       flush();
       let s = '"';
@@ -149,7 +147,6 @@ function splitLineSegments(line: string, startState: LineScanState): { segments:
       continue;
     }
 
-    // Char literal
     if (ch === "'") {
       flush();
       let s = "'";
@@ -178,9 +175,6 @@ function splitLineSegments(line: string, startState: LineScanState): { segments:
   return { segments, endState: { inRawString: inRaw, inBlockComment: inBlock } };
 }
 
-/**
- * Counts net indentation delta ({} and multiline ()) on code segments only.
- */
 function scanLineMetrics(segments: Segment[], endState: LineScanState): LineMetrics {
   let leadingClose = 0;
   let seenNonClose = false;
@@ -210,78 +204,240 @@ function scanLineMetrics(segments: Segment[], endState: LineScanState): LineMetr
 }
 
 /**
- * Normalizes Prettier-style horizontal whitespace in code segments only,
- * leaving protected segments (strings, raw strings, chars, comments) untouched.
+ * Replaces protected segments with opaque placeholders, applies code-only transforms,
+ * and restores protected segments verbatim.
  */
-function normalizeCodeSpacing(segments: Segment[]): string {
-  // Replace protected segments with unique placeholders so regexes work across token boundaries
+function withPlaceholders(
+  segments: Segment[],
+  transform: (masked: string, placeholders: string[]) => string
+): string {
   const placeholders: string[] = [];
-  let combined = "";
+  let masked = "";
   for (const seg of segments) {
     if (seg.kind === "protected") {
       const idx = placeholders.length;
       placeholders.push(seg.text);
-      combined += `\uE000${idx}\uE001`;
+      masked += `\uE000${idx}\uE001`;
     } else {
-      combined += seg.text;
+      masked += seg.text;
     }
   }
-
-  // Collapse runs of internal spaces/tabs to a single space
-  combined = combined.replace(/[ \t]+/g, " ");
-
-  // Space after commas, never before
-  combined = combined.replace(/ *, */g, ", ");
-  combined = combined.replace(/, (\uE000\d+\uE001)/g, ", $1");
-
-  // No space before semicolons
-  combined = combined.replace(/ +;/g, ";");
-
-  // Single space after control-flow keywords before '('
-  combined = combined.replace(/\b(if|while|for|match)\(/g, "$1 (");
-
-  // Normalize '} else {' and '} else if ('
-  combined = combined.replace(/\} *else *\{/g, "} else {");
-  combined = combined.replace(/\} *else *if *\(/g, "} else if (");
-
-  // Space around `??`, `&&`, `||`, `==`, `!=`, `<=`, `>=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`
-  combined = combined.replace(/ *(\?\?|&&|\|\||==|!=|<=|>=|\+=|-=|\*=|\/=|%=|&=|\|=|\^=|<<=|>>=) */g, " $1 ");
-
-  // Space around single `=` (not part of ==, !=, <=, >=, +=, -=, *=, /=, %=, &=, |=, ^=, <<=, >>=, =>)
-  combined = combined.replace(/([^=!<>+\-*/%&|^]) *= *([^=>])/g, "$1 = $2");
-
-  // Space after `:` in type annotations and object fields (but not `::`)
-  combined = combined.replace(/([^:]): *([^:\s])/g, "$1: $2");
-
-  // Ensure single space before `{` when preceded by `)`, identifier, or `]` (except `json{` -> `json {`)
-  combined = combined.replace(/([a-zA-Z0-9_)\]])\{/g, "$1 {");
-
-  // Prettier-style interior spaces for non-empty single-line `{ ... }`
-  combined = combined.replace(/\{([^\s}])/g, "{ $1");
-  combined = combined.replace(/([^\s{])\}/g, "$1 }");
-
-  // Trim spaces right inside `(` and `)`
-  combined = combined.replace(/\( +/g, "(");
-  combined = combined.replace(/ +\)/g, ")");
-
-  // Ensure single space before trailing `//` comment placeholder
-  combined = combined.replace(/([^\s])(\uE000\d+\uE001)/g, (m, before, ph) => {
-    const idx = Number(ph.slice(1, -1));
-    const orig = placeholders[idx] ?? "";
-    if (orig.startsWith("//")) return `${before} ${ph}`;
-    return m;
-  });
-
-  // Restore protected segments verbatim
-  combined = combined.replace(/\uE000(\d+)\uE001/g, (_, idxStr) => placeholders[Number(idxStr)] ?? "");
-
-  return combined.trimEnd();
+  const out = transform(masked, placeholders);
+  return out.replace(/\uE000(\d+)\uE001/g, (_, idxStr) => placeholders[Number(idxStr)] ?? "");
 }
 
 /**
- * Formats Tide source code deterministically with 4-space indentation and
- * Prettier-style horizontal spacing while preserving all comments and
- * multiline raw backtick strings verbatim.
+ * Normalizes Prettier-style horizontal spacing in code segments only,
+ * and canonicalizes `function` -> `fn`.
+ */
+function normalizeCodeSpacing(segments: Segment[]): string {
+  return withPlaceholders(segments, (combined, placeholders) => {
+    // Canonicalize `function` declaration keyword to `fn`
+    combined = combined.replace(/\bfunction\b/g, "fn");
+
+    // Collapse runs of internal spaces/tabs
+    combined = combined.replace(/[ \t]+/g, " ");
+
+    // Space after commas, never before
+    combined = combined.replace(/ *, */g, ", ");
+
+    // No space before semicolons
+    combined = combined.replace(/ +;/g, ";");
+
+    // Single space after control-flow keywords before '('
+    combined = combined.replace(/\b(if|while|for|match)\(/g, "$1 (");
+
+    // Normalize '} else {' and '} else if ('
+    combined = combined.replace(/\} *else *\{/g, "} else {");
+    combined = combined.replace(/\} *else *if *\(/g, "} else if (");
+
+    // Space around binary/compound operators
+    combined = combined.replace(
+      / *(\?\?|&&|\|\||==|!=|<=|>=|\+=|-=|\*=|\/=|%=|&=|\|=|\^=|<<=|>>=) */g,
+      " $1 "
+    );
+
+    // Space around single `=`
+    combined = combined.replace(/([^=!<>+\-*/%&|^]) *= *([^=>])/g, "$1 = $2");
+
+    // Space after `:` in type annotations and object fields (not `::`)
+    combined = combined.replace(/([^:]): *([^:\s])/g, "$1: $2");
+
+    // Ensure single space before `{` when preceded by `)`, identifier, or `]`
+    combined = combined.replace(/([a-zA-Z0-9_)\]])\{/g, "$1 {");
+
+    // Prettier-style interior spaces for non-empty single-line `{ ... }`
+    combined = combined.replace(/\{([^\s}])/g, "{ $1");
+    combined = combined.replace(/([^\s{])\}/g, "$1 }");
+
+    // Trim spaces right inside `(` and `)`
+    combined = combined.replace(/\( +/g, "(");
+    combined = combined.replace(/ +\)/g, ")");
+
+    // Ensure single space before trailing `//` comment
+    combined = combined.replace(/([^\s])(\uE000\d+\uE001)/g, (m, before, ph) => {
+      const idx = Number(ph.slice(1, -1));
+      const orig = placeholders[idx] ?? "";
+      if (orig.startsWith("//")) return `${before} ${ph}`;
+      return m;
+    });
+
+    return combined.trim();
+  });
+}
+
+/**
+ * Expands squished single-line blocks (e.g. `if (x) { return y; }` or `fn f() { a(); b(); }`)
+ * and wraps long single-line struct/json literals (> MAX_LINE_LEN) onto multiple lines.
+ * Only operates on lines that do not cross raw-string or block-comment boundaries.
+ */
+function expandSquishedLine(line: string, currentIndent: number): string[] {
+  const { segments, endState } = splitLineSegments(line, { inRawString: false, inBlockComment: false });
+  if (endState.inRawString || endState.inBlockComment) {
+    return [line];
+  }
+
+  // Mask protected literals so brace/semicolon/comma scanning is 100% exact
+  const placeholders: string[] = [];
+  let masked = "";
+  let trailingComment = "";
+  for (let sIdx = 0; sIdx < segments.length; sIdx++) {
+    const seg = segments[sIdx]!;
+    if (seg.kind === "protected") {
+      if (sIdx === segments.length - 1 && seg.text.startsWith("//")) {
+        trailingComment = seg.text;
+        continue;
+      }
+      const idx = placeholders.length;
+      placeholders.push(seg.text);
+      masked += `\uE000${idx}\uE001`;
+    } else {
+      masked += seg.text;
+    }
+  }
+  const unmask = (s: string) =>
+    s.replace(/\uE000(\d+)\uE001/g, (_, idxStr) => placeholders[Number(idxStr)] ?? "");
+
+  masked = masked.trim();
+
+  // 1. Expand squished single-line statement blocks `{ stmt1; stmt2; }`
+  // Find first `{` whose matching `}` is on the same line and whose interior contains `;`
+  const firstOpen = masked.indexOf("{");
+  if (firstOpen !== -1) {
+    let depth = 0;
+    let matchClose = -1;
+    let hasSemiAtDepth1 = false;
+    for (let i = firstOpen; i < masked.length; i++) {
+      const ch = masked[i]!;
+      if (ch === "{") depth++;
+      else if (ch === "}") {
+        depth--;
+        if (depth === 0) {
+          matchClose = i;
+          break;
+        }
+      } else if (ch === ";" && depth === 1) {
+        hasSemiAtDepth1 = true;
+      }
+    }
+
+    if (matchClose !== -1 && hasSemiAtDepth1) {
+      const prefix = masked.slice(0, firstOpen + 1).trimEnd();
+      const inner = masked.slice(firstOpen + 1, matchClose).trim();
+      const suffix = masked.slice(matchClose).trim(); // starts with `}` (may have `else { ... }`)
+
+      // Split top-level statements inside `{ ... }` by `;` at depth 0
+      const stmts: string[] = [];
+      let cur = "";
+      let d = 0;
+      let pDepth = 0;
+      for (let i = 0; i < inner.length; i++) {
+        const ch = inner[i]!;
+        if (ch === "{") d++;
+        else if (ch === "}") d--;
+        else if (ch === "(") pDepth++;
+        else if (ch === ")") pDepth--;
+        cur += ch;
+        if (ch === ";" && d === 0 && pDepth === 0) {
+          const st = cur.trim();
+          if (st.length > 0) stmts.push(st);
+          cur = "";
+        }
+      }
+      if (cur.trim().length > 0) stmts.push(cur.trim());
+
+      const expanded: string[] = [unmask(prefix)];
+      for (const st of stmts) {
+        for (const sub of expandSquishedLine(unmask(st), currentIndent + 1)) {
+          expanded.push(sub);
+        }
+      }
+      // Handle `} else { ... }` suffix recursively if it also contains a squished block
+      const suffixUnmasked = unmask(suffix) + (trailingComment ? ` ${trailingComment}` : "");
+      if (suffix.length > 1 && suffix.includes("{")) {
+        for (const sub of expandSquishedLine(suffixUnmasked, currentIndent)) {
+          expanded.push(sub);
+        }
+      } else {
+        expanded.push(suffixUnmasked);
+      }
+      return expanded;
+    }
+
+    // 2. Wrap long single-line struct / json literals (> MAX_LINE_LEN)
+    const renderedLen = currentIndent * 4 + line.length;
+    if (matchClose !== -1 && !hasSemiAtDepth1 && renderedLen > MAX_LINE_LEN) {
+      const inner = masked.slice(firstOpen + 1, matchClose).trim();
+      // Split fields by top-level comma inside `{ ... }`
+      const fields: string[] = [];
+      let cur = "";
+      let d = 0;
+      let pDepth = 0;
+      let bDepth = 0;
+      for (let i = 0; i < inner.length; i++) {
+        const ch = inner[i]!;
+        if (ch === "{") d++;
+        else if (ch === "}") d--;
+        else if (ch === "(") pDepth++;
+        else if (ch === ")") pDepth--;
+        else if (ch === "[") bDepth++;
+        else if (ch === "]") bDepth--;
+        if (ch === "," && d === 0 && pDepth === 0 && bDepth === 0) {
+          const f = cur.trim();
+          if (f.length > 0) fields.push(f);
+          cur = "";
+        } else {
+          cur += ch;
+        }
+      }
+      if (cur.trim().length > 0) fields.push(cur.trim());
+
+      if (fields.length >= 2) {
+        const prefix = masked.slice(0, firstOpen + 1).trimEnd();
+        const suffix = masked.slice(matchClose).trim();
+        const out: string[] = [unmask(prefix)];
+        for (let fi = 0; fi < fields.length; fi++) {
+          const comma = fi < fields.length - 1 ? "," : "";
+          out.push(unmask(fields[fi]!) + comma);
+        }
+        out.push(unmask(suffix) + (trailingComment ? ` ${trailingComment}` : ""));
+        return out;
+      }
+    }
+  }
+
+  return [line];
+}
+
+function isBlockDeclStart(trimmed: string): boolean {
+  return /^(pub\s+)?(fn|function|struct|enum|union|impl|isolate|test)\b/.test(trimmed);
+}
+
+/**
+ * Formats Tide source code deterministically with 4-space indentation,
+ * canonical `fn` keywords, un-squished blocks, wrapped long struct/json literals,
+ * clean blank lines between declarations/methods, and Prettier-style spacing,
+ * while preserving all comments and multiline raw template strings verbatim.
  * Throws ParseError if source has syntax errors (refuses to corrupt invalid code).
  */
 export function formatTideSource(source: string): string {
@@ -289,16 +445,57 @@ export function formatTideSource(source: string): string {
   parseSource(source);
 
   const rawLines = source.replace(/\r\n/g, "\n").split("\n");
+
+  // Pass 1: expand squished single-line blocks and long single-line literals
+  const expandedLines: { text: string; isRawContinuation: boolean }[] = [];
+  let pass1State: LineScanState = { inRawString: false, inBlockComment: false };
+  let pass1Indent = 0;
+
+  for (const raw of rawLines) {
+    if (pass1State.inRawString) {
+      expandedLines.push({ text: raw, isRawContinuation: true });
+      const { segments, endState } = splitLineSegments(raw, pass1State);
+      const { netDelta } = scanLineMetrics(segments, endState);
+      pass1Indent = Math.max(0, pass1Indent + netDelta);
+      pass1State = endState;
+      continue;
+    }
+
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) {
+      expandedLines.push({ text: "", isRawContinuation: false });
+      continue;
+    }
+
+    const { segments, endState } = splitLineSegments(trimmed, pass1State);
+    if (pass1State.inBlockComment || endState.inRawString || endState.inBlockComment) {
+      expandedLines.push({ text: trimmed, isRawContinuation: false });
+      const { netDelta } = scanLineMetrics(segments, endState);
+      pass1Indent = Math.max(0, pass1Indent + netDelta);
+      pass1State = endState;
+      continue;
+    }
+
+    const normalized = normalizeCodeSpacing(segments);
+    const pieces = expandSquishedLine(normalized, pass1Indent);
+    for (const p of pieces) {
+      expandedLines.push({ text: p, isRawContinuation: false });
+      const pScan = splitLineSegments(p, { inRawString: false, inBlockComment: false });
+      const { netDelta } = scanLineMetrics(pScan.segments, pScan.endState);
+      pass1Indent = Math.max(0, pass1Indent + netDelta);
+    }
+  }
+
+  // Pass 2: indent cleanly + insert breathing room between declarations & methods
   const out: string[] = [];
   let indent = 0;
   let consecutiveBlanks = 0;
   let state: LineScanState = { inRawString: false, inBlockComment: false };
 
-  for (const raw of rawLines) {
-    // Inside a multiline raw backtick string: preserve line verbatim!
-    if (state.inRawString) {
-      out.push(raw);
-      const { segments, endState } = splitLineSegments(raw, state);
+  for (const entry of expandedLines) {
+    if (entry.isRawContinuation || state.inRawString) {
+      out.push(entry.text);
+      const { segments, endState } = splitLineSegments(entry.text, state);
       const { netDelta } = scanLineMetrics(segments, endState);
       indent = Math.max(0, indent + netDelta);
       state = endState;
@@ -306,8 +503,7 @@ export function formatTideSource(source: string): string {
       continue;
     }
 
-    const trimmed = raw.trim();
-
+    const trimmed = entry.text.trim();
     if (trimmed.length === 0) {
       consecutiveBlanks++;
       if (consecutiveBlanks <= 1 && out.length > 0) {
@@ -315,20 +511,37 @@ export function formatTideSource(source: string): string {
       }
       continue;
     }
-    consecutiveBlanks = 0;
 
     const { segments, endState } = splitLineSegments(trimmed, state);
     const { leadingClose, netDelta } = scanLineMetrics(segments, endState);
     const lineIndent = Math.max(0, indent - leadingClose);
     const normalized = state.inBlockComment ? trimmed : normalizeCodeSpacing(segments);
+
+    // Ensure a blank line after `}` before a new top-level decl or `impl` method
+    if (
+      out.length > 0 &&
+      out[out.length - 1] !== "" &&
+      (lineIndent === 0 || lineIndent === 1) &&
+      isBlockDeclStart(normalized)
+    ) {
+      const prevTrimmed = out[out.length - 1]!.trim();
+      if (prevTrimmed === "}" || prevTrimmed.startsWith("import ") || prevTrimmed.endsWith(";")) {
+        out.push("");
+      }
+    }
+
+    consecutiveBlanks = 0;
     out.push("    ".repeat(lineIndent) + normalized);
     indent = Math.max(0, indent + netDelta);
     state = endState;
   }
 
-  // Trim trailing blank lines and end with a single newline
   while (out.length > 0 && out[out.length - 1] === "") {
     out.pop();
   }
-  return out.join("\n") + "\n";
+  const result = out.join("\n") + "\n";
+
+  // Safety net: guarantee formatted output is valid Tide syntax
+  parseSource(result);
+  return result;
 }

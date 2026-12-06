@@ -159,7 +159,7 @@ class Parser {
         const d = this.parseExternFuncDecl();
         d.exported = exported;
         externs.push(d);
-      } else if (tok.kind === "kw_function") {
+      } else if (tok.kind === "kw_fn" || tok.kind === "kw_function") {
         const d = this.parseFuncDecl();
         d.exported = exported;
         functions.push(d);
@@ -420,7 +420,11 @@ class Parser {
     if (this.check("string")) {
       odinPkg = this.advance().lexeme;
     }
-    this.expect("kw_function", "Expected 'function' after 'extern'");
+    if (this.check("kw_fn") || this.check("kw_function")) {
+      this.advance();
+    } else {
+      this.expect("kw_fn", "Expected 'fn' after 'extern'");
+    }
     const origName = this.expect("ident", "Expected extern function name").lexeme;
     this.expect("lparen", "Expected '(' after extern function name");
 
@@ -453,7 +457,7 @@ class Parser {
   }
 
   private parseFuncDecl(): FuncDecl {
-    const kw = this.expect("kw_function");
+    const kw = this.check("kw_fn") ? this.advance() : this.expect("kw_function", "Expected 'fn'");
     const name = this.expect("ident", "Expected function name").lexeme;
     const typeParams = this.parseTypeParams();
     this.expect("lparen", "Expected '(' after function name");
@@ -1277,7 +1281,9 @@ class Parser {
     const methods: FuncDecl[] = [];
     while (!this.check("rbrace") && !this.check("eof")) {
       const exported = Boolean(this.match("kw_pub"));
-      const fnKw = this.expect("kw_function", "Expected 'function' inside 'impl' block");
+      const fnKw = this.check("kw_fn")
+        ? this.advance()
+        : this.expect("kw_function", "Expected 'fn' inside 'impl' block");
       const mName = this.expect("ident", "Expected method name").lexeme;
       const typeParams = this.parseTypeParams();
       this.expect("lparen", "Expected '(' after method name");

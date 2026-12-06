@@ -169,7 +169,7 @@ describe("Tide Language Server v1.3 (tide-lsp)", () => {
       params: { textDocument: { uri } },
     });
     const fmtResp = out.find((m) => m.id === 11);
-    expect(fmtResp.result[0].newText).toBe("function main(): void {\n    let a = 1;\n}\n");
+    expect(fmtResp.result[0].newText).toBe("fn main(): void {\n    let a = 1;\n}\n");
 
     // 12. Live error diagnostics (INV-2 mutation of `let`)
     const badSrc = "function main(): void {\n    let x = 10;\n    x = 20;\n}\n";
@@ -309,9 +309,9 @@ describe("Tide Language Server v1.3 (tide-lsp)", () => {
     });
 
     const fmt = out.find((m) => m.id === 43).result[0].newText as string;
-    expect(fmt).toContain("function main(): void {\n");
+    expect(fmt).toContain("fn main(): void {\n");
     expect(fmt).toContain("    let raw = `keep\n  exact { indent }\nend`;\n");
     expect(fmt).toContain('    let x = json_from("{}").a ?? "fallback";\n');
-    expect(fmt).toContain('    if (x == "fallback") { println(raw); }\n');
+    expect(fmt).toContain('    if (x == "fallback") {\n        println(raw);\n    }\n');
   });
 });

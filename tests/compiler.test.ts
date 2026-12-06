@@ -1447,7 +1447,7 @@ describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
     const messy = `// Header comment\nfunction main(): void {\nlet x = 10;\nif (x > 5) {\nprintln(x);\n}\n}\n`;
     const formatted = formatTideSource(messy);
     expect(formatted).toBe(
-      `// Header comment\nfunction main(): void {\n    let x = 10;\n    if (x > 5) {\n        println(x);\n    }\n}\n`
+      `// Header comment\nfn main(): void {\n    let x = 10;\n    if (x > 5) {\n        println(x);\n    }\n}\n`
     );
   });
 
