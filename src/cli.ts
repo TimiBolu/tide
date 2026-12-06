@@ -1,4 +1,6 @@
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { execSync } from "node:child_process";
 import {
@@ -7,14 +9,18 @@ import {
   auditProject,
   collectPackageOdinCollections,
   compileTideFile,
+  emitOdin,
   findProjectRoot,
   formatDiagnostic,
   formatTideSource,
   initProject,
   installDependencies,
   interpretProgram,
+  loadProgramFromFile,
+  monomorphizeProgram,
   readManifest,
   runTideTestsFile,
+  verifyProgram,
   type PackageCapability,
 } from "./index";
 import { startLspServer } from "./lsp";
@@ -48,7 +54,7 @@ Usage:
   tide add   <spec> [--as name] [--allow ...]  Add package (pure by default; --allow io,net,os,ffi)
   tide install                                 Install & SHA-256 verify packages from tide.json
   tide audit                                   Audit dependency integrity & static capabilities
-  tide build [file.tide] [-o <binary>] [--release]  Compile to native binary via Odin
+  tide build [file.tide] [-o <binary>] [--release] [--timings]  Compile to native binary via Odin
   tide run   [file.tide]                  Verify & run in reference interpreter
   tide test  [path]                       Run native \`test "..."\` blocks (*_test.tide)
   tide check [file.tide]                  Verify safety invariants & run 'odin check'
@@ -259,6 +265,7 @@ if (args[0] === "lsp") {
   let runOdinCheck = false;
   let runOdinBuild = false;
   let runRelease = false;
+  let showTimings = false;
   let runInterpreter = false;
   let startIdx = 0;
 
@@ -287,6 +294,8 @@ if (args[0] === "lsp") {
       runOdinBuild = true;
     } else if (arg === "--release") {
       runRelease = true;
+    } else if (arg === "--timings") {
+      showTimings = true;
     } else if (arg === "--run") {
       runInterpreter = true;
     } else if (arg.startsWith("-")) {
@@ -311,9 +320,21 @@ if (args[0] === "lsp") {
   }
 
   try {
-    const { ast, odin } = compileTideFile(inputPath);
+    const t0 = performance.now();
+    const rawAst = loadProgramFromFile(inputPath);
+    const tLoad = performance.now();
+    const ast = monomorphizeProgram(rawAst);
+    const tMono = performance.now();
+    verifyProgram(ast);
+    const tVerify = performance.now();
+    const odin = emitOdin(ast);
+    const tEmit = performance.now();
+
     const pkgCollections = collectPackageOdinCollections(path.dirname(path.resolve(inputPath)));
     const allCollectionFlags = [ODIN_COLLECTION_FLAG, ...pkgCollections].join(" ");
+    let tBackendStart = tEmit;
+    let tBackendEnd = tEmit;
+    let cacheHit = false;
 
     if (runOdinBuild) {
       const odinBin = resolveOdinBin();
@@ -323,18 +344,46 @@ if (args[0] === "lsp") {
       }
       const baseName = path.basename(inputPath, path.extname(inputPath));
       const binOut = path.resolve(outputPath ?? `./${baseName}`);
-      const tmpOdin = `/tmp/tide_build_${baseName}.odin`;
+      const optFlags = runRelease ? "-o:speed -no-bounds-check" : "";
+      const cacheKey = crypto
+        .createHash("sha256")
+        .update(odin)
+        .update("\0")
+        .update(optFlags)
+        .update("\0")
+        .update(allCollectionFlags)
+        .digest("hex")
+        .slice(0, 24);
+      const cacheDir = path.join(os.homedir(), ".tide", "build-cache");
+      const cachedBin = path.join(cacheDir, cacheKey);
+
       fs.mkdirSync(path.dirname(binOut), { recursive: true });
-      fs.writeFileSync(tmpOdin, odin, "utf8");
-      try {
-        const optFlags = runRelease ? "-o:speed -no-bounds-check" : "";
-        execSync(`"${odinBin}" build "${tmpOdin}" -file ${allCollectionFlags} ${optFlags} -out:"${binOut}"`, {
-          stdio: "pipe",
-        });
-        console.log(`Built native binary${runRelease ? " (release)" : ""}: ${binOut}`);
-      } catch (err: any) {
-        console.error("odin build: FAIL\n" + (err?.stderr?.toString() ?? String(err)));
-        process.exit(1);
+      tBackendStart = performance.now();
+      if (fs.existsSync(cachedBin)) {
+        fs.copyFileSync(cachedBin, binOut);
+        fs.chmodSync(binOut, 0o755);
+        cacheHit = true;
+        tBackendEnd = performance.now();
+        console.log(`Built native binary${runRelease ? " (release)" : ""} (cached): ${binOut}`);
+      } else {
+        const tmpOdin = `/tmp/tide_build_${baseName}.odin`;
+        fs.writeFileSync(tmpOdin, odin, "utf8");
+        try {
+          execSync(`"${odinBin}" build "${tmpOdin}" -file ${allCollectionFlags} ${optFlags} -out:"${binOut}"`, {
+            stdio: "pipe",
+          });
+          tBackendEnd = performance.now();
+          try {
+            fs.mkdirSync(cacheDir, { recursive: true });
+            fs.copyFileSync(binOut, cachedBin);
+          } catch {
+            // non-fatal if cache write fails
+          }
+          console.log(`Built native binary${runRelease ? " (release)" : ""}: ${binOut}`);
+        } catch (err: any) {
+          console.error("odin build: FAIL\n" + (err?.stderr?.toString() ?? String(err)));
+          process.exit(1);
+        }
       }
     } else if (outputPath) {
       fs.mkdirSync(path.dirname(path.resolve(outputPath)), { recursive: true });
@@ -361,6 +410,18 @@ if (args[0] === "lsp") {
           process.exit(1);
         }
       }
+    }
+
+    if (showTimings) {
+      const loadMs = (tLoad - t0).toFixed(2);
+      const monoMs = (tMono - tLoad).toFixed(2);
+      const verifyMs = (tVerify - tMono).toFixed(2);
+      const emitMs = (tEmit - tVerify).toFixed(2);
+      const frontendMs = (tEmit - t0).toFixed(2);
+      const backendMs = (tBackendEnd - tBackendStart).toFixed(2);
+      console.log(
+        `[timings] frontend=${frontendMs}ms (load/parse=${loadMs}ms, monomorph=${monoMs}ms, verify=${verifyMs}ms, emit=${emitMs}ms) | odin=${backendMs}ms${cacheHit ? " (cache hit)" : ""}`
+      );
     }
 
     if (runInterpreter) {

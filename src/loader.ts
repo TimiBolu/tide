@@ -1,3 +1,4 @@
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Expr, LValue, Program, Stmt } from "./ast";
@@ -16,6 +17,19 @@ export class LoadError extends Error {
 }
 
 const STD_DIR = path.resolve(import.meta.dir, "../std");
+
+// Content-addressed parsed AST cache (skips re-lexing & re-parsing unchanged files)
+const PARSED_AST_CACHE = new Map<string, Program>();
+
+function parseCached(source: string): Program {
+  const hash = crypto.createHash("sha256").update(source).digest("hex");
+  const hit = PARSED_AST_CACHE.get(hash);
+  if (hit) return structuredClone(hit);
+  const parsed = parseSource(source);
+  if (PARSED_AST_CACHE.size > 512) PARSED_AST_CACHE.clear();
+  PARSED_AST_CACHE.set(hash, structuredClone(parsed));
+  return parsed;
+}
 
 function resolveImportPath(fromDir: string, importSpec: string): string {
   if (importSpec.startsWith("std/")) {
@@ -78,7 +92,7 @@ export function loadProgramFromFile(entryPath: string): Program {
 
     visiting.add(resolved);
     const source = fs.readFileSync(resolved, "utf8");
-    const prog = parseSource(source);
+    const prog = parseCached(source);
     const dir = path.dirname(resolved);
 
     // Compile-time per-package capability sandbox (pure by default!)
