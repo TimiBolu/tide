@@ -1,5 +1,6 @@
 import { parseSource } from "./parser";
 import { loadProgramFromFile } from "./loader";
+import { monomorphizeProgram } from "./monomorph";
 import { verifyProgram } from "./verifier";
 import { emitOdin } from "./emitter";
 import {
@@ -15,6 +16,7 @@ export * from "./ast";
 export { tokenize, LexError } from "./lexer";
 export { parseSource, ParseError } from "./parser";
 export { loadProgramFromFile, LoadError } from "./loader";
+export { monomorphizeProgram } from "./monomorph";
 export {
   verifyProgram,
   verifyProgramCollect,
@@ -62,7 +64,7 @@ export interface CompileResult {
  * Source (.tide) -> Lex/Parse -> Static Safety Verifier (TCB) -> Odin Emitter
  */
 export function compileTide(source: string): CompileResult {
-  const ast = parseSource(source);
+  const ast = monomorphizeProgram(parseSource(source));
   verifyProgram(ast);
   const odin = emitOdin(ast);
   return { ast, odin };
@@ -72,7 +74,7 @@ export function compileTide(source: string): CompileResult {
  * Compile a Tide entry file with full multi-file `import "..."` resolution.
  */
 export function compileTideFile(entryPath: string): CompileResult {
-  const ast = loadProgramFromFile(entryPath);
+  const ast = monomorphizeProgram(loadProgramFromFile(entryPath));
   verifyProgram(ast);
   const odin = emitOdin(ast);
   return { ast, odin };
@@ -101,7 +103,7 @@ export function runTideTestsFile(
   entryPath: string,
   opts?: InterpretOptions
 ): TestRunResult[] {
-  const ast = loadProgramFromFile(entryPath);
+  const ast = monomorphizeProgram(loadProgramFromFile(entryPath));
   verifyProgram(ast);
   return runProgramTests(ast, opts);
 }

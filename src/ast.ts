@@ -49,7 +49,7 @@ export type ArraySize = number | string; // literal int or const identifier
 
 export type ValueType =
   | { kind: "prim"; name: PrimitiveType }
-  | { kind: "named"; name: string }
+  | { kind: "named"; name: string; typeArgs?: ValueType[] }
   | { kind: "handle"; isolate: string }
   | { kind: "array"; size: ArraySize; elem: ValueType }
   | { kind: "fn"; params: ValueType[]; returnType: ReturnType };
@@ -100,6 +100,7 @@ export interface FieldDecl {
 
 export interface StructDecl {
   name: string;
+  typeParams?: string[];
   fields: FieldDecl[];
   exported?: boolean;
   span?: Span;
@@ -120,6 +121,7 @@ export interface VariantDecl {
 
 export interface UnionDecl {
   name: string;
+  typeParams?: string[];
   variants: VariantDecl[];
   exported?: boolean;
   span?: Span;
@@ -143,6 +145,7 @@ export interface ExternFuncDecl {
 
 export interface FuncDecl {
   name: string;
+  typeParams?: string[];
   params: ParamDecl[];
   returnType: ReturnType;
   body: Stmt[];
@@ -200,7 +203,7 @@ export type AssignOp =
   | ">>=";
 
 export type LValue =
-  | { kind: "var"; name: string; span?: Span }
+  | { kind: "var"; name: string; typeArgs?: ValueType[]; span?: Span }
   | { kind: "field"; target: LValue; field: string; span?: Span }
   | { kind: "index"; target: LValue; index: Expr; span?: Span };
 
@@ -334,7 +337,7 @@ export type Expr =
   | { kind: "string"; value: string; span?: Span }
   | { kind: "interp"; parts: (string | Expr)[]; span?: Span }
   | { kind: "bool"; value: boolean; span?: Span }
-  | { kind: "var"; name: string; span?: Span }
+  | { kind: "var"; name: string; typeArgs?: ValueType[]; span?: Span }
   | { kind: "borrow"; mut: boolean; target: LValue; span?: Span }
   | { kind: "unary"; op: UnaryOp; operand: Expr; span?: Span }
   | { kind: "binary"; op: BinaryOp; left: Expr; right: Expr; span?: Span }
@@ -342,7 +345,7 @@ export type Expr =
   | { kind: "field"; target: Expr; field: string; span?: Span }
   | { kind: "index"; target: Expr; index: Expr; span?: Span }
   | { kind: "slice_view"; target: Expr; start: Expr; end: Expr; span?: Span }
-  | { kind: "call"; func: string; args: Expr[]; span?: Span }
+  | { kind: "call"; func: string; typeArgs?: ValueType[]; args: Expr[]; span?: Span }
   | { kind: "member_call"; target: Expr; member: string; args: Expr[]; span?: Span }
   | { kind: "array_lit"; elements: Expr[]; span?: Span }
   | {
@@ -355,6 +358,7 @@ export type Expr =
   | {
       kind: "struct_init";
       name: string;
+      typeArgs?: ValueType[];
       fields: { name: string; value: Expr }[];
       span?: Span;
     }
@@ -402,8 +406,17 @@ export function typesEqual(
       return true;
     case "prim":
       return a.name === (b as { kind: "prim"; name: PrimitiveType }).name;
-    case "named":
-      return a.name === (b as { kind: "named"; name: string }).name;
+    case "named": {
+      const bn = b as { kind: "named"; name: string; typeArgs?: ValueType[] };
+      if (a.name !== bn.name) return false;
+      const aa = a.typeArgs ?? [];
+      const ba = bn.typeArgs ?? [];
+      if (aa.length !== ba.length) return false;
+      for (let i = 0; i < aa.length; i++) {
+        if (!typesEqual(aa[i]!, ba[i]!, resolveSize)) return false;
+      }
+      return true;
+    }
     case "handle":
       return a.isolate === (b as { kind: "handle"; isolate: string }).isolate;
     case "array": {
@@ -434,7 +447,9 @@ export function formatType(t: TideType | ReturnType): string {
     case "prim":
       return t.name;
     case "named":
-      return t.name;
+      return t.typeArgs && t.typeArgs.length > 0
+        ? `${t.name}<${t.typeArgs.map(formatType).join(", ")}>`
+        : t.name;
     case "handle":
       return `Handle<${t.isolate}>`;
     case "array":

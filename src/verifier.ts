@@ -1,3 +1,4 @@
+import { monomorphizeProgram } from "./monomorph";
 import {
   formatParamType,
   formatType,
@@ -173,7 +174,8 @@ export function verifyProgramCollect(prog: Program): VerificationError[] {
   }
 }
 
-export function verifyProgram(prog: Program): void {
+export function verifyProgram(rawProg: Program): void {
+  const prog = monomorphizeProgram(rawProg);
   const consts = new Map<string, ConstEntry>();
   const typeAliases = new Map<string, TypeAliasDecl>();
   const structs = new Map<string, StructDecl>();

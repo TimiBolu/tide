@@ -1,0 +1,77 @@
+import "std/result";
+
+struct Box<T> {
+    val: T;
+}
+
+struct Pair<A, B> {
+    first: A;
+    second: B;
+}
+
+function swap_box<T>(a: &mut Box<T>, b: &mut Box<T>): void {
+    let tmp = a.val;
+    a.val = b.val;
+    b.val = tmp;
+}
+
+function safe_divide(a: i32, b: i32): Result<i32, string> {
+    if (b == 0) {
+        return Result<i32, string>.Err("divide by zero");
+    }
+    return Result<i32, string>.Ok(a / b);
+}
+
+test "generic Option<T> and unwrap_or<T>" {
+    let present = Option<i32>.Some(42);
+    let missing = Option<i32>.None;
+    assert(unwrap_or<i32>(present, 0) == 42, "Some(42) unwraps to 42");
+    assert(unwrap_or<i32>(missing, 99) == 99, "None falls back to 99");
+
+    let label = Option<string>.Some("tide");
+    assert(unwrap_or<string>(label, "none") == "tide");
+}
+
+test "generic Result<T, E> and exhaustive match" {
+    let ok = safe_divide(84, 2);
+    let err = safe_divide(10, 0);
+    assert(result_or<i32, string>(ok, -1) == 42, "84 / 2 == 42");
+    assert(result_or<i32, string>(err, -1) == -1, "err falls back to -1");
+
+    var err_msg = "";
+    match (err) {
+        case Ok(_) { err_msg = "unexpected"; }
+        case Err(msg) { err_msg = msg; }
+    }
+    assert(err_msg == "divide by zero");
+}
+
+test "generic struct Pair<A, B>, nested generics, and json round-trip" {
+    let p = Pair<i32, string> { first: 7, second: "ocean" };
+    let wrapped = Option<Pair<i32, string>>.Some(p);
+    var score = 0;
+    match (wrapped) {
+        case Some(inner) { score = inner.first; }
+        case None { score = -1; }
+    }
+    assert(score == 7, "nested Option<Pair<i32, string>>");
+
+    let encoded = json(p);
+    let decoded = json_parse(Pair<i32, string>, encoded);
+    assert(decoded.first == 7);
+    assert(decoded.second == "ocean");
+}
+
+test "generic function with &mut Box<T> references (swap_box<T>)" {
+    var x = Box<i32> { val: 10 };
+    var y = Box<i32> { val: 25 };
+    swap_box<i32>(&mut x, &mut y);
+    assert(x.val == 25, "x.val should be 25");
+    assert(y.val == 10, "y.val should be 10");
+
+    var s1 = Box<string> { val: "first" };
+    var s2 = Box<string> { val: "second" };
+    swap_box<string>(&mut s1, &mut s2);
+    assert(s1.val == "second");
+    assert(s2.val == "first");
+}

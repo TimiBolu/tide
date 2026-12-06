@@ -1554,4 +1554,83 @@ describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
       expect(nativeOut).toContain("Worker finished with total = 42");
     }
   }, 20_000);
+
+  test("generics (structs, unions, functions, std/result) verify INV-1/INV-3 and match native Odin", () => {
+    // Arity mismatch rejected
+    expectInvariant(
+      `
+      struct Box<T> { val: T; }
+      function main(): void {
+        let b = Box<i32, string> { val: 1 };
+      }
+      `,
+      "TYPE"
+    );
+
+    // INV-3: aliasing &mut x, &mut x in generic swap_box<i32> is still caught!
+    expectInvariant(
+      `
+      struct Box<T> { val: T; }
+      function swap_box<T>(a: &mut Box<T>, b: &mut Box<T>): void {
+        let tmp = a.val;
+        a.val = b.val;
+        b.val = tmp;
+      }
+      function main(): void {
+        var x = Box<i32> { val: 1 };
+        swap_box<i32>(&mut x, &mut x);
+      }
+      `,
+      "INV-3"
+    );
+
+    // Run examples/generics_test.tide via tide test runner
+    const genResults = runTideTestsFile(
+      path.resolve(import.meta.dir, "../examples/generics_test.tide")
+    );
+    expect(genResults.length).toBe(4);
+    expect(genResults.every((r) => r.passed)).toBe(true);
+
+    // Differential check: generic structs + Result<T, E> + swap_box<T> compile natively to Odin and match interpreter
+    const src = `
+      struct Box<T> { val: T; }
+      struct Pair<A, B> {
+        first: A;
+        second: B;
+      }
+      union Result<T, E> {
+        Ok: T;
+        Err: E;
+      }
+      function swap_box<T>(a: &mut Box<T>, b: &mut Box<T>): void {
+        let tmp = a.val;
+        a.val = b.val;
+        b.val = tmp;
+      }
+      function main(): void {
+        var a = Box<i32> { val: 10 };
+        var b = Box<i32> { val: 32 };
+        swap_box<i32>(&mut a, &mut b);
+        let p = Pair<i32, string> { first: a.val + b.val, second: "ok" };
+        let r = Result<Pair<i32, string>, string>.Ok(p);
+        match (r) {
+          case Ok(v) { println(v.first, v.second); }
+          case Err(e) { println(e); }
+        }
+      }
+    `;
+    const { ast, odin } = compileTide(src);
+    const interp = interpretProgram(ast);
+    expect(interp.stdout).toBe("42 ok\n");
+
+    checkOdinOracle(odin, "generics_diff");
+    if (ODIN_BIN) {
+      const outOdin = "/tmp/tide_generics_diff.odin";
+      const outBin = "/tmp/tide_generics_diff_bin";
+      fs.writeFileSync(outOdin, odin, "utf8");
+      execSync(`"${ODIN_BIN}" build "${outOdin}" -file -out:"${outBin}"`, { stdio: "pipe" });
+      const odinOut = execSync(`"${outBin}"`, { encoding: "utf8" });
+      expect(odinOut).toBe(interp.stdout);
+    }
+  }, 20_000);
 });

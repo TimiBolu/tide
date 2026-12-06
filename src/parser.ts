@@ -290,9 +290,67 @@ class Parser {
     return { name, type, value, span: kw.span };
   }
 
+  private consumeClosingGt(msg?: string): boolean {
+    if (this.match("gt")) return true;
+    const tok = this.peek();
+    if (tok.kind === "shr") {
+      // Split '>>' into two '>' tokens for nested generics like Option<Pair<i32, string>>
+      this.tokens[this.pos] = {
+        kind: "gt",
+        lexeme: ">",
+        span: { line: tok.span.line, col: tok.span.col + 1 },
+      };
+      return true;
+    }
+    if (msg) {
+      throw new ParseError(tok.span, msg);
+    }
+    return false;
+  }
+
+  private parseTypeParams(): string[] | undefined {
+    if (!this.match("lt")) return undefined;
+    const params: string[] = [];
+    do {
+      params.push(this.expect("ident", "Expected type parameter name").lexeme);
+    } while (this.match("comma"));
+    this.consumeClosingGt("Expected '>' after type parameters");
+    return params;
+  }
+
+  private tryParseExprTypeArgs(): ValueType[] | undefined {
+    if (!this.check("lt")) return undefined;
+    const savedPos = this.pos;
+    const savedTokens = this.tokens.slice(this.pos, Math.min(this.tokens.length, this.pos + 32));
+    try {
+      this.advance(); // '<'
+      const args: ValueType[] = [];
+      do {
+        args.push(this.parseValueType());
+      } while (this.match("comma"));
+      if (!this.consumeClosingGt()) {
+        this.tokens.splice(savedPos, savedTokens.length, ...savedTokens);
+        this.pos = savedPos;
+        return undefined;
+      }
+      // Only commit as generic type args if immediately followed by '(', '{', or '.'
+      if (this.check("lparen") || this.check("lbrace") || this.check("dot")) {
+        return args;
+      }
+      this.tokens.splice(savedPos, savedTokens.length, ...savedTokens);
+      this.pos = savedPos;
+      return undefined;
+    } catch {
+      this.tokens.splice(savedPos, savedTokens.length, ...savedTokens);
+      this.pos = savedPos;
+      return undefined;
+    }
+  }
+
   private parseStructDecl(): StructDecl {
     const kw = this.expect("kw_struct");
     const name = this.expect("ident", "Expected struct name").lexeme;
+    const typeParams = this.parseTypeParams();
     this.expect("lbrace", "Expected '{' after struct name");
 
     const fields: FieldDecl[] = [];
@@ -305,7 +363,7 @@ class Parser {
     }
 
     this.expect("rbrace", "Expected '}' to close struct declaration");
-    return { name, fields, span: kw.span };
+    return { name, typeParams, fields, span: kw.span };
   }
 
   private parseEnumDecl(): EnumDecl {
@@ -327,6 +385,7 @@ class Parser {
   private parseUnionDecl(): UnionDecl {
     const kw = this.expect("kw_union");
     const name = this.expect("ident", "Expected union name").lexeme;
+    const typeParams = this.parseTypeParams();
     this.expect("lbrace", "Expected '{' after union name");
 
     const variants: VariantDecl[] = [];
@@ -341,7 +400,7 @@ class Parser {
     }
 
     this.expect("rbrace", "Expected '}' to close union declaration");
-    return { name, variants, span: kw.span };
+    return { name, typeParams, variants, span: kw.span };
   }
 
   private parseExternFuncDecl(): ExternFuncDecl {
@@ -385,6 +444,7 @@ class Parser {
   private parseFuncDecl(): FuncDecl {
     const kw = this.expect("kw_function");
     const name = this.expect("ident", "Expected function name").lexeme;
+    const typeParams = this.parseTypeParams();
     this.expect("lparen", "Expected '(' after function name");
 
     const params: ParamDecl[] = [];
@@ -399,7 +459,7 @@ class Parser {
     const returnType = this.parseReturnType();
     const body = this.parseBlock();
 
-    return { name, params, returnType, body, span: kw.span };
+    return { name, typeParams, params, returnType, body, span: kw.span };
   }
 
   private parseParamDecl(): ParamDecl {
@@ -457,7 +517,7 @@ class Parser {
     const tok = this.expect("ident", "Expected type name");
     if (tok.lexeme === "Handle" && this.match("lt")) {
       const isoTok = this.expect("ident", "Expected isolate name inside Handle<...>");
-      this.expect("gt", "Expected '>' after isolate name in Handle<...>");
+      this.consumeClosingGt("Expected '>' after isolate name in Handle<...>");
       return { kind: "handle", isolate: isoTok.lexeme };
     }
     if (PRIMITIVE_TYPES.has(tok.lexeme)) {
@@ -465,6 +525,14 @@ class Parser {
     }
     if (tok.lexeme === "void") {
       throw new ParseError(tok.span, "'void' is only valid as a function return type");
+    }
+    if (this.match("lt")) {
+      const typeArgs: ValueType[] = [];
+      do {
+        typeArgs.push(this.parseValueType());
+      } while (this.match("comma"));
+      this.consumeClosingGt(`Expected '>' after type arguments for '${tok.lexeme}'`);
+      return { kind: "named", name: tok.lexeme, typeArgs };
     }
     return { kind: "named", name: tok.lexeme };
   }
@@ -1074,9 +1142,10 @@ class Parser {
       return inner;
     }
 
-    // Identifier, CallExpr, or StructInit
+    // Identifier, CallExpr, or StructInit (with optional generic <T, U> type arguments)
     if (tok.kind === "ident") {
       this.advance();
+      const typeArgs = this.tryParseExprTypeArgs();
 
       if (this.match("lparen")) {
         const args: Expr[] = [];
@@ -1086,7 +1155,7 @@ class Parser {
           } while (this.match("comma"));
         }
         this.expect("rparen", "Expected ')' after call arguments");
-        return { kind: "call", func: tok.lexeme, args, span: tok.span };
+        return { kind: "call", func: tok.lexeme, typeArgs, args, span: tok.span };
       }
 
       if (this.check("lbrace")) {
@@ -1100,10 +1169,10 @@ class Parser {
           if (!this.match("comma")) break;
         }
         this.expect("rbrace", "Expected '}' to close struct literal");
-        return { kind: "struct_init", name: tok.lexeme, fields, span: tok.span };
+        return { kind: "struct_init", name: tok.lexeme, typeArgs, fields, span: tok.span };
       }
 
-      return { kind: "var", name: tok.lexeme, span: tok.span };
+      return { kind: "var", name: tok.lexeme, typeArgs, span: tok.span };
     }
 
     throw new ParseError(

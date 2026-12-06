@@ -1,0 +1,25 @@
+// Tide Standard Library — Generic Option<T> and Result<T, E>
+
+pub union Option<T> {
+    Some: T;
+    None;
+}
+
+pub union Result<T, E> {
+    Ok: T;
+    Err: E;
+}
+
+pub function unwrap_or<T>(opt: Option<T>, fallback: T): T {
+    match (opt) {
+        case Some(v) { return v; }
+        case None { return fallback; }
+    }
+}
+
+pub function result_or<T, E>(res: Result<T, E>, fallback: T): T {
+    match (res) {
+        case Ok(v) { return v; }
+        case Err(_) { return fallback; }
+    }
+}
