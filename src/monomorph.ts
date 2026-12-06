@@ -105,6 +105,7 @@ function desugarInferredConstructors(prog: Program): Program {
     }
     switch (expr.kind) {
       case "interp": return { ...expr, parts: expr.parts.map((p) => (typeof p === "string" ? p : rewriteExpr(p, retType))) };
+      case "tagged_template": return { ...expr, values: expr.values.map((v) => rewriteExpr(v, retType)) };
       case "unary": return { ...expr, operand: rewriteExpr(expr.operand, retType) };
       case "binary": return { ...expr, left: rewriteExpr(expr.left, retType), right: rewriteExpr(expr.right, retType) };
       case "coalesce": return { ...expr, left: rewriteExpr(expr.left, retType), right: rewriteExpr(expr.right, retType) };
@@ -464,6 +465,11 @@ export function monomorphizeProgram(rawProg: Program): Program {
         return inferConcreteType(expr.right, varTypes);
       case "embed":
         return { kind: "prim", name: "string" };
+      case "tagged_template": {
+        const fnDecl = prog.functions.find((f) => f.name === expr.tag);
+        if (fnDecl && fnDecl.returnType.kind !== "void") return fnDecl.returnType;
+        return undefined;
+      }
       case "array_lit": {
         const first = expr.elements[0] ? inferConcreteType(expr.elements[0], varTypes) : undefined;
         if (first && first.kind !== "slice" && first.kind !== "arena") {
@@ -743,6 +749,11 @@ export function monomorphizeProgram(rawProg: Program): Program {
         };
       case "embed":
         return expr;
+      case "tagged_template":
+        return {
+          ...expr,
+          values: expr.values.map((v) => substExpr(v, subst, varTypes)),
+        };
     }
   }
 

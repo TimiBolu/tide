@@ -1983,4 +1983,42 @@ line2\`;
       expect(odinOut).toBe("Hello from @embed!\n");
     }
   }, 20_000);
+
+  test("tagged template strings (oql`...`) auto-parameterize typed values in interpreter and native Odin", () => {
+    const src = `
+      struct Query {
+        text: string;
+        params: string;
+      }
+
+      fn oql(parts: string[], values: Json[]): Query {
+        var q = "";
+        var p = "{";
+        for (var i: i32 = 0; i < parts.len; i += 1) {
+          q = q + parts[i];
+          if (i < values.len) {
+            q = q + "\$p\${i}";
+            if (i > 0) { p = p + ","; }
+            p = p + \`"p\${i}":\${values[i].raw()}\`;
+          }
+        }
+        p = p + "}";
+        return Query { text: q, params: p };
+      }
+
+      fn main(): void {
+        let env = "prod";
+        let min_count: i64 = 5;
+        let active = true;
+        let q = oql\`incidents.where { .env == \${env} && .count >= \${min_count} && .active == \${active} }\`;
+        println(q.text);
+        println(q.params);
+      }
+    `;
+    runDifferential(
+      "tagged_template",
+      src,
+      `incidents.where { .env == $p0 && .count >= $p1 && .active == $p2 }\n{"p0":"prod","p1":5,"p2":true}\n`
+    );
+  }, 20_000);
 });

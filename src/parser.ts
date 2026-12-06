@@ -1231,10 +1231,15 @@ class Parser {
       return inner;
     }
 
-    // Identifier, CallExpr, or StructInit (with optional generic <T, U> type arguments)
+    // Identifier, CallExpr, TaggedTemplate, or StructInit (with optional generic <T, U> type arguments)
     if (tok.kind === "ident") {
       this.advance();
       const typeArgs = this.tryParseExprTypeArgs();
+
+      if (this.check("raw_string") && (!typeArgs || typeArgs.length === 0)) {
+        const rawTok = this.advance();
+        return this.parseTaggedTemplate(tok.lexeme, rawTok.lexeme, tok.span);
+      }
 
       if (this.match("lparen")) {
         const args: Expr[] = [];
@@ -1353,6 +1358,71 @@ class Parser {
     }
     this.expect("rbrace", "Expected '}' to close json object");
     return { kind: "json_obj", fields, span };
+  }
+
+  private parseTaggedTemplate(
+    tag: string,
+    raw: string,
+    span: Span
+  ): Extract<Expr, { kind: "tagged_template" }> {
+    const restoreDollar = (s: string) => s.replaceAll("\u0000ESC_DOLLAR\u0000", "$");
+    const parts: string[] = [];
+    const values: Expr[] = [];
+    let i = 0;
+    let literalBuf = "";
+    while (i < raw.length) {
+      if (raw[i] === "$" && raw[i + 1] === "{") {
+        parts.push(restoreDollar(literalBuf));
+        literalBuf = "";
+        i += 2;
+        let depth = 1;
+        let exprSrc = "";
+        while (i < raw.length && depth > 0) {
+          const ch = raw[i]!;
+          if (ch === '"') {
+            exprSrc += ch;
+            i++;
+            while (i < raw.length) {
+              const sc = raw[i]!;
+              exprSrc += sc;
+              i++;
+              if (sc === "\\" && i < raw.length) {
+                exprSrc += raw[i]!;
+                i++;
+              } else if (sc === '"') {
+                break;
+              }
+            }
+            continue;
+          }
+          if (ch === "`") {
+            exprSrc += ch;
+            i++;
+            while (i < raw.length) {
+              const sc = raw[i]!;
+              exprSrc += sc;
+              i++;
+              if (sc === "`") break;
+            }
+            continue;
+          }
+          if (ch === "{") depth++;
+          else if (ch === "}") depth--;
+          if (depth > 0) exprSrc += ch;
+          i++;
+        }
+        if (depth !== 0) {
+          throw new ParseError(span, "Unterminated '${...}' in tagged template");
+        }
+        const subParser = new Parser(tokenize(exprSrc));
+        values.push(subParser.parseExpr());
+      } else {
+        literalBuf += raw[i]!;
+        i++;
+      }
+    }
+    parts.push(restoreDollar(literalBuf));
+    return { kind: "tagged_template", tag, parts, values, span };
   }
 
   private parseStringOrInterp(raw: string, span: Span): Expr {

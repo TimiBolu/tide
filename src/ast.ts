@@ -407,6 +407,13 @@ export type Expr =
       kind: "embed";
       path: string;
       span?: Span;
+    }
+  | {
+      kind: "tagged_template";
+      tag: string;
+      parts: string[];
+      values: Expr[];
+      span?: Span;
     };
 
 // ============================================================================

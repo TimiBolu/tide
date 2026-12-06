@@ -1150,6 +1150,42 @@ export function interpretProgram(
       case "embed":
         return "";
 
+      case "tagged_template": {
+        const fn = funcs.get(expr.tag);
+        if (!fn) throw new RuntimeError(`Unknown template tag '${expr.tag}'`);
+        const partsSlice: SliceVal = {
+          __kind: "slice",
+          backing: expr.parts.slice(),
+          offset: 0,
+          len: expr.parts.length,
+        };
+        const valsSlice: SliceVal = {
+          __kind: "slice",
+          backing: expr.values.map((v) => {
+            const rv = evalExpr(v, env);
+            if (rv && typeof rv === "object" && (rv as any).__kind === "json") {
+              return rv;
+            }
+            return { __kind: "json", raw: JSON.stringify(runtimeValToPlain(rv)) } as JsonVal;
+          }),
+          offset: 0,
+          len: expr.values.length,
+        };
+        const callEnv = new Env();
+        callEnv.pushScope();
+        callEnv.define(fn.params[0]!.name, partsSlice);
+        callEnv.define(fn.params[1]!.name, valsSlice);
+        try {
+          runBlock(fn.body, callEnv);
+        } catch (sig) {
+          if (sig instanceof ReturnSignal) return sig.value;
+          throw sig;
+        } finally {
+          callEnv.popScope();
+        }
+        return undefined;
+      }
+
       case "call": {
         if (expr.func === "json_from") {
           return { __kind: "json", raw: evalExpr(expr.args[0]!, env) as string };

@@ -32,6 +32,8 @@ function resolveEmbedsExpr(expr: Expr, baseDir: string): Expr {
     }
     case "interp":
       return { ...expr, parts: expr.parts.map((p) => (typeof p === "string" ? p : resolveEmbedsExpr(p, baseDir))) };
+    case "tagged_template":
+      return { ...expr, values: expr.values.map((v) => resolveEmbedsExpr(v, baseDir)) };
     case "unary":
       return { ...expr, operand: resolveEmbedsExpr(expr.operand, baseDir) };
     case "binary":
@@ -352,6 +354,12 @@ function rewriteExpr(expr: Expr, fn: (e: Expr) => Expr): Expr {
       e = {
         ...e,
         parts: e.parts.map((p) => (typeof p === "string" ? p : rewriteExpr(p, fn))),
+      };
+      break;
+    case "tagged_template":
+      e = {
+        ...e,
+        values: e.values.map((v) => rewriteExpr(v, fn)),
       };
       break;
   }

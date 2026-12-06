@@ -1433,7 +1433,8 @@ export class TideLanguageServer {
               tok.lexeme === "println" ||
               tok.lexeme === "json_from" ||
               tok.lexeme === "assert" ||
-              next?.kind === "lparen"
+              next?.kind === "lparen" ||
+              next?.kind === "raw_string"
             ) {
               pushToken(line0, col0, len, TOKEN_TYPE_IDX.function);
             } else if (prev?.kind === "dot") {

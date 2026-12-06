@@ -296,6 +296,8 @@ function exprContainsCall(expr: Expr, names: Set<string>): boolean {
       return exprContainsCall(expr.source, names);
     case "interp":
       return expr.parts.some((p) => typeof p !== "string" && exprContainsCall(p, names));
+    case "tagged_template":
+      return names.has(expr.tag) || expr.values.some((v) => exprContainsCall(v, names));
     default:
       return false;
   }
@@ -311,6 +313,8 @@ function exprHasJson(expr: Expr, mode: "encode" | "parse"): boolean {
       return mode === "parse" || exprHasJson(expr.source, mode);
     case "interp":
       return expr.parts.some((p) => typeof p !== "string" && exprHasJson(p, mode));
+    case "tagged_template":
+      return (mode === "encode" && expr.values.length > 0) || expr.values.some((v) => exprHasJson(v, mode));
     case "call":
       return expr.args.some((a) => exprHasJson(a, mode));
     case "member_call":
@@ -457,6 +461,7 @@ function exprWalk(expr: Expr, pred: (e: Expr) => boolean): boolean {
   if (pred(expr)) return true;
   switch (expr.kind) {
     case "interp": return expr.parts.some((p) => typeof p !== "string" && exprWalk(p, pred));
+    case "tagged_template": return expr.values.some((v) => exprWalk(v, pred));
     case "unary": return exprWalk(expr.operand, pred);
     case "binary": return exprWalk(expr.left, pred) || exprWalk(expr.right, pred);
     case "coalesce": return exprWalk(expr.left, pred) || exprWalk(expr.right, pred);
@@ -674,6 +679,8 @@ function hoistTryExpr(
     }
     case "interp":
       return { ...expr, parts: expr.parts.map((p) => (typeof p === "string" ? p : hoistTryExpr(p, ctx, indent, lines))) };
+    case "tagged_template":
+      return { ...expr, values: expr.values.map((v) => hoistTryExpr(v, ctx, indent, lines)) };
     case "unary":
       return { ...expr, operand: hoistTryExpr(expr.operand, ctx, indent, lines) };
     case "binary":
@@ -972,6 +979,10 @@ function guessExprType(expr: Expr, ctx: EmitCtx): TideType | undefined {
       return guessExprType(expr.right, ctx);
     case "embed":
       return { kind: "prim", name: "string" };
+    case "tagged_template": {
+      const rt = ctx.global.funcReturnTypes.get(expr.tag);
+      return rt && rt.kind !== "void" ? rt : undefined;
+    }
     case "slice_view": {
       const base = guessExprType(expr.target, ctx);
       if (base?.kind === "prim" && base.name === "string") return base;
@@ -1343,6 +1354,20 @@ function emitExpr(expr: Expr, ctx: EmitCtx, expected?: TideType): string {
       return emitExpr(expr.expr, ctx);
     case "embed":
       return JSON.stringify("");
+    case "tagged_template": {
+      const partsArr = `[]string{${expr.parts.map((p) => JSON.stringify(p)).join(", ")}}`;
+      const valsArr = `[]string{${expr.values
+        .map((v) => {
+          const isRef = v.kind === "var" && ctx.refParams.has(v.name);
+          const vType = guessExprType(v, ctx);
+          if (vType?.kind === "prim" && vType.name === "Json") {
+            return `${emitExpr(v, ctx)}${isRef ? "^" : ""}`;
+          }
+          return `_tide_to_json(${emitExpr(v, ctx)}${isRef ? "^" : ""})`;
+        })
+        .join(", ")}}`;
+      return `${expr.tag}(${partsArr}, ${valsArr})`;
+    }
   }
 }
 
@@ -1645,6 +1670,7 @@ function collectFreeVarsInStmts(stmts: Stmt[], bound: Set<string>, out: Set<stri
       case "json_encode": visitExpr(e.value); break;
       case "json_parse": visitExpr(e.source); break;
       case "interp": for (const p of e.parts) if (typeof p !== "string") visitExpr(p); break;
+      case "tagged_template": for (const v of e.values) visitExpr(v); break;
     }
   };
   const visitLValue = (lv: LValue) => {

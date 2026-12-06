@@ -2584,6 +2584,38 @@ function inferExpr(
       return { type: { kind: "prim", name: "string" }, provenanceDepth: 0, isRef: false };
     }
 
+    case "tagged_template": {
+      const fn = ctx.funcs.get(expr.tag);
+      if (!fn) {
+        throw new VerificationError("SCOPE", `Unknown template tag function '${expr.tag}'`, expr.span);
+      }
+      if (fn.params.length !== 2) {
+        throw new VerificationError(
+          "TYPE",
+          `Template tag '${expr.tag}' must take 2 parameters (parts: string[], values: Json[]), got ${fn.params.length}`,
+          expr.span
+        );
+      }
+      const p0 = ctx.resolveType(fn.params[0]!.type.type);
+      const p1 = ctx.resolveType(fn.params[1]!.type.type);
+      const isStrSlice = p0.kind === "slice" && p0.elem.kind === "prim" && p0.elem.name === "string";
+      const isJsonSlice = p1.kind === "slice" && p1.elem.kind === "prim" && (p1.elem.name === "Json" || p1.elem.name === "string");
+      if (!isStrSlice || !isJsonSlice) {
+        throw new VerificationError(
+          "TYPE",
+          `Template tag '${expr.tag}' must have signature (parts: string[], values: Json[]), got (${formatType(p0)}, ${formatType(p1)})`,
+          expr.span
+        );
+      }
+      for (const v of expr.values) {
+        const vInfo = inferExpr(v, env, ctx);
+        if (vInfo.type.kind === "void") {
+          throw new VerificationError("TYPE", `Cannot interpolate 'void' inside tagged template '${expr.tag}'`, v.span);
+        }
+      }
+      return { type: ctx.resolveReturnType(fn.returnType), provenanceDepth: 0, isRef: false };
+    }
+
     case "call": {
       if (expr.func === "json_from") {
         if (expr.args.length !== 1) {
