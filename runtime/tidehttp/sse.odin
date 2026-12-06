@@ -8,7 +8,7 @@ import "core:sync"
 // ============================================================================
 // Server-Sent Events (SSE) Broker on Tina Isolates
 // - Up to 256 concurrent SSE subscribers (pre-allocated, zero GC)
-// - Publishes via Tina generational handles; automatically prunes stale clients
+// - Safe to call `sse_publish` from ANY thread (Tina isolates OR worker pool!)
 // - 25-second Timer Wheel keepalives (`: keepalive\n\n`)
 // ============================================================================
 
@@ -34,6 +34,8 @@ SseSubscriber :: struct {
 
 @(private)
 SseRingEntry :: struct {
+	topic:     [64]u8,
+	topic_len: u8,
 	event:     [32]u8,
 	event_len: u8,
 	data:      [1024]u8,
@@ -63,9 +65,12 @@ g_sse_pending: bool
 @(private, thread_local)
 g_sse_topic: string
 
+@(private, thread_local)
+g_in_worker: bool
+
 // Called from inside an `http_serve` handler to upgrade this connection to SSE.
 res_sse_subscribe :: proc(req_id: i32, topic: string) {
-	if req_id <= 0 || g_active_conn == nil do return
+	if req_id <= 0 || (g_active_conn == nil && !g_in_worker) do return
 	g_sse_pending = true
 	g_sse_topic = topic
 }
@@ -111,26 +116,16 @@ _sse_format_ring_entry :: proc(ring_idx: u32, dst: []u8) -> string {
 	return fmt.bprintf(dst, "data: %s\n\n", dt)
 }
 
-// Broadcast an SSE event to all matching subscribers (empty topic matches all).
-// Returns the number of subscribers notified.
-sse_publish :: proc(topic: string, event: string, data: string) -> i32 {
+@(private)
+_sse_fanout_ring_idx :: proc(ring_idx: u32) -> i32 {
 	targets: [SSE_MAX_SUBSCRIBERS]tina.Isolate_Handle
 	target_count := 0
-	ring_idx: u32
 
 	{
 		sync.mutex_lock(&_g_sse_mu)
 		defer sync.mutex_unlock(&_g_sse_mu)
-
-		ring_idx = _g_sse_ring_next % SSE_EVENT_RING_SIZE
-		_g_sse_ring_next += 1
-		e := &_g_sse_ring[ring_idx]
-		elen := min(len(event), len(e.event))
-		if elen > 0 do mem.copy(&e.event[0], raw_data(event), elen)
-		e.event_len = u8(elen)
-		dlen := min(len(data), len(e.data))
-		if dlen > 0 do mem.copy(&e.data[0], raw_data(data), dlen)
-		e.data_len = u16(dlen)
+		e := &_g_sse_ring[ring_idx % SSE_EVENT_RING_SIZE]
+		topic := string(e.topic[:e.topic_len])
 
 		for i in 0 ..< SSE_MAX_SUBSCRIBERS {
 			sub := &_g_sse_subs[i]
@@ -154,4 +149,43 @@ sse_publish :: proc(topic: string, event: string, data: string) -> i32 {
 		}
 	}
 	return sent
+}
+
+// Broadcast an SSE event to all matching subscribers (empty topic matches all).
+// Safe to call from worker threads, background watchers, or Tina isolates.
+sse_publish :: proc(topic: string, event: string, data: string) -> i32 {
+	ring_idx: u32
+	has_subs := false
+
+	{
+		sync.mutex_lock(&_g_sse_mu)
+		defer sync.mutex_unlock(&_g_sse_mu)
+
+		for i in 0 ..< SSE_MAX_SUBSCRIBERS {
+			if _g_sse_subs[i].active {
+				has_subs = true
+				break
+			}
+		}
+		if !has_subs do return 0
+
+		ring_idx = _g_sse_ring_next % SSE_EVENT_RING_SIZE
+		_g_sse_ring_next += 1
+		e := &_g_sse_ring[ring_idx]
+		tlen := min(len(topic), len(e.topic))
+		if tlen > 0 do mem.copy(&e.topic[0], raw_data(topic), tlen)
+		e.topic_len = u8(tlen)
+		elen := min(len(event), len(e.event))
+		if elen > 0 do mem.copy(&e.event[0], raw_data(event), elen)
+		e.event_len = u8(elen)
+		dlen := min(len(data), len(e.data))
+		if dlen > 0 do mem.copy(&e.data[0], raw_data(data), dlen)
+		e.data_len = u16(dlen)
+	}
+
+	if g_in_worker || g_active_conn == nil {
+		_wp_queue_sse_broadcast(ring_idx)
+		return 1
+	}
+	return _sse_fanout_ring_idx(ring_idx)
 }
