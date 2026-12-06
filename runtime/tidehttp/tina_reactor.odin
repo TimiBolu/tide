@@ -51,6 +51,15 @@ g_tina_addr: [4]u8
 @(private = "file")
 g_tina_port: u16
 
+@(private = "file")
+g_tina_shards: int
+
+@(private = "file")
+g_listeners: [8]tina.Isolate_Handle
+
+@(private = "file")
+g_rr_cursor: int
+
 @(private, thread_local)
 g_active_conn: ^ConnIsolate
 
@@ -60,6 +69,7 @@ g_fetch_pending: bool
 @(private = "file")
 ListenerIsolate :: struct {
 	listen_fd: tina.FD_Handle,
+	shard_idx: int,
 }
 
 @(private = "file")
@@ -145,8 +155,41 @@ fetch_post :: proc(req_id: i32, host: string, port: i32, path: string, body: str
 // ============================================================================
 
 @(private = "file")
+_spawn_local_conn :: proc(client_fd: tina.FD_Handle) {
+	init_args := ConnInitArgs{client_fd = client_fd}
+	spec := tina.Spawn_Spec {
+		group_id     = 0,
+		type_id      = HTTP_CONN_TYPE,
+		restart_type = .temporary,
+		args_size    = u8(size_of(ConnInitArgs)),
+		handoff_mode = .Full,
+		handoff_fd   = client_fd,
+	}
+	mem.copy(raw_data(spec.args_payload[:]), &init_args, size_of(ConnInitArgs))
+	res := tina.ctx_spawn(spec)
+	if _, ok := res.(tina.Spawn_Error); ok {
+		_ = tina.ctx_close_fd(client_fd)
+	}
+}
+
+@(private = "file")
 _listener_init :: proc(self_raw: rawptr, args: []u8) -> tina.Isolate_Transition {
 	self := tina.self_as(ListenerIsolate, self_raw)
+	self_h := tina.ctx_self_handle()
+	my_shard := int(tina.extract_shard_id(self_h))
+	self.shard_idx = my_shard
+	self.listen_fd = tina.FD_HANDLE_NONE
+	if my_shard >= 0 && my_shard < len(g_listeners) {
+		sync.atomic_store(&g_listeners[my_shard], self_h)
+	}
+
+	// On macOS, SO_REUSEPORT does not load-balance TCP accepts across sockets.
+	// Bind on shard 0 only and round-robin accepted FDs across shards via Tina FD handoff.
+	when ODIN_OS == .Darwin {
+		if my_shard > 0 {
+			return tina.ISOLATE_TRANSITION_WAIT_MESSAGE
+		}
+	}
 
 	fd, serr := tina.ctx_socket(.AF_INET, .STREAM, .TCP)
 	if serr != .None {
@@ -155,7 +198,9 @@ _listener_init :: proc(self_raw: rawptr, args: []u8) -> tina.Isolate_Transition 
 	self.listen_fd = fd
 
 	_ = tina.ctx_setsockopt(fd, .SOL_SOCKET, .SO_REUSEADDR, true)
-	_ = tina.ctx_setsockopt(fd, .SOL_SOCKET, .SO_REUSEPORT, true)
+	when ODIN_OS != .Darwin {
+		_ = tina.ctx_setsockopt(fd, .SOL_SOCKET, .SO_REUSEPORT, true)
+	}
 
 	bind_addr := tina.Socket_Address_Inet4 {
 		address = g_tina_addr,
@@ -183,25 +228,32 @@ _listener_handler :: proc(self_raw: rawptr, message: ^tina.Message) -> tina.Isol
 	if message.tag == tina.IO_TAG_ACCEPT_COMPLETE {
 		if message.io.result >= 0 && message.io.fd != tina.FD_HANDLE_NONE {
 			client_fd := message.io.fd
-			init_args := ConnInitArgs{client_fd = client_fd}
-			spec := tina.Spawn_Spec {
-				group_id     = 0,
-				type_id      = HTTP_CONN_TYPE,
-				restart_type = .temporary,
-				args_size    = u8(size_of(ConnInitArgs)),
-				handoff_mode = .Full,
-				handoff_fd   = client_fd,
+			handed_off := false
+			when ODIN_OS == .Darwin {
+				if self.listen_fd != tina.FD_HANDLE_NONE && g_tina_shards > 1 {
+					target := g_rr_cursor % g_tina_shards
+					g_rr_cursor += 1
+					if target > 0 {
+						dst := sync.atomic_load(&g_listeners[target])
+						if dst != tina.ISOLATE_HANDLE_NONE {
+							if tina.ctx_fd_handoff(dst, client_fd) == .ok {
+								handed_off = true
+							}
+						}
+					}
+				}
 			}
-			mem.copy(raw_data(spec.args_payload[:]), &init_args, size_of(ConnInitArgs))
-			res := tina.ctx_spawn(spec)
-			if _, ok := res.(tina.Spawn_Error); ok {
-				_ = tina.ctx_close_fd(client_fd)
+			if !handed_off {
+				_spawn_local_conn(client_fd)
 			}
 		}
-		if tina.ctx_submit_io(tina.IoOp_Accept{listen_fd = self.listen_fd}) != .ok {
-			return tina.transition_to_crash(.None)
+		if self.listen_fd != tina.FD_HANDLE_NONE {
+			if tina.ctx_submit_io(tina.IoOp_Accept{listen_fd = self.listen_fd}) != .ok {
+				return tina.transition_to_crash(.None)
+			}
+			return tina.ISOLATE_TRANSITION_WAIT_IO
 		}
-		return tina.ISOLATE_TRANSITION_WAIT_IO
+		return tina.ISOLATE_TRANSITION_WAIT_MESSAGE
 	}
 
 	return tina.ISOLATE_TRANSITION_WAIT_MESSAGE
@@ -668,6 +720,11 @@ serve :: proc(host: string, port: i32, shards: i32, handler: HttpHandlerFn) {
 
 	n_shards := shards > 0 ? int(shards) : 1
 	if n_shards > 8 do n_shards = 8
+	g_tina_shards = n_shards
+	g_rr_cursor = 0
+	for i in 0 ..< len(g_listeners) {
+		g_listeners[i] = tina.ISOLATE_HANDLE_NONE
+	}
 
 	max_conns_per_shard :: 256
 
@@ -732,6 +789,7 @@ serve :: proc(host: string, port: i32, shards: i32, handler: HttpHandlerFn) {
 		scratch_memory_size       = 2 * 1024 * 1024,
 		fd_table_slot_count       = max_conns_per_shard * 2 + 32,
 		fd_entry_size             = size_of(tina.FD_Entry),
+		fd_handoff_entry_count    = n_shards > 1 ? 64 : 0,
 		supervision_groups_max    = 4,
 		reactor_buffer_slot_count = max_conns_per_shard,
 		reactor_buffer_slot_size  = 16384,

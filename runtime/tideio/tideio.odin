@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:os"
 import "core:strconv"
 import "core:strings"
+import "core:sync"
 
 read_file :: proc(path: string) -> string {
 	data, ok := os.read_entire_file(path, context.temp_allocator)
@@ -30,14 +31,18 @@ get_env :: proc(key: string, fallback: string) -> string {
 }
 
 @(private = "file")
-g_kv_keys: [64]string
+g_kv_mu: sync.RW_Mutex
 @(private = "file")
-g_kv_vals: [64]string
+g_kv_keys: [256]string
+@(private = "file")
+g_kv_vals: [256]string
 @(private = "file")
 g_kv_len: int = 0
 
-// Lock-free startup config cache (populate once in main() before starting workers).
+// Thread-safe in-memory KV cache (RWLock-protected for fast concurrent reads).
 kv_set :: proc(key: string, val: string) {
+	sync.rw_mutex_lock(&g_kv_mu)
+	defer sync.rw_mutex_unlock(&g_kv_mu)
 	for i in 0 ..< g_kv_len {
 		if g_kv_keys[i] == key {
 			g_kv_vals[i] = strings.clone(val)
@@ -52,12 +57,31 @@ kv_set :: proc(key: string, val: string) {
 }
 
 kv_get :: proc(key: string, fallback: string) -> string {
+	sync.rw_mutex_shared_lock(&g_kv_mu)
+	defer sync.rw_mutex_shared_unlock(&g_kv_mu)
 	for i in 0 ..< g_kv_len {
 		if g_kv_keys[i] == key {
 			return g_kv_vals[i]
 		}
 	}
 	return fallback
+}
+
+kv_clear_prefix :: proc(prefix: string) {
+	sync.rw_mutex_lock(&g_kv_mu)
+	defer sync.rw_mutex_unlock(&g_kv_mu)
+	w := 0
+	for i in 0 ..< g_kv_len {
+		if strings.has_prefix(g_kv_keys[i], prefix) {
+			continue
+		}
+		if w != i {
+			g_kv_keys[w] = g_kv_keys[i]
+			g_kv_vals[w] = g_kv_vals[i]
+		}
+		w += 1
+	}
+	g_kv_len = w
 }
 
 append_line :: proc(base: string, line: string) -> string {
