@@ -183,6 +183,9 @@ export function emitOdin(prog: Program): string {
   // Structs
   for (const s of prog.structs) {
     lines.push(`${s.name} :: struct {`);
+    for (const emb of s.embeds ?? []) {
+      lines.push(`    using _use_${emb.name}: ${emb.name},`);
+    }
     for (const f of s.fields) {
       lines.push(`    ${f.name}: ${emitTideType(f.type)},`);
     }
@@ -941,8 +944,8 @@ function guessExprType(expr: Expr, ctx: EmitCtx): TideType | undefined {
         return { kind: "prim", name: "Json" };
       }
       if (base?.kind === "named") {
-        const s = ctx.global.structs.get(base.name);
-        return s?.fields.find((f) => f.name === expr.field)?.type;
+        const ft = findEmbedFieldType(base.name, expr.field, ctx.global);
+        return ft;
       }
       return undefined;
     }
@@ -953,7 +956,7 @@ function guessExprType(expr: Expr, ctx: EmitCtx): TideType | undefined {
       const base = guessExprType(expr.target, ctx);
       if (base?.kind === "prim" && (base.name === "string" || base.name === "Json")) {
         const m = expr.member;
-        if (m === "trim" || m === "lower" || m === "upper" || m === "slice" || m === "str" || m === "raw") {
+        if (m === "trim" || m === "lower" || m === "upper" || m === "slice" || m === "str" || m === "raw" || m === "compact") {
           return { kind: "prim", name: "string" };
         }
         if (m === "i64" || m === "parse_i64") return { kind: "prim", name: "i64" };
@@ -963,8 +966,11 @@ function guessExprType(expr: Expr, ctx: EmitCtx): TideType | undefined {
         }
       }
       if (base?.kind === "named") {
-        const rt = ctx.global.funcReturnTypes.get(`${base.name}__${expr.member}`);
-        return rt && rt.kind !== "void" ? rt : undefined;
+        const found = findEmbedMethod(base.name, expr.member, ctx.global);
+        if (found) {
+          const rt = ctx.global.funcReturnTypes.get(found.mangled);
+          return rt && rt.kind !== "void" ? rt : undefined;
+        }
       }
       return undefined;
     }
@@ -1222,19 +1228,25 @@ function emitExpr(expr: Expr, ctx: EmitCtx, expected?: TideType): string {
         if (m === "parse_i64") return `_tide_erg_io.str_parse_i64(${tStr}, i64(${emitExpr(expr.args[0]!, ctx)}))`;
       }
       if (targetType?.kind === "named") {
-        const mangled = `${targetType.name}__${m}`;
-        const mParams = ctx.global.funcParams.get(mangled);
-        if (mParams) {
-          const selfParam = mParams[0];
+        const found = findEmbedMethod(targetType.name, m, ctx.global);
+        if (found) {
+          const selfParam = found.params[0];
           const isRefTarget = expr.target.kind === "var" && ctx.refParams.has(expr.target.name);
-          let selfArg = tStr;
-          if (selfParam?.kind === "ref" && !isRefTarget) {
-            selfArg = `&${tStr}`;
-          } else if (selfParam?.kind === "value" && isRefTarget) {
-            selfArg = `${tStr}^`;
+          const chainSuffix = found.chain.length > 0 ? `.${found.chain.join(".")}` : "";
+          let selfArg = `${tStr}${chainSuffix}`;
+          if (found.chain.length > 0) {
+            if (selfParam?.kind === "ref") {
+              selfArg = `&${tStr}${chainSuffix}`;
+            }
+          } else {
+            if (selfParam?.kind === "ref" && !isRefTarget) {
+              selfArg = `&${tStr}`;
+            } else if (selfParam?.kind === "value" && isRefTarget) {
+              selfArg = `${tStr}^`;
+            }
           }
           const rest = expr.args.map((a) => emitExpr(a, ctx));
-          return `${mangled}(${[selfArg, ...rest].join(", ")})`;
+          return `${found.mangled}(${[selfArg, ...rest].join(", ")})`;
         }
       }
       return `${tStr}.${m}(${expr.args.map((a) => emitExpr(a, ctx)).join(", ")})`;
@@ -1302,23 +1314,9 @@ function emitExpr(expr: Expr, ctx: EmitCtx, expected?: TideType): string {
       return `make([]${emitValueType(expr.elemType)}, ${emitExpr(expr.count, ctx)}, ${allocExpr})`;
     }
     case "struct_init": {
-      const sDecl = ctx.global.structs.get(expr.name);
       const provided = new Map<string, Expr>();
       for (const f of expr.fields) provided.set(f.name, f.value);
-      const parts: string[] = [];
-      if (sDecl) {
-        for (const fDecl of sDecl.fields) {
-          const v = provided.get(fDecl.name) ?? fDecl.defaultValue;
-          if (v) {
-            parts.push(`${fDecl.name} = ${emitExpr(v, ctx, fDecl.type)}`);
-          }
-        }
-      } else {
-        for (const f of expr.fields) {
-          parts.push(`${f.name} = ${emitExpr(f.value, ctx)}`);
-        }
-      }
-      return `${expr.name}{${parts.join(", ")}}`;
+      return emitStructLiteral(expr.name, provided, ctx);
     }
     case "json_obj":
       return `_tide_to_json(${emitAnonJsonStruct(expr, ctx)})`;
@@ -1369,6 +1367,71 @@ function emitExpr(expr: Expr, ctx: EmitCtx, expected?: TideType): string {
       return `${expr.tag}(${partsArr}, ${valsArr})`;
     }
   }
+}
+
+function findEmbedFieldType(
+  structName: string,
+  fieldName: string,
+  global: GlobalCtx,
+  seen = new Set<string>()
+): TideType | undefined {
+  if (seen.has(structName)) return undefined;
+  seen.add(structName);
+  const s = global.structs.get(structName);
+  if (!s) return undefined;
+  const direct = s.fields.find((f) => f.name === fieldName);
+  if (direct) return direct.type;
+  for (const emb of s.embeds ?? []) {
+    const found = findEmbedFieldType(emb.name, fieldName, global, seen);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+function findEmbedMethod(
+  structName: string,
+  methodName: string,
+  global: GlobalCtx,
+  seen = new Set<string>()
+): { mangled: string; chain: string[]; params: ParamType[] } | undefined {
+  if (seen.has(structName)) return undefined;
+  seen.add(structName);
+  const mangled = `${structName}__${methodName}`;
+  const params = global.funcParams.get(mangled);
+  if (params) return { mangled, chain: [], params };
+  const s = global.structs.get(structName);
+  for (const emb of s?.embeds ?? []) {
+    const sub = findEmbedMethod(emb.name, methodName, global, seen);
+    if (sub) {
+      return { mangled: sub.mangled, chain: [`_use_${emb.name}`, ...sub.chain], params: sub.params };
+    }
+  }
+  return undefined;
+}
+
+function emitStructLiteral(
+  structName: string,
+  provided: Map<string, Expr>,
+  ctx: EmitCtx
+): string {
+  const sDecl = ctx.global.structs.get(structName);
+  const parts: string[] = [];
+  if (sDecl) {
+    for (const emb of sDecl.embeds ?? []) {
+      parts.push(`_use_${emb.name} = ${emitStructLiteral(emb.name, provided, ctx)}`);
+    }
+    for (const fDecl of sDecl.fields) {
+      const v = provided.get(fDecl.name) ?? fDecl.defaultValue;
+      if (v) {
+        parts.push(`${fDecl.name} = ${emitExpr(v, ctx, fDecl.type)}`);
+      }
+    }
+  } else {
+    for (const [k, v] of provided) {
+      parts.push(`${k} = ${emitExpr(v, ctx)}`);
+    }
+  }
+  return `${structName}{${parts.join(", ")}}`;
 }
 
 const ODIN_RESERVED_FIELDS = new Set([

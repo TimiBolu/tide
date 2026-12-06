@@ -2021,4 +2021,41 @@ line2\`;
       `incidents.where { .env == $p0 && .count >= $p1 && .active == $p2 }\n{"p0":"prod","p1":5,"p2":true}\n`
     );
   }, 20_000);
+
+  test("struct embedding (use Base;) promotes fields, defaults, and impl methods in interpreter and native Odin", () => {
+    const src = `
+      struct QueryBase {
+        table: string = "";
+        clause: string = "";
+      }
+
+      impl QueryBase {
+        fn where(self, field: string, val: string): QueryBase {
+          return QueryBase { table: self.table, clause: field + "=" + val };
+        }
+        fn render(self): string {
+          return self.table + ":" + self.clause;
+        }
+      }
+
+      struct EventsTable {
+        use QueryBase;
+        tag: string = "v2";
+      }
+
+      impl EventsTable {
+        fn for_incident(self, id: string): QueryBase {
+          return self.where("incident", id);
+        }
+      }
+
+      fn main(): void {
+        let events = EventsTable { table: "events" };
+        let q1 = events.where("env", "prod").render();
+        let q2 = events.for_incident("inc_1").render();
+        println("\${events.table}|\${events.tag}|\${q1}|\${q2}");
+      }
+    `;
+    runDifferential("struct_embed", src, `events|v2|events:env=prod|events:incident=inc_1\n`);
+  }, 20_000);
 });

@@ -951,9 +951,21 @@ export function interpretProgram(
         }
         if (target && typeof target === "object" && (target as any).__kind === "struct") {
           const sName = (target as StructVal).name;
-          const mangled = `${sName}__${m}`;
-          const mFn = funcs.get(mangled);
-          if (mFn) {
+          const findMethod = (name: string, seen = new Set<string>()): string | undefined => {
+            if (seen.has(name)) return undefined;
+            seen.add(name);
+            const cand = `${name}__${m}`;
+            if (funcs.has(cand)) return cand;
+            const sd = structs.get(name);
+            for (const emb of sd?.embeds ?? []) {
+              const found = findMethod(emb.name, seen);
+              if (found) return found;
+            }
+            return undefined;
+          };
+          const mangled = findMethod(sName);
+          const mFn = mangled ? funcs.get(mangled) : undefined;
+          if (mFn && mangled) {
             const selfArg: Expr =
               mFn.params[0]?.type.kind === "ref" && expr.target.kind === "var"
                 ? { kind: "borrow", mut: mFn.params[0].type.mut, target: { kind: "var", name: expr.target.name } }
@@ -1047,14 +1059,21 @@ export function interpretProgram(
 
       case "struct_init": {
         const fields: Record<string, RuntimeVal> = {};
-        const sDecl = structs.get(expr.name);
-        if (sDecl) {
-          for (const df of sDecl.fields) {
+        const applyDefaults = (name: string, seen = new Set<string>()) => {
+          if (seen.has(name)) return;
+          seen.add(name);
+          const sd = structs.get(name);
+          if (!sd) return;
+          for (const emb of sd.embeds ?? []) {
+            applyDefaults(emb.name, seen);
+          }
+          for (const df of sd.fields) {
             if (df.defaultValue) {
               fields[df.name] = cloneValue(evalExpr(df.defaultValue, env));
             }
           }
-        }
+        };
+        applyDefaults(expr.name);
         for (const f of expr.fields) {
           fields[f.name] = cloneValue(evalExpr(f.value, env));
         }

@@ -76,7 +76,7 @@
 ] @keyword
 
 ((identifier) @keyword
-  (#match? @keyword "^(pub|struct|union|impl|extern|fn|mut|match|arena|defer|isolate|parallel|task|test)$"))
+  (#match? @keyword "^(pub|struct|union|impl|use|extern|fn|mut|match|arena|defer|isolate|parallel|task|test)$"))
 
 ((identifier) @variable.special
   (#match? @variable.special "^(self|sender)$"))

@@ -361,7 +361,15 @@ class Parser {
     this.expect("lbrace", "Expected '{' after struct name");
 
     const fields: FieldDecl[] = [];
+    const embeds: { name: string; span?: Span }[] = [];
     while (!this.check("rbrace") && !this.check("eof")) {
+      if (this.check("ident") && this.peek().lexeme === "use" && this.peek(1).kind === "ident") {
+        const useTok = this.advance();
+        const baseTok = this.expect("ident", "Expected struct name after 'use'");
+        this.expect("semi", "Expected ';' after 'use' embed");
+        embeds.push({ name: baseTok.lexeme, span: useTok.span });
+        continue;
+      }
       const fTok = this.expect("ident", "Expected field name");
       this.expect("colon", "Expected ':' after field name");
       const type = this.parseTideType();
@@ -374,7 +382,7 @@ class Parser {
     }
 
     this.expect("rbrace", "Expected '}' to close struct declaration");
-    return { name, typeParams, fields, span: kw.span };
+    return { name, typeParams, fields, embeds: embeds.length > 0 ? embeds : undefined, span: kw.span };
   }
 
   private parseEnumDecl(): EnumDecl {

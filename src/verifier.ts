@@ -344,6 +344,16 @@ export function verifyProgram(rawProg: Program): void {
       }
       validateValueType(f.type, ctx, f.span);
     }
+    if ("embeds" in s && s.embeds) {
+      for (const emb of s.embeds) {
+        if (emb.name === s.name) {
+          throw new VerificationError("TYPE", `Struct '${s.name}' cannot embed itself`, emb.span);
+        }
+        if (!ctx.structs.has(emb.name)) {
+          throw new VerificationError("TYPE", `Unknown embedded struct '${emb.name}' in '${s.name}'`, emb.span);
+        }
+      }
+    }
   }
 
   // 3. Validate enums
@@ -1621,6 +1631,37 @@ function verifyMatchStmt(
   return allReturn;
 }
 
+function allStructFields(s: StructDecl, ctx: ProgramCtx, seen = new Set<string>()): FieldDecl[] {
+  if (seen.has(s.name)) return [];
+  seen.add(s.name);
+  const out: FieldDecl[] = [...s.fields];
+  const names = new Set(out.map((f) => f.name));
+  for (const emb of s.embeds ?? []) {
+    const base = ctx.structs.get(emb.name);
+    if (!base) continue;
+    for (const bf of allStructFields(base, ctx, seen)) {
+      if (!names.has(bf.name)) {
+        names.add(bf.name);
+        out.push(bf);
+      }
+    }
+  }
+  return out;
+}
+
+function findStructMethod(structName: string, methodName: string, ctx: ProgramCtx, seen = new Set<string>()): FuncSig | undefined {
+  if (seen.has(structName)) return undefined;
+  seen.add(structName);
+  const direct = ctx.funcs.get(`${structName}__${methodName}`);
+  if (direct) return direct;
+  const s = ctx.structs.get(structName);
+  for (const emb of s?.embeds ?? []) {
+    const found = findStructMethod(emb.name, methodName, ctx, seen);
+    if (found) return found;
+  }
+  return undefined;
+}
+
 function resolveLValueType(
   lv: LValue,
   env: ScopeEnv,
@@ -1651,7 +1692,7 @@ function resolveLValueType(
         );
       }
       const s = ctx.structs.get(baseType.name)!;
-      const field = s.fields.find((f) => f.name === lv.field);
+      const field = allStructFields(s, ctx).find((f) => f.name === lv.field);
       if (!field) {
         throw new VerificationError(
           "TYPE",
@@ -2025,7 +2066,7 @@ function inferExpr(
         );
       }
       const s = ctx.structs.get(targetInfo.type.name)!;
-      const field = s.fields.find((f) => f.name === expr.field);
+      const field = allStructFields(s, ctx).find((f) => f.name === expr.field);
       if (!field) {
         throw new VerificationError(
           "TYPE",
@@ -2165,10 +2206,9 @@ function inferExpr(
         }
       }
 
-      // User `impl StructName` method call: target.method(args...) -> StructName__method(self, args...)
+      // User `impl StructName` method call (including promoted methods from `use Base;` embeds)
       if (targetInfo.type.kind === "named") {
-        const mangled = `${targetInfo.type.name}__${expr.member}`;
-        const mFn = ctx.funcs.get(mangled);
+        const mFn = findStructMethod(targetInfo.type.name, expr.member, ctx);
         if (mFn) {
           const hasSelf = mFn.params.length > 0 && mFn.params[0]!.name === "self";
           const expectedArgCount = hasSelf ? mFn.params.length - 1 : mFn.params.length;
@@ -2420,7 +2460,8 @@ function inferExpr(
         }
         provided.set(f.name, f.value);
       }
-      for (const declField of s.fields) {
+      const allFields = allStructFields(s, ctx);
+      for (const declField of allFields) {
         const valExpr = provided.get(declField.name) ?? declField.defaultValue;
         if (!valExpr) {
           throw new VerificationError(
@@ -2447,7 +2488,7 @@ function inferExpr(
         }
       }
       for (const name of provided.keys()) {
-        if (!s.fields.some((f) => f.name === name)) {
+        if (!allFields.some((f) => f.name === name)) {
           throw new VerificationError(
             "TYPE",
             `Unknown field '${name}' in '${expr.name}' initializer`,

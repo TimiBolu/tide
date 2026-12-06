@@ -105,6 +105,7 @@ export interface StructDecl {
   name: string;
   typeParams?: string[];
   fields: FieldDecl[];
+  embeds?: { name: string; span?: Span }[];
   exported?: boolean;
   span?: Span;
 }
