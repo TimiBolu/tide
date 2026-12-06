@@ -86,6 +86,8 @@ ConnIsolate :: struct {
 	up_body_len:   u16,
 	large_resp:    []u8,
 	large_off:     int,
+	recv_buf:      []u8,
+	recv_len:      int,
 }
 
 // ============================================================================
@@ -245,6 +247,11 @@ _conn_close :: #force_inline proc(self: ^ConnIsolate) -> tina.Isolate_Transition
 		self.large_resp = nil
 		self.large_off = 0
 	}
+	if len(self.recv_buf) > 0 {
+		delete(self.recv_buf, runtime.default_allocator())
+		self.recv_buf = nil
+		self.recv_len = 0
+	}
 	if self.phase == .Sse_Streaming {
 		_sse_unregister(tina.ctx_self_handle())
 	}
@@ -371,7 +378,10 @@ _finish_upstream_callback :: proc(self: ^ConnIsolate, status: i32, body: string)
 		active     = true,
 	}
 	if cb != nil {
+		prev_alloc := context.allocator
+		context.allocator = context.temp_allocator
 		cb(1, status, body)
+		context.allocator = prev_alloc
 	}
 	return _flush_client_response(self)
 }
@@ -397,7 +407,66 @@ _conn_handler :: proc(self_raw: rawptr, message: ^tina.Message) -> tina.Isolate_
 		}
 
 		data := tina.ctx_read_io_slot(message.io.buffer_index, u32(message.io.result))
-		raw := string(data)
+		raw: string
+		if len(self.recv_buf) > 0 {
+			need := self.recv_len + len(data)
+			if need > len(self.recv_buf) {
+				nb := make([]u8, max(need, len(self.recv_buf) * 2), runtime.default_allocator())
+				copy(nb[:self.recv_len], self.recv_buf[:self.recv_len])
+				delete(self.recv_buf, runtime.default_allocator())
+				self.recv_buf = nb
+			}
+			copy(self.recv_buf[self.recv_len:need], data)
+			self.recv_len = need
+			raw = string(self.recv_buf[:self.recv_len])
+		} else {
+			raw = string(data)
+		}
+
+		// Handle split-packet HTTP requests (headers in packet 1, body in packet 2)
+		hdr_end := strings.index(raw, "\r\n\r\n")
+		if hdr_end < 0 {
+			if len(self.recv_buf) == 0 {
+				self.recv_buf = make([]u8, max(len(data) * 2, 4096), runtime.default_allocator())
+				copy(self.recv_buf[:len(data)], data)
+				self.recv_len = len(data)
+			}
+			if tina.ctx_submit_io(tina.IoOp_Recv{fd = self.fd, buffer_size_max = 16384}) != .ok {
+				return _conn_close(self)
+			}
+			return tina.ISOLATE_TRANSITION_WAIT_IO
+		}
+		// Check Content-Length to ensure full POST/PATCH body has arrived
+		cl_val := 0
+		head_part := raw[:hdr_end]
+		if cl_idx := strings.index(strings.to_lower(head_part, context.temp_allocator), "content-length:"); cl_idx >= 0 {
+			rest := head_part[cl_idx + 15:]
+			if nl := strings.index(rest, "\r\n"); nl >= 0 {
+				rest = rest[:nl]
+			}
+			if v, ok := strconv.parse_int(strings.trim_space(rest)); ok && v > 0 {
+				cl_val = v
+			}
+		}
+		body_have := len(raw) - (hdr_end + 4)
+		if cl_val > 0 && body_have < cl_val {
+			if len(self.recv_buf) == 0 {
+				total_need := hdr_end + 4 + cl_val
+				self.recv_buf = make([]u8, total_need, runtime.default_allocator())
+				copy(self.recv_buf[:len(data)], data)
+				self.recv_len = len(data)
+			}
+			if tina.ctx_submit_io(tina.IoOp_Recv{fd = self.fd, buffer_size_max = 16384}) != .ok {
+				return _conn_close(self)
+			}
+			return tina.ISOLATE_TRANSITION_WAIT_IO
+		}
+		defer if len(self.recv_buf) > 0 {
+			delete(self.recv_buf, runtime.default_allocator())
+			self.recv_buf = nil
+			self.recv_len = 0
+		}
+
 		ta := context.temp_allocator
 
 		sync.atomic_add(&g_server.req_count, 1)
@@ -600,7 +669,7 @@ serve :: proc(host: string, port: i32, shards: i32, handler: HttpHandlerFn) {
 	n_shards := shards > 0 ? int(shards) : 1
 	if n_shards > 8 do n_shards = 8
 
-	max_conns_per_shard :: 512
+	max_conns_per_shard :: 256
 
 	types := [2]tina.IsolateTypeDescriptor {
 		{

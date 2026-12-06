@@ -29,6 +29,37 @@ get_env :: proc(key: string, fallback: string) -> string {
 	return val
 }
 
+@(private = "file")
+g_kv_keys: [64]string
+@(private = "file")
+g_kv_vals: [64]string
+@(private = "file")
+g_kv_len: int = 0
+
+// Lock-free startup config cache (populate once in main() before starting workers).
+kv_set :: proc(key: string, val: string) {
+	for i in 0 ..< g_kv_len {
+		if g_kv_keys[i] == key {
+			g_kv_vals[i] = strings.clone(val)
+			return
+		}
+	}
+	if g_kv_len < len(g_kv_keys) {
+		g_kv_keys[g_kv_len] = strings.clone(key)
+		g_kv_vals[g_kv_len] = strings.clone(val)
+		g_kv_len += 1
+	}
+}
+
+kv_get :: proc(key: string, fallback: string) -> string {
+	for i in 0 ..< g_kv_len {
+		if g_kv_keys[i] == key {
+			return g_kv_vals[i]
+		}
+	}
+	return fallback
+}
+
 append_line :: proc(base: string, line: string) -> string {
 	return strings.concatenate({base, line, "\n"}, context.temp_allocator)
 }

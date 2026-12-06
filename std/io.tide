@@ -5,6 +5,8 @@ extern "tide:tideio" function write_file(path: string, content: string): bool as
 extern "tide:tideio" function file_exists(path: string): bool as io_file_exists;
 extern "tide:tideio" function delete_file(path: string): bool as io_delete_file;
 extern "tide:tideio" function get_env(key: string, fallback: string): string as io_env;
+extern "tide:tideio" function kv_set(key: string, val: string): void as io_kv_set;
+extern "tide:tideio" function kv_get(key: string, fallback: string): string as io_kv_get;
 extern "tide:tideio" function args_len(): i32 as io_args_len;
 extern "tide:tideio" function arg_at(i: i32): string as io_arg;
 extern "tide:tideio" function read_stdin_line(): string as io_read_stdin_line;
