@@ -106,6 +106,7 @@ function desugarInferredConstructors(prog: Program): Program {
     switch (expr.kind) {
       case "interp": return { ...expr, parts: expr.parts.map((p) => (typeof p === "string" ? p : rewriteExpr(p, retType))) };
       case "tagged_template": return { ...expr, values: expr.values.map((v) => rewriteExpr(v, retType)) };
+      case "match_expr": return { ...expr, subject: rewriteExpr(expr.subject, retType), arms: expr.arms.map((a) => ({ ...a, value: rewriteExpr(a.value, retType) })) };
       case "unary": return { ...expr, operand: rewriteExpr(expr.operand, retType) };
       case "binary": return { ...expr, left: rewriteExpr(expr.left, retType), right: rewriteExpr(expr.right, retType) };
       case "coalesce": return { ...expr, left: rewriteExpr(expr.left, retType), right: rewriteExpr(expr.right, retType) };
@@ -470,6 +471,10 @@ export function monomorphizeProgram(rawProg: Program): Program {
         if (fnDecl && fnDecl.returnType.kind !== "void") return fnDecl.returnType;
         return undefined;
       }
+      case "array_zero":
+        return { kind: "array", size: expr.size, elem: expr.elemType };
+      case "match_expr":
+        return expr.arms.length > 0 ? inferConcreteType(expr.arms[0]!.value, varTypes) : undefined;
       case "array_lit": {
         const first = expr.elements[0] ? inferConcreteType(expr.elements[0], varTypes) : undefined;
         if (first && first.kind !== "slice" && first.kind !== "arena") {
@@ -753,6 +758,17 @@ export function monomorphizeProgram(rawProg: Program): Program {
         return {
           ...expr,
           values: expr.values.map((v) => substExpr(v, subst, varTypes)),
+        };
+      case "array_zero":
+        return {
+          ...expr,
+          elemType: substValueType(expr.elemType, subst, expr.span),
+        };
+      case "match_expr":
+        return {
+          ...expr,
+          subject: substExpr(expr.subject, subst, varTypes),
+          arms: expr.arms.map((a) => ({ ...a, value: substExpr(a.value, subst, varTypes) })),
         };
     }
   }

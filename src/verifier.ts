@@ -2625,6 +2625,89 @@ function inferExpr(
       return { type: { kind: "prim", name: "string" }, provenanceDepth: 0, isRef: false };
     }
 
+    case "array_zero": {
+      const resolvedSize = ctx.resolveSize(expr.size);
+      if (resolvedSize === undefined || resolvedSize <= 0) {
+        throw new VerificationError("TYPE", `Array size '${expr.size}' must be a positive integer constant`, expr.span);
+      }
+      validateValueType(expr.elemType, ctx, expr.span);
+      return {
+        type: { kind: "array", size: expr.size, elem: ctx.resolveValueType(expr.elemType) },
+        provenanceDepth: 0,
+        isRef: false,
+      };
+    }
+
+    case "match_expr": {
+      if (expr.arms.length === 0) {
+        throw new VerificationError("INV-5", `Match expression must have at least one arm`, expr.span);
+      }
+      const subjInfo = inferExpr(expr.subject, env, ctx);
+      const subjType = ctx.resolveReturnType(subjInfo.type);
+      const isPrim = subjType.kind === "prim" && (isIntType(subjType) || subjType.name === "string" || subjType.name === "bool");
+      const enumDecl = subjType.kind === "named" ? ctx.enums.get(subjType.name) : undefined;
+      const unionDecl = subjType.kind === "named" ? ctx.unions.get(subjType.name) : undefined;
+      if (!isPrim && !enumDecl && !unionDecl) {
+        throw new VerificationError("TYPE", `Cannot match on type '${formatType(subjType)}'`, expr.span);
+      }
+      let hasDefault = false;
+      const covered = new Set<string>();
+      let resultType: ReturnType | undefined;
+      for (const arm of expr.arms) {
+        env.pushScope();
+        try {
+          if (arm.kind === "default") {
+            hasDefault = true;
+          } else if (unionDecl && arm.variant) {
+            const vDecl = unionDecl.variants.find((v) => v.name === arm.variant);
+            if (!vDecl) {
+              throw new VerificationError("TYPE", `Union '${unionDecl.name}' has no variant '${arm.variant}'`, arm.span);
+            }
+            covered.add(arm.variant);
+            if (arm.binding && vDecl.payload) {
+              const pType = ctx.resolveType(vDecl.payload);
+              env.declare(arm.binding, {
+                paramType: { kind: "value", type: pType },
+                mutable: false,
+                declDepth: env.scopeDepth,
+                provenanceDepth: 0,
+              }, arm.span);
+            }
+          } else if (enumDecl && arm.variant) {
+            if (!enumDecl.variants.some((v) => v.name === arm.variant)) {
+              throw new VerificationError("TYPE", `Enum '${enumDecl.name}' has no variant '${arm.variant}'`, arm.span);
+            }
+            covered.add(arm.variant);
+          }
+          const valInfo = inferExpr(arm.value, env, ctx, resultType ?? expected);
+          const vt = ctx.resolveReturnType(valInfo.type);
+          if (!resultType) {
+            resultType = vt;
+          } else if (!typesEqual(resultType, vt, ctx.resolveSize)) {
+            throw new VerificationError(
+              "TYPE",
+              `Match expression arm type mismatch: expected '${formatType(resultType)}', got '${formatType(vt)}'`,
+              arm.span
+            );
+          }
+        } finally {
+          env.popScope();
+        }
+      }
+      if (!hasDefault) {
+        if (isPrim) {
+          throw new VerificationError("INV-5", `Non-exhaustive match expression on '${formatType(subjType)}': add a 'default => ...' arm`, expr.span);
+        }
+        if (enumDecl && enumDecl.variants.some((v) => !covered.has(v.name))) {
+          throw new VerificationError("INV-5", `Non-exhaustive match expression on enum '${enumDecl.name}'`, expr.span);
+        }
+        if (unionDecl && unionDecl.variants.some((v) => !covered.has(v.name))) {
+          throw new VerificationError("INV-5", `Non-exhaustive match expression on union '${unionDecl.name}'`, expr.span);
+        }
+      }
+      return { type: resultType!, provenanceDepth: 0, isRef: false };
+    }
+
     case "tagged_template": {
       const fn = ctx.funcs.get(expr.tag);
       if (!fn) {
@@ -2658,6 +2741,23 @@ function inferExpr(
     }
 
     case "call": {
+      if (expr.func === "clamp") {
+        if (expr.args.length !== 3) {
+          throw new VerificationError("TYPE", `clamp(val, lo, hi) expects 3 arguments, got ${expr.args.length}`, expr.span);
+        }
+        const vInfo = inferExpr(expr.args[0]!, env, ctx, expected);
+        const loInfo = inferExpr(expr.args[1]!, env, ctx, vInfo.type);
+        const hiInfo = inferExpr(expr.args[2]!, env, ctx, vInfo.type);
+        if (!isNumericType(vInfo.type) || !typesEqual(vInfo.type, loInfo.type) || !typesEqual(vInfo.type, hiInfo.type)) {
+          throw new VerificationError(
+            "TYPE",
+            `clamp(val, lo, hi) requires matching numeric types, got (${formatType(vInfo.type)}, ${formatType(loInfo.type)}, ${formatType(hiInfo.type)})`,
+            expr.span
+          );
+        }
+        return { type: vInfo.type, provenanceDepth: 0, isRef: false };
+      }
+
       if (expr.func === "json_from") {
         if (expr.args.length !== 1) {
           throw new VerificationError("TYPE", `'json_from' expects 1 string argument`, expr.span);

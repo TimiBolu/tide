@@ -415,7 +415,28 @@ export type Expr =
       parts: string[];
       values: Expr[];
       span?: Span;
+    }
+  | {
+      kind: "array_zero";
+      size: ArraySize;
+      elemType: ValueType;
+      span?: Span;
+    }
+  | {
+      kind: "match_expr";
+      subject: Expr;
+      arms: MatchExprArm[];
+      span?: Span;
     };
+
+export interface MatchExprArm {
+  kind: "case" | "default";
+  variant?: string;
+  binding?: string;
+  literal?: MatchLiteral;
+  value: Expr;
+  span?: Span;
+}
 
 // ============================================================================
 // Type Utilities

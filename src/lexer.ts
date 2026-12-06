@@ -86,6 +86,7 @@ export type TokenKind =
   | "percent"
   | "question"
   | "question_question"
+  | "fat_arrow"
   | "at"
   | "eof";
 
@@ -428,6 +429,7 @@ export function tokenize(source: string): Token[] {
     const two = ch + peek(1);
     const twoCharMap: Record<string, TokenKind> = {
       "..": "dot_dot",
+      "=>": "fat_arrow",
       "&&": "and_and",
       "||": "or_or",
       "==": "eq_eq",

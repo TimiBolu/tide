@@ -293,6 +293,10 @@ function guessType(
       if (fn && fn.returnType.kind !== "void") return fn.returnType;
       return undefined;
     }
+    case "array_zero":
+      return { kind: "array", size: expr.size, elem: expr.elemType };
+    case "match_expr":
+      return expr.arms.length > 0 ? guessType(expr.arms[0]!.value, localTypes, prog) : undefined;
     case "var": {
       const lt = localTypes.get(expr.name);
       if (lt) return lt;
@@ -328,6 +332,7 @@ function guessType(
       return undefined;
     }
     case "call": {
+      if (expr.func === "clamp") return guessType(expr.args[0]!, localTypes, prog);
       if (expr.func === "json_from") return { kind: "prim", name: "Json" };
       const fn = prog.functions.find((f) => f.name === expr.func);
       if (fn && fn.returnType.kind !== "void") return fn.returnType;

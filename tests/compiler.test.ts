@@ -2058,4 +2058,44 @@ line2\`;
     `;
     runDifferential("struct_embed", src, `events|v2|events:env=prod|events:incident=inc_1\n`);
   }, 20_000);
+
+  test("[N]T{} zero arrays, arena.alloc(), for..in ranges, match expr, and clamp() match natively", () => {
+    const src = `
+      struct Bucket {
+        count: i32 = 0;
+        sum: i64 = 0;
+      }
+
+      fn window_sec(w: string): i64 {
+        let sec: i64 = match (w) {
+          case "1h" => 3600,
+          case "7d" => 604800,
+          default => 86400
+        };
+        return sec;
+      }
+
+      fn main(): void {
+        var buckets = [4]Bucket{};
+        var total = 0;
+        for (i in 0..4) {
+          buckets[i].count = i + 1;
+          buckets[i].sum = (i as i64) * 10;
+          total += buckets[i].count;
+        }
+        var inc_sum = 0;
+        for (k in 1..=4) {
+          inc_sum += k;
+        }
+        arena scratch {
+          var nums = scratch.alloc(i32, 3);
+          nums[0] = clamp(-5, 0, 10);
+          nums[1] = clamp(7, 0, 10);
+          nums[2] = clamp(42, 0, 10);
+          println("\${window_sec("1h")}|\${window_sec("24h")}|\${total}|\${inc_sum}|\${nums[0]},\${nums[1]},\${nums[2]}");
+        }
+      }
+    `;
+    runDifferential("ergo_sugars", src, `3600|86400|10|10|0,7,10\n`);
+  }, 20_000);
 });

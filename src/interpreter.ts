@@ -1166,6 +1166,42 @@ export function interpretProgram(
         throw { __tide_try_err: inner };
       }
 
+      case "array_zero": {
+        const n = typeof expr.size === "number" ? expr.size : (consts.get(expr.size) as number);
+        return {
+          __kind: "array",
+          items: Array.from({ length: n }, () => defaultValueFor(expr.elemType)),
+        };
+      }
+
+      case "match_expr": {
+        const subj = evalExpr(expr.subject, env);
+        for (const arm of expr.arms) {
+          if (arm.kind === "default") {
+            return evalExpr(arm.value, env);
+          }
+          if (arm.literal) {
+            if (subj === arm.literal.value) return evalExpr(arm.value, env);
+          } else if (subj && typeof subj === "object") {
+            if (subj.__kind === "enum" && subj.variant === arm.variant) {
+              return evalExpr(arm.value, env);
+            }
+            if (subj.__kind === "union" && subj.variant === arm.variant) {
+              env.pushScope();
+              try {
+                if (arm.binding && subj.payload !== undefined) {
+                  env.define(arm.binding, cloneValue(subj.payload));
+                }
+                return evalExpr(arm.value, env);
+              } finally {
+                env.popScope();
+              }
+            }
+          }
+        }
+        throw new RuntimeError("Non-exhaustive match expression");
+      }
+
       case "embed":
         return "";
 
@@ -1206,6 +1242,12 @@ export function interpretProgram(
       }
 
       case "call": {
+        if (expr.func === "clamp") {
+          const v = evalExpr(expr.args[0]!, env) as number;
+          const lo = evalExpr(expr.args[1]!, env) as number;
+          const hi = evalExpr(expr.args[2]!, env) as number;
+          return Math.min(Math.max(v, lo), hi);
+        }
         if (expr.func === "json_from") {
           return { __kind: "json", raw: evalExpr(expr.args[0]!, env) as string };
         }

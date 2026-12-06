@@ -34,6 +34,12 @@ function resolveEmbedsExpr(expr: Expr, baseDir: string): Expr {
       return { ...expr, parts: expr.parts.map((p) => (typeof p === "string" ? p : resolveEmbedsExpr(p, baseDir))) };
     case "tagged_template":
       return { ...expr, values: expr.values.map((v) => resolveEmbedsExpr(v, baseDir)) };
+    case "match_expr":
+      return {
+        ...expr,
+        subject: resolveEmbedsExpr(expr.subject, baseDir),
+        arms: expr.arms.map((a) => ({ ...a, value: resolveEmbedsExpr(a.value, baseDir) })),
+      };
     case "unary":
       return { ...expr, operand: resolveEmbedsExpr(expr.operand, baseDir) };
     case "binary":
@@ -360,6 +366,13 @@ function rewriteExpr(expr: Expr, fn: (e: Expr) => Expr): Expr {
       e = {
         ...e,
         values: e.values.map((v) => rewriteExpr(v, fn)),
+      };
+      break;
+    case "match_expr":
+      e = {
+        ...e,
+        subject: rewriteExpr(e.subject, fn),
+        arms: e.arms.map((a) => ({ ...a, value: rewriteExpr(a.value, fn) })),
       };
       break;
   }
