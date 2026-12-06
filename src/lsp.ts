@@ -189,6 +189,72 @@ function extractLeadingComment(sourceText: string, line1Based: number): string |
 // Lightweight Expression Type Guesser (for Hover, Dot-Completion, Locals)
 // ============================================================================
 
+function substGenericType(t: TideType, typeParams?: string[], typeArgs?: ValueType[]): TideType {
+  if (!typeParams || !typeArgs || typeParams.length === 0) return t;
+  const sub = new Map<string, ValueType>();
+  for (let i = 0; i < typeParams.length; i++) {
+    if (typeArgs[i]) sub.set(typeParams[i]!, typeArgs[i]!);
+  }
+  const apply = (vt: ValueType): ValueType => {
+    if (vt.kind === "named") {
+      if (sub.has(vt.name) && (!vt.typeArgs || vt.typeArgs.length === 0)) return sub.get(vt.name)!;
+      if (vt.typeArgs && vt.typeArgs.length > 0) {
+        return { ...vt, typeArgs: vt.typeArgs.map(apply) };
+      }
+    }
+    if (vt.kind === "array") return { ...vt, elem: apply(vt.elem) };
+    return vt;
+  };
+  if (t.kind === "slice") return { kind: "slice", elem: apply(t.elem) };
+  if (t.kind === "arena") return t;
+  return apply(t);
+}
+
+function collectStructFields(structName: string, prog: Program, seen = new Set<string>()): FieldDecl[] {
+  if (seen.has(structName)) return [];
+  seen.add(structName);
+  const s = prog.structs.find((st) => st.name === structName);
+  if (!s) return [];
+  const out: FieldDecl[] = [...s.fields];
+  const names = new Set(out.map((f) => f.name));
+  for (const emb of s.embeds ?? []) {
+    for (const bf of collectStructFields(emb.name, prog, seen)) {
+      if (!names.has(bf.name)) {
+        names.add(bf.name);
+        out.push(bf);
+      }
+    }
+  }
+  return out;
+}
+
+function collectStructMethods(structName: string, prog: Program, seen = new Set<string>()): { name: string; fn: FuncDecl }[] {
+  if (seen.has(structName)) return [];
+  seen.add(structName);
+  const out: { name: string; fn: FuncDecl }[] = [];
+  const names = new Set<string>();
+  const prefix = `${structName}__`;
+  for (const f of prog.functions) {
+    if (f.name.startsWith(prefix)) {
+      const mName = f.name.slice(prefix.length);
+      if (!names.has(mName)) {
+        names.add(mName);
+        out.push({ name: mName, fn: f });
+      }
+    }
+  }
+  const s = prog.structs.find((st) => st.name === structName);
+  for (const emb of s?.embeds ?? []) {
+    for (const bm of collectStructMethods(emb.name, prog, seen)) {
+      if (!names.has(bm.name)) {
+        names.add(bm.name);
+        out.push(bm);
+      }
+    }
+  }
+  return out;
+}
+
 function guessType(
   expr: Expr,
   localTypes: Map<string, TideType>,
@@ -202,11 +268,31 @@ function guessType(
     case "char":
       return { kind: "prim", name: "u8" };
     case "string":
+    case "interp":
+    case "embed":
     case "json_obj":
     case "json_encode":
       return { kind: "prim", name: "string" };
     case "bool":
       return { kind: "prim", name: "bool" };
+    case "coalesce":
+      return guessType(expr.right, localTypes, prog);
+    case "try": {
+      const inner = guessType(expr.expr, localTypes, prog);
+      if (inner?.kind === "named") {
+        const uDecl = (prog.unions ?? []).find((u) => u.name === inner.name);
+        const okVar = uDecl?.variants.find((v) => v.name === "Ok" || v.name === "Some");
+        if (uDecl && okVar?.payload) {
+          return substGenericType(okVar.payload, uDecl.typeParams, inner.typeArgs);
+        }
+      }
+      return undefined;
+    }
+    case "tagged_template": {
+      const fn = prog.functions.find((f) => f.name === expr.tag);
+      if (fn && fn.returnType.kind !== "void") return fn.returnType;
+      return undefined;
+    }
     case "var": {
       const lt = localTypes.get(expr.name);
       if (lt) return lt;
@@ -228,7 +314,7 @@ function guessType(
     case "cast":
       return expr.targetType;
     case "struct_init":
-      return { kind: "named", name: expr.name };
+      return { kind: "named", name: expr.name, typeArgs: expr.typeArgs };
     case "alloc":
       return { kind: "slice", elem: expr.elemType };
     case "json_parse":
@@ -242,6 +328,7 @@ function guessType(
       return undefined;
     }
     case "call": {
+      if (expr.func === "json_from") return { kind: "prim", name: "Json" };
       const fn = prog.functions.find((f) => f.name === expr.func);
       if (fn && fn.returnType.kind !== "void") return fn.returnType;
       const ex = (prog.externs ?? []).find((f) => f.name === expr.func);
@@ -253,8 +340,25 @@ function guessType(
     case "member_call": {
       if (expr.target.kind === "var") {
         if ((prog.unions ?? []).some((u) => u.name === expr.target.name)) {
-          return { kind: "named", name: expr.target.name };
+          return { kind: "named", name: expr.target.name, typeArgs: expr.target.typeArgs };
         }
+      }
+      const base = guessType(expr.target, localTypes, prog);
+      const resolved = base ? resolveAlias(base, prog) : undefined;
+      if (resolved?.kind === "prim" && (resolved.name === "string" || resolved.name === "Json")) {
+        const m = expr.member;
+        if (m === "trim" || m === "lower" || m === "upper" || m === "slice" || m === "str" || m === "raw" || m === "compact") {
+          return { kind: "prim", name: "string" };
+        }
+        if (m === "i64" || m === "parse_i64") return { kind: "prim", name: "i64" };
+        if (m === "index_of") return { kind: "prim", name: "i32" };
+        if (m === "bool" || m === "is_valid" || m === "has" || m === "contains" || m === "starts_with" || m === "ends_with") {
+          return { kind: "prim", name: "bool" };
+        }
+      }
+      if (resolved?.kind === "named") {
+        const mEntry = collectStructMethods(resolved.name, prog).find((x) => x.name === expr.member);
+        if (mEntry && mEntry.fn.returnType.kind !== "void") return mEntry.fn.returnType;
       }
       return undefined;
     }
@@ -265,20 +369,24 @@ function guessType(
           return { kind: "named", name: expr.target.name };
         }
         if ((prog.unions ?? []).some((u) => u.name === expr.target.name)) {
-          return { kind: "named", name: expr.target.name };
+          return { kind: "named", name: expr.target.name, typeArgs: expr.target.typeArgs };
         }
       }
       const base = guessType(expr.target, localTypes, prog);
       const resolved = base ? resolveAlias(base, prog) : undefined;
+      if (resolved?.kind === "prim" && resolved.name === "Json") {
+        return { kind: "prim", name: "Json" };
+      }
       if (resolved?.kind === "named") {
-        const s = prog.structs.find((st) => st.name === resolved.name);
-        return s?.fields.find((f) => f.name === expr.field)?.type;
+        const f = collectStructFields(resolved.name, prog).find((x) => x.name === expr.field);
+        return f?.type;
       }
       return undefined;
     }
     case "index": {
       const base = guessType(expr.target, localTypes, prog);
       if (base?.kind === "prim" && base.name === "string") return { kind: "prim", name: "u8" };
+      if (base?.kind === "prim" && base.name === "Json") return { kind: "prim", name: "Json" };
       if (base?.kind === "slice" || base?.kind === "array") return base.elem;
       return undefined;
     }
@@ -505,14 +613,36 @@ export class TideLanguageServer {
     };
 
     const visited = new Set<string>([path.resolve(entryPath)]);
-    const appendMod = (mod: Program) => {
-      merged.consts!.push(...(mod.consts ?? []));
-      merged.typeAliases!.push(...(mod.typeAliases ?? []));
-      merged.structs.push(...mod.structs);
-      merged.enums!.push(...(mod.enums ?? []));
-      merged.unions!.push(...(mod.unions ?? []));
-      merged.externs!.push(...(mod.externs ?? []));
-      merged.functions.push(...mod.functions);
+    const seenConsts = new Set<string>();
+    const seenAliases = new Set<string>();
+    const seenStructs = new Set<string>();
+    const seenEnums = new Set<string>();
+    const seenUnions = new Set<string>();
+    const seenExterns = new Set<string>();
+    const seenFuncs = new Set<string>();
+
+    const appendMod = (mod: Program, isLive = false) => {
+      for (const c of mod.consts ?? []) {
+        if (isLive || !seenConsts.has(c.name)) { seenConsts.add(c.name); merged.consts!.push(c); }
+      }
+      for (const a of mod.typeAliases ?? []) {
+        if (isLive || !seenAliases.has(a.name)) { seenAliases.add(a.name); merged.typeAliases!.push(a); }
+      }
+      for (const s of mod.structs) {
+        if (isLive || !seenStructs.has(s.name)) { seenStructs.add(s.name); merged.structs.push(s); }
+      }
+      for (const e of mod.enums ?? []) {
+        if (isLive || !seenEnums.has(e.name)) { seenEnums.add(e.name); merged.enums!.push(e); }
+      }
+      for (const u of mod.unions ?? []) {
+        if (isLive || !seenUnions.has(u.name)) { seenUnions.add(u.name); merged.unions!.push(u); }
+      }
+      for (const ex of mod.externs ?? []) {
+        if (isLive || !seenExterns.has(ex.name)) { seenExterns.add(ex.name); merged.externs!.push(ex); }
+      }
+      for (const f of mod.functions) {
+        if (isLive || !seenFuncs.has(f.name)) { seenFuncs.add(f.name); merged.functions.push(f); }
+      }
     };
 
     for (const imp of liveAst.imports ?? []) {
@@ -539,7 +669,7 @@ export class TideLanguageServer {
       importedSymbols.push(...this.extractSymbols(parseSource(depText), depUri, depText));
     }
 
-    appendMod(liveAst);
+    appendMod(liveAst, true);
     return { program: merged, importedSymbols };
   }
 
@@ -629,16 +759,17 @@ export class TideLanguageServer {
                   ? (fullProg.unions ?? []).find((u) => u.name === subjT.name)
                   : undefined;
               for (const arm of s.arms) {
-                if (arm.binding && arm.variant && unionDecl) {
+                if (arm.binding && arm.variant && unionDecl && subjT?.kind === "named") {
                   const v = unionDecl.variants.find((x) => x.name === arm.variant);
                   if (v?.payload) {
-                    localTypes.set(arm.binding, v.payload);
-                    const typeStr = formatType(v.payload);
+                    const instPayload = substGenericType(v.payload, unionDecl.typeParams, subjT.typeArgs);
+                    localTypes.set(arm.binding, instPayload);
+                    const typeStr = formatType(instPayload);
                     locals.push({
                       name: arm.binding,
                       category: "match",
                       typeStr,
-                      typeObj: v.payload,
+                      typeObj: instPayload,
                       mutable: false,
                       span: arm.span ?? { line: startLine, col: 1 },
                       detail: `(match binding) ${arm.binding}: ${typeStr}`,
@@ -1103,33 +1234,86 @@ export class TideLanguageServer {
     const doc = this.docs.get(uri);
     const prog = doc?.mergedProg ?? doc?.ast;
 
-    // Check for dot-completion (`task.`, `TokKind.`, `slice.`)
+    // Check for dot-completion (`task.`, `self.events.`, `TokKind.`, `slice.`, `str.`, `doc.`)
     if (doc && pos && prog) {
       const lines = doc.text.split("\n");
       const before = (lines[pos.line] ?? "").slice(0, pos.character);
-      const dotMatch = /([A-Za-z_][A-Za-z0-9_]*)\.[A-Za-z0-9_]*$/.exec(before);
+      const dotMatch = /([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\.[A-Za-z0-9_]*$/.exec(before);
       if (dotMatch) {
-        const owner = dotMatch[1]!;
+        const chain = dotMatch[1]!.split(".");
+        const owner = chain[0]!;
         const scope = this.findScopeAt(doc, pos.line);
         const local = scope?.locals.find((l) => l.name === owner);
 
-        if (local?.typeObj) {
-          const resolved = resolveAlias(local.typeObj, prog);
+        let curType: TideType | undefined = local?.typeObj;
+        for (let ci = 1; ci < chain.length && curType; ci++) {
+          const resolved = resolveAlias(curType, prog);
+          if (resolved.kind === "prim" && resolved.name === "Json") {
+            curType = resolved;
+          } else if (resolved.kind === "named") {
+            const f = collectStructFields(resolved.name, prog).find((x) => x.name === chain[ci]);
+            curType = f?.type;
+          } else {
+            curType = undefined;
+          }
+        }
+
+        if (curType) {
+          const resolved = resolveAlias(curType, prog);
           if (resolved.kind === "named") {
-            const sDecl = prog.structs.find((s) => s.name === resolved.name);
-            if (sDecl) {
-              return sDecl.fields.map((f) => ({
-                label: f.name,
-                kind: LSP_COMPLETION_KIND.Field,
-                detail: formatType(f.type),
-              }));
+            const fields = collectStructFields(resolved.name, prog);
+            const methods = collectStructMethods(resolved.name, prog);
+            if (fields.length > 0 || methods.length > 0) {
+              return [
+                ...fields.map((f) => ({
+                  label: f.name,
+                  kind: LSP_COMPLETION_KIND.Field,
+                  detail: formatType(f.type),
+                })),
+                ...methods.map((m) => {
+                  const ps = m.fn.params
+                    .filter((p) => p.name !== "self")
+                    .map((p) => `${p.name}: ${formatParamType(p.type)}`)
+                    .join(", ");
+                  return {
+                    label: m.name,
+                    kind: LSP_COMPLETION_KIND.Function,
+                    detail: `fn(${ps}): ${formatType(m.fn.returnType)}`,
+                  };
+                }),
+              ];
             }
           }
-          if (
-            resolved.kind === "slice" ||
-            resolved.kind === "array" ||
-            (resolved.kind === "prim" && resolved.name === "string")
-          ) {
+          if (resolved.kind === "prim" && resolved.name === "string") {
+            return [
+              { label: "len", kind: LSP_COMPLETION_KIND.Field, detail: "i32" },
+              { label: "trim", kind: LSP_COMPLETION_KIND.Function, detail: "fn(): string" },
+              { label: "lower", kind: LSP_COMPLETION_KIND.Function, detail: "fn(): string" },
+              { label: "upper", kind: LSP_COMPLETION_KIND.Function, detail: "fn(): string" },
+              { label: "contains", kind: LSP_COMPLETION_KIND.Function, detail: "fn(sub: string): bool" },
+              { label: "starts_with", kind: LSP_COMPLETION_KIND.Function, detail: "fn(prefix: string): bool" },
+              { label: "ends_with", kind: LSP_COMPLETION_KIND.Function, detail: "fn(suffix: string): bool" },
+              { label: "index_of", kind: LSP_COMPLETION_KIND.Function, detail: "fn(sub: string): i32" },
+              { label: "slice", kind: LSP_COMPLETION_KIND.Function, detail: "fn(start: i32, end: i32): string" },
+              { label: "parse_i64", kind: LSP_COMPLETION_KIND.Function, detail: "fn(fallback: i64): i64" },
+            ];
+          }
+          if (resolved.kind === "prim" && resolved.name === "Json") {
+            return [
+              { label: "len", kind: LSP_COMPLETION_KIND.Field, detail: "i32" },
+              { label: "str", kind: LSP_COMPLETION_KIND.Function, detail: "fn(): string" },
+              { label: "i64", kind: LSP_COMPLETION_KIND.Function, detail: "fn(): i64" },
+              { label: "bool", kind: LSP_COMPLETION_KIND.Function, detail: "fn(): bool" },
+              { label: "raw", kind: LSP_COMPLETION_KIND.Function, detail: "fn(): string" },
+              { label: "compact", kind: LSP_COMPLETION_KIND.Function, detail: "fn(): string" },
+              { label: "has", kind: LSP_COMPLETION_KIND.Function, detail: "fn(key: string): bool" },
+              { label: "is_valid", kind: LSP_COMPLETION_KIND.Function, detail: "fn(): bool" },
+              { label: "trim", kind: LSP_COMPLETION_KIND.Function, detail: "fn(): string" },
+              { label: "lower", kind: LSP_COMPLETION_KIND.Function, detail: "fn(): string" },
+              { label: "upper", kind: LSP_COMPLETION_KIND.Function, detail: "fn(): string" },
+            ];
+          }
+          if (resolved.kind === "slice" || resolved.kind === "array") {
             return [{ label: "len", kind: LSP_COMPLETION_KIND.Field, detail: "i32" }];
           }
         }
