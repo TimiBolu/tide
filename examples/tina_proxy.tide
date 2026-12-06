@@ -1,0 +1,42 @@
+// Tide + Tina Non-Blocking Outbound HTTP Proxy
+// Runs on a SINGLE Tina shard to prove outbound `http_fetch` NEVER blocks the shard!
+import "std/http";
+
+function on_upstream_get(req: i32, status: i32, body: string): void {
+    res_json(req, 200, json {
+        upstream_status: status,
+        upstream_body: body,
+        non_blocking: true,
+    });
+}
+
+function on_upstream_post(req: i32, status: i32, body: string): void {
+    res_json(req, 201, json {
+        proxied_post: true,
+        upstream_status: status,
+        upstream_body: body,
+    });
+}
+
+function handle_request(req: i32): void {
+    if (req_match(req, "GET", "/fast")) {
+        res_text(req, 200, "instant!");
+        return;
+    }
+
+    if (req_match(req, "GET", "/proxy")) {
+        http_fetch(req, "127.0.0.1", 8087, "/slow", on_upstream_get);
+        return;
+    }
+
+    if (req_match(req, "POST", "/proxy")) {
+        http_fetch_post(req, "127.0.0.1", 8087, "/echo", req_body(req), on_upstream_post);
+        return;
+    }
+
+    res_error(req, 404, "not found");
+}
+
+function main(): void {
+    http_serve("127.0.0.1", 8086, 1, handle_request);
+}

@@ -20,6 +20,23 @@ extern "tide:tidehttp" function req_query(req: i32, key: string): string as req_
 extern "tide:tidehttp" function req_header(req: i32, key: string): string as req_header;
 extern "tide:tidehttp" function req_json_has(req: i32, key: string): bool as req_json_has;
 
+// Non-blocking outbound HTTP inside http_serve handlers (Tina reactor)
+extern "tide:tidehttp" function fetch(
+    req: i32,
+    host: string,
+    port: i32,
+    path: string,
+    cb: fn(i32, i32, string): void
+): void as http_fetch;
+extern "tide:tidehttp" function fetch_post(
+    req: i32,
+    host: string,
+    port: i32,
+    path: string,
+    body: string,
+    cb: fn(i32, i32, string): void
+): void as http_fetch_post;
+
 // Response writers
 extern "tide:tidehttp" function res_json(req: i32, status: i32, body: string): void as res_json;
 extern "tide:tidehttp" function res_text(req: i32, status: i32, body: string): void as res_text;

@@ -4,6 +4,7 @@ import tina "tide:tina"
 import "core:fmt"
 import "core:mem"
 import "core:net"
+import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:time"
@@ -14,6 +15,8 @@ import "core:time"
 // - SO_REUSEPORT listener per Shard (kernel load-balancing, zero accept lock)
 // - Pre-allocated Grand Arena (zero malloc on the hot request path)
 // - HTTP/1.1 Keep-Alive connection reuse inside ConnIsolate
+// - Non-blocking outbound HTTP (`http_fetch`, `http_fetch_post`) via Tina's
+//   IoOp_Connect / IoOp_Send / IoOp_Recv state machine (zero async/await coloring!)
 // ============================================================================
 
 @(private = "file")
@@ -26,6 +29,18 @@ HTTP_CONN_TYPE :: tina.Isolate_Type_Id(1)
 HttpHandlerFn :: proc(req_id: i32)
 
 @(private = "file")
+FetchCallbackFn :: proc(req_id: i32, status: i32, body: string)
+
+@(private = "file")
+ConnPhase :: enum u8 {
+	Client_Recv,
+	Upstream_Connect,
+	Upstream_Send,
+	Upstream_Recv,
+	Client_Send,
+}
+
+@(private = "file")
 g_tina_handler: HttpHandlerFn
 
 @(private = "file")
@@ -33,6 +48,12 @@ g_tina_addr: [4]u8
 
 @(private = "file")
 g_tina_port: u16
+
+@(private = "file", thread_local)
+g_active_conn: ^ConnIsolate
+
+@(private = "file", thread_local)
+g_fetch_pending: bool
 
 @(private = "file")
 ListenerIsolate :: struct {
@@ -46,9 +67,76 @@ ConnInitArgs :: struct {
 
 @(private = "file")
 ConnIsolate :: struct {
-	fd:         tina.FD_Handle,
-	keep_alive: bool,
+	fd:            tina.FD_Handle,
+	upstream_fd:   tina.FD_Handle,
+	phase:         ConnPhase,
+	keep_alive:    bool,
+	on_fetch:      FetchCallbackFn,
+	up_addr:       [4]u8,
+	up_port:       u16,
+	up_method:     [8]u8,
+	up_method_len: u8,
+	up_host:       [64]u8,
+	up_host_len:   u8,
+	up_path:       [256]u8,
+	up_path_len:   u16,
+	up_body:       [512]u8,
+	up_body_len:   u16,
 }
+
+// ============================================================================
+// Public Non-Blocking Outbound HTTP Fetch API (called inside http_serve handlers)
+// ============================================================================
+
+@(private = "file")
+_schedule_fetch :: proc(
+	method: string,
+	host: string,
+	port: i32,
+	path: string,
+	body: string,
+	cb: FetchCallbackFn,
+) {
+	conn := g_active_conn
+	if conn == nil do return
+
+	ip4, ok := net.parse_ip4_address(host)
+	if !ok do return
+
+	conn.up_addr = [4]u8{ip4[0], ip4[1], ip4[2], ip4[3]}
+	conn.up_port = u16(port)
+	conn.on_fetch = cb
+
+	mlen := min(len(method), len(conn.up_method))
+	if mlen > 0 do mem.copy(&conn.up_method[0], raw_data(method), mlen)
+	conn.up_method_len = u8(mlen)
+
+	hlen := min(len(host), len(conn.up_host))
+	if hlen > 0 do mem.copy(&conn.up_host[0], raw_data(host), hlen)
+	conn.up_host_len = u8(hlen)
+
+	plen := min(len(path), len(conn.up_path))
+	if plen > 0 do mem.copy(&conn.up_path[0], raw_data(path), plen)
+	conn.up_path_len = u16(plen)
+
+	blen := min(len(body), len(conn.up_body))
+	if blen > 0 do mem.copy(&conn.up_body[0], raw_data(body), blen)
+	conn.up_body_len = u16(blen)
+
+	g_fetch_pending = true
+}
+
+fetch :: proc(req_id: i32, host: string, port: i32, path: string, cb: FetchCallbackFn) {
+	_schedule_fetch("GET", host, port, path, "", cb)
+}
+
+fetch_post :: proc(req_id: i32, host: string, port: i32, path: string, body: string, cb: FetchCallbackFn) {
+	_schedule_fetch("POST", host, port, path, body, cb)
+}
+
+// ============================================================================
+// Listener Isolate
+// ============================================================================
 
 @(private = "file")
 _listener_init :: proc(self_raw: rawptr, args: []u8) -> tina.Isolate_Transition {
@@ -113,11 +201,17 @@ _listener_handler :: proc(self_raw: rawptr, message: ^tina.Message) -> tina.Isol
 	return tina.ISOLATE_TRANSITION_WAIT_MESSAGE
 }
 
+// ============================================================================
+// Connection Isolate (5-State Non-Blocking HTTP + Outbound Fetch Machine)
+// ============================================================================
+
 @(private = "file")
 _conn_init :: proc(self_raw: rawptr, args: []u8) -> tina.Isolate_Transition {
 	self := tina.self_as(ConnIsolate, self_raw)
 	conn := tina.payload_as(ConnInitArgs, args)
 	self.fd = conn.client_fd
+	self.upstream_fd = tina.FD_HANDLE_NONE
+	self.phase = .Client_Recv
 	self.keep_alive = true
 
 	if self.fd == tina.FD_HANDLE_NONE {
@@ -133,7 +227,16 @@ _conn_init :: proc(self_raw: rawptr, args: []u8) -> tina.Isolate_Transition {
 }
 
 @(private = "file")
+_conn_close_upstream :: #force_inline proc(self: ^ConnIsolate) {
+	if self.upstream_fd != tina.FD_HANDLE_NONE {
+		_ = tina.ctx_close_fd(self.upstream_fd)
+		self.upstream_fd = tina.FD_HANDLE_NONE
+	}
+}
+
+@(private = "file")
 _conn_close :: #force_inline proc(self: ^ConnIsolate) -> tina.Isolate_Transition {
+	_conn_close_upstream(self)
 	if self.fd != tina.FD_HANDLE_NONE {
 		if tina.ctx_submit_io(tina.IoOp_Close{fd = self.fd}) == .ok {
 			self.fd = tina.FD_HANDLE_NONE
@@ -146,11 +249,88 @@ _conn_close :: #force_inline proc(self: ^ConnIsolate) -> tina.Isolate_Transition
 }
 
 @(private = "file")
+_flush_client_response :: proc(self: ^ConnIsolate) -> tina.Isolate_Transition {
+	conn_str := self.keep_alive ? "keep-alive" : "close"
+	reason := status_reason(g_req.status)
+	send_slot := tina.ctx_claim_send_slot()
+	resp := fmt.bprintf(
+		send_slot,
+		"HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nAccess-Control-Allow-Origin: *\r\nConnection: %s\r\n\r\n%s",
+		g_req.status,
+		reason,
+		g_req.resp_ctype,
+		len(g_req.resp_body),
+		conn_str,
+		g_req.resp_body,
+	)
+	g_req.active = false
+	self.phase = .Client_Send
+
+	if tina.ctx_io_send_staged(self.fd, u32(len(resp))) != .ok {
+		return _conn_close(self)
+	}
+	return tina.ISOLATE_TRANSITION_WAIT_IO
+}
+
+@(private = "file")
+_parse_http_response :: proc(raw: string) -> (status: i32, body: string) {
+	status = 200
+	head_end := strings.index(raw, "\r\n\r\n")
+	head := raw
+	if head_end >= 0 {
+		head = raw[:head_end]
+		body = raw[head_end + 4:]
+	}
+	line_end := strings.index(head, "\r\n")
+	status_line := line_end >= 0 ? head[:line_end] : head
+	// "HTTP/1.1 200 OK"
+	sp1 := strings.index_byte(status_line, ' ')
+	if sp1 >= 0 && sp1 + 1 < len(status_line) {
+		rest := status_line[sp1 + 1:]
+		sp2 := strings.index_byte(rest, ' ')
+		code_str := sp2 >= 0 ? rest[:sp2] : rest
+		if v, ok := strconv.parse_int(code_str); ok {
+			status = i32(v)
+		}
+	}
+	return status, body
+}
+
+@(private = "file")
+_finish_upstream_callback :: proc(self: ^ConnIsolate, status: i32, body: string) -> tina.Isolate_Transition {
+	_conn_close_upstream(self)
+	cb := self.on_fetch
+	self.on_fetch = nil
+
+	g_req = Request_State {
+		started_at = time.now(),
+		status     = 200,
+		resp_body  = "",
+		resp_ctype = "application/json",
+		active     = true,
+	}
+	if cb != nil {
+		cb(1, status, body)
+	}
+	return _flush_client_response(self)
+}
+
+@(private = "file")
 _conn_handler :: proc(self_raw: rawptr, message: ^tina.Message) -> tina.Isolate_Transition {
 	self := tina.self_as(ConnIsolate, self_raw)
 
 	switch message.tag {
 	case tina.IO_TAG_RECV_COMPLETE:
+		if self.phase == .Upstream_Recv {
+			if message.io.result <= 0 {
+				return _finish_upstream_callback(self, 502, "")
+			}
+			data := tina.ctx_read_io_slot(message.io.buffer_index, u32(message.io.result))
+			up_status, up_body := _parse_http_response(string(data))
+			return _finish_upstream_callback(self, up_status, up_body)
+		}
+
+		// Client_Recv
 		if message.io.result <= 0 {
 			return _conn_close(self)
 		}
@@ -177,34 +357,93 @@ _conn_handler :: proc(self_raw: rawptr, message: ^tina.Message) -> tina.Isolate_
 		conn_hdr := g_req.headers["connection"] or_else ""
 		self.keep_alive = !strings.equal_fold(conn_hdr, "close")
 
+		g_active_conn = self
+		g_fetch_pending = false
 		if g_tina_handler != nil {
 			g_tina_handler(1)
 		}
+		pending := g_fetch_pending
+		g_active_conn = nil
+		g_fetch_pending = false
 
-		conn_str := self.keep_alive ? "keep-alive" : "close"
-		reason := status_reason(g_req.status)
+		if pending {
+			up_fd, serr := tina.ctx_socket(.AF_INET, .STREAM, .TCP)
+			if serr != .None {
+				return _finish_upstream_callback(self, 502, "")
+			}
+			self.upstream_fd = up_fd
+			_ = tina.ctx_setsockopt(up_fd, .IPPROTO_TCP, .TCP_NODELAY, true)
+			self.phase = .Upstream_Connect
+
+			up_addr := tina.Socket_Address_Inet4 {
+				address = self.up_addr,
+				port    = self.up_port,
+			}
+			if tina.ctx_submit_io(tina.IoOp_Connect{fd = up_fd, address = up_addr}) != .ok {
+				return _finish_upstream_callback(self, 502, "")
+			}
+			return tina.ISOLATE_TRANSITION_WAIT_IO
+		}
+
+		return _flush_client_response(self)
+
+	case tina.IO_TAG_CONNECT_COMPLETE:
+		if self.phase != .Upstream_Connect || message.io.result < 0 {
+			return _finish_upstream_callback(self, 502, "")
+		}
+
+		method := string(self.up_method[:self.up_method_len])
+		host := string(self.up_host[:self.up_host_len])
+		path := string(self.up_path[:self.up_path_len])
+		body := string(self.up_body[:self.up_body_len])
+
 		send_slot := tina.ctx_claim_send_slot()
-		resp := fmt.bprintf(
-			send_slot,
-			"HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nAccess-Control-Allow-Origin: *\r\nConnection: %s\r\n\r\n%s",
-			g_req.status,
-			reason,
-			g_req.resp_ctype,
-			len(g_req.resp_body),
-			conn_str,
-			g_req.resp_body,
-		)
-		g_req.active = false
+		req_str: string
+		if len(body) > 0 {
+			req_str = fmt.bprintf(
+				send_slot,
+				"%s %s HTTP/1.1\r\nHost: %s:%d\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+				method,
+				path,
+				host,
+				self.up_port,
+				len(body),
+				body,
+			)
+		} else {
+			req_str = fmt.bprintf(
+				send_slot,
+				"%s %s HTTP/1.1\r\nHost: %s:%d\r\nConnection: close\r\n\r\n",
+				method,
+				path,
+				host,
+				self.up_port,
+			)
+		}
 
-		if tina.ctx_io_send_staged(self.fd, u32(len(resp))) != .ok {
-			return _conn_close(self)
+		self.phase = .Upstream_Send
+		if tina.ctx_io_send_staged(self.upstream_fd, u32(len(req_str))) != .ok {
+			return _finish_upstream_callback(self, 502, "")
 		}
 		return tina.ISOLATE_TRANSITION_WAIT_IO
 
 	case tina.IO_TAG_SEND_COMPLETE:
+		if self.phase == .Upstream_Send {
+			if message.io.result < 0 {
+				return _finish_upstream_callback(self, 502, "")
+			}
+			self.phase = .Upstream_Recv
+			if tina.ctx_submit_io(tina.IoOp_Recv{fd = self.upstream_fd, buffer_size_max = 4096}) != .ok {
+				return _finish_upstream_callback(self, 502, "")
+			}
+			return tina.ISOLATE_TRANSITION_WAIT_IO
+		}
+
+		// Client_Send
 		if message.io.result < 0 || !self.keep_alive {
 			return _conn_close(self)
 		}
+		self.phase = .Client_Recv
 		if tina.ctx_submit_io(tina.IoOp_Recv{fd = self.fd, buffer_size_max = 4096}) != .ok {
 			return _conn_close(self)
 		}
@@ -299,7 +538,7 @@ serve :: proc(host: string, port: i32, shards: i32, handler: HttpHandlerFn) {
 		log_ring_size             = 65536,
 		default_ring_size         = 16,
 		scratch_memory_size       = 65536,
-		fd_table_slot_count       = max_conns_per_shard + 32,
+		fd_table_slot_count       = max_conns_per_shard * 2 + 32,
 		fd_entry_size             = size_of(tina.FD_Entry),
 		supervision_groups_max    = 4,
 		reactor_buffer_slot_count = max_conns_per_shard,
@@ -312,7 +551,7 @@ serve :: proc(host: string, port: i32, shards: i32, handler: HttpHandlerFn) {
 	}
 
 	fmt.printf(
-		"[tide/http] Tina reactor listening on http://%s:%d (%d shard%s, %d conns/shard)\n",
+		"[tide/http] Tina reactor listening on http://%s:%d (%d shard%s, %d conns/shard, async outbound fetch enabled)\n",
 		host,
 		port,
 		n_shards,
