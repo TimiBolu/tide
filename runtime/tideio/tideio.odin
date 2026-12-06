@@ -1,5 +1,6 @@
 package tideio
 
+import "base:runtime"
 import "core:fmt"
 import "core:os"
 import "core:strconv"
@@ -39,19 +40,21 @@ g_kv_vals: [256]string
 @(private = "file")
 g_kv_len: int = 0
 
-// Thread-safe in-memory KV cache (RWLock-protected for fast concurrent reads).
+// Thread-safe in-memory KV cache (heap-backed + RWLock-protected for fast concurrent reads).
 kv_set :: proc(key: string, val: string) {
 	sync.rw_mutex_lock(&g_kv_mu)
 	defer sync.rw_mutex_unlock(&g_kv_mu)
+	heap := runtime.default_allocator()
 	for i in 0 ..< g_kv_len {
 		if g_kv_keys[i] == key {
-			g_kv_vals[i] = strings.clone(val)
+			delete(g_kv_vals[i], heap)
+			g_kv_vals[i] = strings.clone(val, heap)
 			return
 		}
 	}
 	if g_kv_len < len(g_kv_keys) {
-		g_kv_keys[g_kv_len] = strings.clone(key)
-		g_kv_vals[g_kv_len] = strings.clone(val)
+		g_kv_keys[g_kv_len] = strings.clone(key, heap)
+		g_kv_vals[g_kv_len] = strings.clone(val, heap)
 		g_kv_len += 1
 	}
 }
@@ -175,4 +178,31 @@ url_encode :: proc(s: string) -> string {
 		}
 	}
 	return strings.to_string(b)
+}
+
+@(private = "file", thread_local)
+g_sb: strings.Builder
+@(private = "file", thread_local)
+g_sb_inited: bool
+
+// O(N) thread-local string builder (heap-backed so large JSON batches never exhaust scratch arena).
+str_buf_reset :: proc() {
+	if !g_sb_inited {
+		g_sb = strings.builder_make(runtime.default_allocator())
+		g_sb_inited = true
+	} else {
+		strings.builder_reset(&g_sb)
+	}
+}
+
+str_buf_push :: proc(s: string) {
+	if !g_sb_inited {
+		str_buf_reset()
+	}
+	strings.write_string(&g_sb, s)
+}
+
+str_buf_finish :: proc() -> string {
+	if !g_sb_inited do return ""
+	return strings.to_string(g_sb)
 }

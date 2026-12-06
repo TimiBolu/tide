@@ -20,3 +20,6 @@ extern "tide:tideio" function str_split_len(s: string, sep: string): i32 as str_
 extern "tide:tideio" function str_split_at(s: string, sep: string, idx: i32): string as str_split_at;
 extern "tide:tideio" function str_parse_i64(s: string, fallback: i64): i64 as str_parse_i64;
 extern "tide:tideio" function url_encode(s: string): string as url_encode;
+extern "tide:tideio" function str_buf_reset(): void as str_buf_reset;
+extern "tide:tideio" function str_buf_push(s: string): void as str_buf_push;
+extern "tide:tideio" function str_buf_finish(): string as str_buf_finish;

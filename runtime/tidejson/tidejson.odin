@@ -1,69 +1,138 @@
 package tidejson
 
+import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
 import "core:strings"
 
 // ============================================================================
-// Tide Dynamic JSON Inspection Helpers (for variable-length arrays & maps)
+// Tide Dynamic JSON Inspection Helpers (O(1) cached object & array traversal)
 // ============================================================================
 
+@(private = "file", thread_local)
+_tl_obj_ptr: rawptr
+@(private = "file", thread_local)
+_tl_obj_len: int
+@(private = "file", thread_local)
+_tl_obj_val: json.Value
+@(private = "file", thread_local)
+_tl_obj_valid: bool
+
+@(private = "file", thread_local)
+_tl_arr_ptr: rawptr
+@(private = "file", thread_local)
+_tl_arr_len: int
+@(private = "file", thread_local)
+_tl_arr_items: []string
+
 @(private = "file")
-_parse_val :: proc(raw: string) -> (json.Value, bool) {
+_parse_obj_cached :: proc(raw: string) -> (json.Object, bool) {
+	if len(raw) == 0 do return nil, false
+	p := rawptr(raw_data(raw))
+	if _tl_obj_valid && _tl_obj_ptr == p && _tl_obj_len == len(raw) {
+		obj, ok := _tl_obj_val.(json.Object)
+		return obj, ok
+	}
+	heap := runtime.default_allocator()
+	if _tl_obj_valid {
+		json.destroy_value(_tl_obj_val, heap)
+		_tl_obj_valid = false
+	}
 	trimmed := strings.trim_space(raw)
 	if len(trimmed) == 0 do return nil, false
-	v, err := json.parse(transmute([]u8)trimmed, json.DEFAULT_SPECIFICATION, true, context.temp_allocator)
+	v, err := json.parse(transmute([]u8)trimmed, json.DEFAULT_SPECIFICATION, true, heap)
 	if err != .None do return nil, false
-	return v, true
+	_tl_obj_ptr = p
+	_tl_obj_len = len(raw)
+	_tl_obj_val = v
+	_tl_obj_valid = true
+	obj, ok := v.(json.Object)
+	return obj, ok
 }
 
 @(private = "file")
-_marshal_val :: proc(v: json.Value) -> string {
-	data, err := json.marshal(v, {})
-	if err != nil do return ""
-	return string(data)
+_ensure_arr_cached :: proc(raw: string) -> []string {
+	if len(raw) == 0 do return nil
+	p := rawptr(raw_data(raw))
+	if _tl_arr_ptr == p && _tl_arr_len == len(raw) {
+		return _tl_arr_items
+	}
+	heap := runtime.default_allocator()
+	if len(_tl_arr_items) > 0 {
+		for s in _tl_arr_items {
+			delete(s, heap)
+		}
+		delete(_tl_arr_items, heap)
+		_tl_arr_items = nil
+	}
+	_tl_arr_ptr = nil
+	_tl_arr_len = 0
+
+	trimmed := strings.trim_space(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' do return nil
+	v, err := json.parse(transmute([]u8)trimmed, json.DEFAULT_SPECIFICATION, true, heap)
+	if err != .None do return nil
+	defer json.destroy_value(v, heap)
+	arr, is_arr := v.(json.Array)
+	if !is_arr do return nil
+
+	items := make([]string, len(arr), heap)
+	for i in 0 ..< len(arr) {
+		data, merr := json.marshal(arr[i], {}, heap)
+		if merr == nil {
+			items[i] = string(data)
+		}
+	}
+	_tl_arr_ptr = p
+	_tl_arr_len = len(raw)
+	_tl_arr_items = items
+	return _tl_arr_items
 }
 
 // Returns true if `raw` is valid JSON.
 is_valid :: proc(raw: string) -> bool {
-	_, ok := _parse_val(raw)
-	return ok
+	trimmed := strings.trim_space(raw)
+	if len(trimmed) == 0 do return false
+	if trimmed[0] == '{' {
+		_, ok := _parse_obj_cached(raw)
+		return ok
+	}
+	if trimmed[0] == '[' {
+		items := _ensure_arr_cached(raw)
+		return items != nil || trimmed == "[]"
+	}
+	heap := runtime.default_allocator()
+	v, err := json.parse(transmute([]u8)trimmed, json.DEFAULT_SPECIFICATION, true, heap)
+	if err != .None do return false
+	json.destroy_value(v, heap)
+	return true
 }
 
 // Returns the number of elements in a JSON array, or 0 if not an array.
 array_len :: proc(raw: string) -> i32 {
-	v, ok := _parse_val(raw)
-	if !ok do return 0
-	arr, is_arr := v.(json.Array)
-	if !is_arr do return 0
-	return i32(len(arr))
+	items := _ensure_arr_cached(raw)
+	return i32(len(items))
 }
 
 // Returns the i-th element of a JSON array re-serialized as JSON (or "" if OOB).
 array_get :: proc(raw: string, idx: i32) -> string {
-	v, ok := _parse_val(raw)
-	if !ok do return ""
-	arr, is_arr := v.(json.Array)
-	if !is_arr || idx < 0 || int(idx) >= len(arr) do return ""
-	return _marshal_val(arr[idx])
+	items := _ensure_arr_cached(raw)
+	if idx < 0 || int(idx) >= len(items) do return ""
+	return items[int(idx)]
 }
 
 // Returns true if JSON object `raw` contains `key`.
 has_key :: proc(raw: string, key: string) -> bool {
-	v, ok := _parse_val(raw)
+	obj, ok := _parse_obj_cached(raw)
 	if !ok do return false
-	obj, is_obj := v.(json.Object)
-	if !is_obj do return false
 	_, exists := obj[key]
 	return exists
 }
 
 // Extracts a string field from JSON object `raw`, or `fallback` if missing/wrong type.
 get_str :: proc(raw: string, key: string, fallback: string) -> string {
-	v, ok := _parse_val(raw)
+	obj, ok := _parse_obj_cached(raw)
 	if !ok do return fallback
-	obj, is_obj := v.(json.Object)
-	if !is_obj do return fallback
 	val, exists := obj[key]
 	if !exists do return fallback
 	if s, sok := val.(json.String); sok {
@@ -74,60 +143,56 @@ get_str :: proc(raw: string, key: string, fallback: string) -> string {
 
 // Extracts an integer field from JSON object `raw`, or `fallback` if missing/wrong type.
 get_i64 :: proc(raw: string, key: string, fallback: i64) -> i64 {
-	v, ok := _parse_val(raw)
+	obj, ok := _parse_obj_cached(raw)
 	if !ok do return fallback
-	obj, is_obj := v.(json.Object)
-	if !is_obj do return fallback
 	val, exists := obj[key]
 	if !exists do return fallback
-	#partial switch n in val {
-	case json.Integer:
-		return i64(n)
-	case json.Float:
-		return i64(n)
+	if iv, iok := val.(json.Integer); iok {
+		return i64(iv)
+	}
+	if fv, fok := val.(json.Float); fok {
+		return i64(fv)
 	}
 	return fallback
 }
 
 // Extracts a boolean field from JSON object `raw`, or `fallback` if missing/wrong type.
 get_bool :: proc(raw: string, key: string, fallback: bool) -> bool {
-	v, ok := _parse_val(raw)
+	obj, ok := _parse_obj_cached(raw)
 	if !ok do return fallback
-	obj, is_obj := v.(json.Object)
-	if !is_obj do return fallback
 	val, exists := obj[key]
 	if !exists do return fallback
-	if b, bok := val.(json.Boolean); bok {
-		return b
+	if bv, bok := val.(json.Boolean); bok {
+		return bool(bv)
 	}
 	return fallback
 }
 
-// Extracts a nested field (object, array, or scalar) re-serialized as JSON, or "" if missing.
+// Extracts any nested JSON value (object, array, string, number) as raw JSON text.
 get_raw :: proc(raw: string, key: string) -> string {
-	v, ok := _parse_val(raw)
+	obj, ok := _parse_obj_cached(raw)
 	if !ok do return ""
-	obj, is_obj := v.(json.Object)
-	if !is_obj do return ""
 	val, exists := obj[key]
 	if !exists do return ""
-	return _marshal_val(val)
+	data, err := json.marshal(val, {}, context.temp_allocator)
+	if err != nil do return ""
+	return string(data)
 }
 
-// Escapes a Tide string as a JSON string literal (including surrounding quotes).
+// Properly JSON-escapes a string and wraps it in double quotes.
 quote_str :: proc(s: string) -> string {
-	data, err := json.marshal(s, {})
+	data, err := json.marshal(s, {}, context.temp_allocator)
 	if err != nil do return `""`
 	return string(data)
 }
 
-// Formats a single-item JSON array `[item_json]` or appends to an existing JSON array string.
+// Appends a raw JSON element to a JSON array string.
 array_push_raw :: proc(arr_json: string, item_json: string) -> string {
 	trimmed := strings.trim_space(arr_json)
 	if len(trimmed) < 2 || trimmed[0] != '[' || trimmed[len(trimmed) - 1] != ']' {
 		return fmt.tprintf("[%s]", item_json)
 	}
-	inner := strings.trim_space(trimmed[1 : len(trimmed) - 1])
+	inner := strings.trim_space(trimmed[1:len(trimmed) - 1])
 	if len(inner) == 0 {
 		return fmt.tprintf("[%s]", item_json)
 	}
