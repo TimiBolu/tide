@@ -108,11 +108,11 @@ function resolveEmbedsInProgram(prog: Program, baseDir: string): Program {
   };
 }
 
-function parseCached(source: string): Program {
-  const hash = crypto.createHash("sha256").update(source).digest("hex");
+function parseCached(source: string, filePath: string): Program {
+  const hash = crypto.createHash("sha256").update(filePath).update("\0").update(source).digest("hex");
   const hit = PARSED_AST_CACHE.get(hash);
   if (hit) return structuredClone(hit);
-  const parsed = parseSource(source);
+  const parsed = parseSource(source, filePath);
   if (PARSED_AST_CACHE.size > 512) PARSED_AST_CACHE.clear();
   PARSED_AST_CACHE.set(hash, structuredClone(parsed));
   return parsed;
@@ -179,7 +179,7 @@ export function loadProgramFromFile(entryPath: string): Program {
 
     visiting.add(resolved);
     const source = fs.readFileSync(resolved, "utf8");
-    const prog = resolveEmbedsInProgram(parseCached(source), path.dirname(resolved));
+    const prog = resolveEmbedsInProgram(parseCached(source, resolved), path.dirname(resolved));
     const dir = path.dirname(resolved);
 
     // Compile-time per-package capability sandbox (pure by default!)

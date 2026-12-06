@@ -1,3 +1,5 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
 import type { Span } from "./ast";
 import { LexError } from "./lexer";
 import { ParseError } from "./parser";
@@ -44,13 +46,27 @@ export function formatDiagnostic(
 
   const lines: string[] = [`error[${code}]: ${message}`];
 
-  if (span && source !== undefined) {
-    const srcLines = source.split("\n");
+  const effectiveFile = span?.file ?? filePath;
+  let effectiveSource = source;
+  if (span?.file && span.file !== filePath && fs.existsSync(span.file)) {
+    try {
+      effectiveSource = fs.readFileSync(span.file, "utf8");
+    } catch {
+      // keep fallback source
+    }
+  }
+  const displayFile =
+    effectiveFile && path.isAbsolute(effectiveFile)
+      ? path.relative(process.cwd(), effectiveFile) || effectiveFile
+      : effectiveFile;
+
+  if (span && effectiveSource !== undefined) {
+    const srcLines = effectiveSource.split("\n");
     const lineText = srcLines[span.line - 1];
     if (lineText !== undefined) {
       const gutterWidth = String(span.line).length;
       const pad = " ".repeat(gutterWidth);
-      const loc = filePath ? `${filePath}:${span.line}:${span.col}` : `${span.line}:${span.col}`;
+      const loc = displayFile ? `${displayFile}:${span.line}:${span.col}` : `${span.line}:${span.col}`;
       const caretOffset = Math.max(0, span.col - 1);
 
       lines.push(`${pad}--> ${loc}`);
@@ -58,8 +74,8 @@ export function formatDiagnostic(
       lines.push(`${span.line} | ${lineText}`);
       lines.push(`${pad} | ${" ".repeat(caretOffset)}^`);
     }
-  } else if (filePath && span) {
-    lines.push(` --> ${filePath}:${span.line}:${span.col}`);
+  } else if (displayFile && span) {
+    lines.push(` --> ${displayFile}:${span.line}:${span.col}`);
   }
 
   return lines.join("\n");

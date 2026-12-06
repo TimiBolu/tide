@@ -289,6 +289,9 @@ function exprContainsCall(expr: Expr, names: Set<string>): boolean {
       return expr.elements.some((e) => exprContainsCall(e, names));
     case "alloc":
       return exprContainsCall(expr.count, names);
+    case "list_new":
+    case "map_new":
+      return expr.cap ? exprContainsCall(expr.cap, names) : false;
     case "struct_init":
       return expr.fields.some((f) => exprContainsCall(f.value, names));
     case "json_obj":
@@ -346,6 +349,9 @@ function exprHasJson(expr: Expr, mode: "encode" | "parse"): boolean {
       return expr.elements.some((e) => exprHasJson(e, mode));
     case "alloc":
       return exprHasJson(expr.count, mode);
+    case "list_new":
+    case "map_new":
+      return expr.cap ? exprHasJson(expr.cap, mode) : false;
     case "struct_init":
       return expr.fields.some((f) => exprHasJson(f.value, mode));
     default:
@@ -436,6 +442,8 @@ function exprHasInterp(expr: Expr): boolean {
     case "member_call": return exprHasInterp(expr.target) || expr.args.some(exprHasInterp);
     case "array_lit": return expr.elements.some(exprHasInterp);
     case "alloc": return exprHasInterp(expr.count);
+    case "list_new":
+    case "map_new": return expr.cap ? exprHasInterp(expr.cap) : false;
     case "struct_init": return expr.fields.some((f) => exprHasInterp(f.value));
     case "json_obj": return expr.fields.some((f) => exprHasInterp(f.value));
     case "json_encode": return exprHasInterp(expr.value);
@@ -482,6 +490,8 @@ function exprWalk(expr: Expr, pred: (e: Expr) => boolean): boolean {
     case "member_call": return exprWalk(expr.target, pred) || expr.args.some((a) => exprWalk(a, pred));
     case "array_lit": return expr.elements.some((e) => exprWalk(e, pred));
     case "alloc": return exprWalk(expr.count, pred);
+    case "list_new":
+    case "map_new": return expr.cap ? exprWalk(expr.cap, pred) : false;
     case "struct_init": return expr.fields.some((f) => exprWalk(f.value, pred));
     case "json_obj": return expr.fields.some((f) => exprWalk(f.value, pred));
     case "json_encode": return exprWalk(expr.value, pred);
@@ -563,6 +573,8 @@ function emitValueType(t: ValueType): string {
 
 function emitTideType(t: TideType): string {
   if (t.kind === "slice") return `[]${emitValueType(t.elem)}`;
+  if (t.kind === "list") return `[dynamic]${emitValueType(t.elem)}`;
+  if (t.kind === "map") return `map[${emitValueType(t.key)}]${emitValueType(t.value)}`;
   if (t.kind === "arena") return "mem.Allocator";
   return emitValueType(t);
 }
@@ -842,7 +854,7 @@ function emitStmt(
       const isStr = iterType?.kind === "prim" && iterType.name === "string";
       const elemType: TideType | undefined = isStr
         ? { kind: "prim", name: "u8" }
-        : iterType?.kind === "slice" || iterType?.kind === "array"
+        : iterType?.kind === "slice" || iterType?.kind === "array" || iterType?.kind === "list"
         ? iterType.elem
         : undefined;
       if (elemType) ctx.varTypes.set(stmt.itemVar, elemType);
@@ -976,6 +988,10 @@ function guessExprType(expr: Expr, ctx: EmitCtx): TideType | undefined {
       return { kind: "named", name: expr.name };
     case "alloc":
       return { kind: "slice", elem: expr.elemType };
+    case "list_new":
+      return { kind: "list", elem: expr.elemType };
+    case "map_new":
+      return { kind: "map", key: expr.keyType, value: expr.valType };
     case "json_parse":
       return expr.targetType;
     case "call": {
@@ -997,6 +1013,10 @@ function guessExprType(expr: Expr, ctx: EmitCtx): TideType | undefined {
       const base = guessExprType(expr.target, ctx);
       if (base?.kind === "prim" && base.name === "Json") {
         return { kind: "prim", name: "Json" };
+      }
+      if (base?.kind === "map") {
+        if (expr.member === "get") return base.value;
+        if (expr.member === "has") return { kind: "prim", name: "bool" };
       }
       if (base?.kind === "named") {
         const ft = findEmbedFieldType(base.name, expr.field, ctx.global);
@@ -1020,6 +1040,10 @@ function guessExprType(expr: Expr, ctx: EmitCtx): TideType | undefined {
           return { kind: "prim", name: "bool" };
         }
       }
+      if (base?.kind === "map") {
+        if (expr.member === "get") return base.value;
+        if (expr.member === "has") return { kind: "prim", name: "bool" };
+      }
       if (base?.kind === "named") {
         const found = findEmbedMethod(base.name, expr.member, ctx.global);
         if (found) {
@@ -1033,7 +1057,7 @@ function guessExprType(expr: Expr, ctx: EmitCtx): TideType | undefined {
       const base = guessExprType(expr.target, ctx);
       if (base?.kind === "prim" && base.name === "string") return { kind: "prim", name: "u8" };
       if (base?.kind === "prim" && base.name === "Json") return { kind: "prim", name: "Json" };
-      if (base?.kind === "slice" || base?.kind === "array") return base.elem;
+      if (base?.kind === "slice" || base?.kind === "array" || base?.kind === "list") return base.elem;
       return undefined;
     }
     case "coalesce":
@@ -1239,6 +1263,8 @@ function emitExpr(expr: Expr, ctx: EmitCtx, expected?: TideType): string {
         if (
           targetType?.kind === "slice" ||
           targetType?.kind === "array" ||
+          targetType?.kind === "list" ||
+          targetType?.kind === "map" ||
           (targetType?.kind === "prim" && targetType.name === "string")
         ) {
           const isRef =
@@ -1285,6 +1311,35 @@ function emitExpr(expr: Expr, ctx: EmitCtx, expected?: TideType): string {
         if (m === "index_of") return `i32(_tide_erg_str.index(${tStr}, ${emitExpr(expr.args[0]!, ctx)}))`;
         if (m === "slice") return `_tide_erg_io.str_slice(${tStr}, i32(${emitExpr(expr.args[0]!, ctx)}), i32(${emitExpr(expr.args[1]!, ctx)}))`;
         if (m === "parse_i64") return `_tide_erg_io.str_parse_i64(${tStr}, i64(${emitExpr(expr.args[0]!, ctx)}))`;
+      }
+      if (targetType?.kind === "list") {
+        const isRef = expr.target.kind === "var" && ctx.refParams.has(expr.target.name);
+        const ptr = isRef ? tStr : `&${tStr}`;
+        if (m === "push") return `append(${ptr}, ${emitExpr(expr.args[0]!, ctx, targetType.elem)})`;
+        if (m === "clear") return `clear(${ptr})`;
+      }
+      if (targetType?.kind === "map") {
+        const isRef = expr.target.kind === "var" && ctx.refParams.has(expr.target.name);
+        const deref = isRef ? `${tStr}^` : tStr;
+        const ptr = isRef ? tStr : `&${tStr}`;
+        if (m === "set") {
+          const kStr = emitExpr(expr.args[0]!, ctx, targetType.key);
+          const vStr = emitExpr(expr.args[1]!, ctx, targetType.value);
+          return `${deref}[${kStr}] = ${vStr}`;
+        }
+        if (m === "has") {
+          const kStr = emitExpr(expr.args[0]!, ctx, targetType.key);
+          return `((${kStr}) in ${deref})`;
+        }
+        if (m === "get") {
+          const kStr = emitExpr(expr.args[0]!, ctx, targetType.key);
+          const fbStr = emitExpr(expr.args[1]!, ctx, targetType.value);
+          return `(${deref}[${kStr}] if (${kStr}) in ${deref} else ${fbStr})`;
+        }
+        if (m === "del") {
+          const kStr = emitExpr(expr.args[0]!, ctx, targetType.key);
+          return `delete_key(${ptr}, ${kStr})`;
+        }
       }
       if (targetType?.kind === "named") {
         const found = findEmbedMethod(targetType.name, m, ctx.global);
@@ -1375,6 +1430,20 @@ function emitExpr(expr: Expr, ctx: EmitCtx, expected?: TideType): string {
         ? expr.arena
         : `${expr.arena}_alloc`;
       return `make([]${emitValueType(expr.elemType)}, ${emitExpr(expr.count, ctx)}, ${allocExpr})`;
+    }
+    case "list_new": {
+      const allocExpr = ctx.arenaParams.has(expr.arena)
+        ? expr.arena
+        : `${expr.arena}_alloc`;
+      const capStr = expr.cap ? emitExpr(expr.cap, ctx) : "16";
+      return `make([dynamic]${emitValueType(expr.elemType)}, 0, ${capStr}, ${allocExpr})`;
+    }
+    case "map_new": {
+      const allocExpr = ctx.arenaParams.has(expr.arena)
+        ? expr.arena
+        : `${expr.arena}_alloc`;
+      const capStr = expr.cap ? emitExpr(expr.cap, ctx) : "16";
+      return `make(map[${emitValueType(expr.keyType)}]${emitValueType(expr.valType)}, ${capStr}, ${allocExpr})`;
     }
     case "struct_init": {
       const provided = new Map<string, Expr>();
@@ -1795,6 +1864,8 @@ function collectFreeVarsInStmts(stmts: Stmt[], bound: Set<string>, out: Set<stri
       case "member_call": visitExpr(e.target); for (const a of e.args) visitExpr(a); break;
       case "array_lit": for (const el of e.elements) visitExpr(el); break;
       case "alloc": visitExpr(e.count); break;
+      case "list_new":
+      case "map_new": if (e.cap) visitExpr(e.cap); break;
       case "struct_init": for (const f of e.fields) visitExpr(f.value); break;
       case "json_obj": for (const f of e.fields) visitExpr(f.value); break;
       case "json_encode": visitExpr(e.value); break;

@@ -38,8 +38,8 @@ export class ParseError extends Error {
   }
 }
 
-export function parseSource(source: string): Program {
-  const tokens = tokenize(source);
+export function parseSource(source: string, file?: string): Program {
+  const tokens = tokenize(source, file);
   return new Parser(tokens).parseProgram();
 }
 
@@ -565,6 +565,22 @@ class Parser {
     if (this.check("ident") && this.peek().lexeme === "Arena") {
       this.advance();
       return { kind: "arena" };
+    }
+    if (this.check("ident") && this.peek().lexeme === "List" && this.check("lt", 1)) {
+      this.advance();
+      this.advance(); // '<'
+      const elem = this.parseValueType();
+      this.consumeClosingGt("Expected '>' after List element type");
+      return { kind: "list", elem };
+    }
+    if (this.check("ident") && this.peek().lexeme === "Map" && this.check("lt", 1)) {
+      this.advance();
+      this.advance(); // '<'
+      const key = this.parseValueType();
+      this.expect("comma", "Expected ',' between Map key and value types");
+      const value = this.parseValueType();
+      this.consumeClosingGt("Expected '>' after Map value type");
+      return { kind: "map", key, value };
     }
     const base = this.parseValueType();
     if (this.match("lbracket")) {
@@ -1106,7 +1122,7 @@ class Parser {
     let expr = this.parsePrimary();
     while (true) {
       if (this.match("dot")) {
-        // Arena method sugar: `scratch.alloc(T, count)` -> `alloc(scratch, T, count)`
+        // Arena method sugar: `scratch.alloc(T, count)`, `scratch.list(T[, cap])`, `scratch.map(K, V[, cap])`
         if (expr.kind === "var" && this.match("kw_alloc")) {
           this.expect("lparen", "Expected '(' after '.alloc'");
           const elemType = this.parseValueType();
@@ -1114,6 +1130,32 @@ class Parser {
           const count = this.parseExpr();
           this.expect("rparen", "Expected ')' after '.alloc' count");
           expr = { kind: "alloc", arena: expr.name, elemType, count, span: expr.span };
+          continue;
+        }
+        if (expr.kind === "var" && this.check("ident") && this.peek().lexeme === "list" && this.check("lparen", 1)) {
+          this.advance(); // 'list'
+          this.advance(); // '('
+          const elemType = this.parseValueType();
+          let cap: Expr | undefined;
+          if (this.match("comma")) {
+            cap = this.parseExpr();
+          }
+          this.expect("rparen", "Expected ')' after '.list(...)'");
+          expr = { kind: "list_new", arena: expr.name, elemType, cap, span: expr.span };
+          continue;
+        }
+        if (expr.kind === "var" && this.check("ident") && this.peek().lexeme === "map" && this.check("lparen", 1)) {
+          this.advance(); // 'map'
+          this.advance(); // '('
+          const keyType = this.parseValueType();
+          this.expect("comma", "Expected ',' between key and value types in '.map(K, V)'");
+          const valType = this.parseValueType();
+          let cap: Expr | undefined;
+          if (this.match("comma")) {
+            cap = this.parseExpr();
+          }
+          this.expect("rparen", "Expected ')' after '.map(...)'");
+          expr = { kind: "map_new", arena: expr.name, keyType, valType, cap, span: expr.span };
           continue;
         }
         const member = this.expect("ident", "Expected field or variant name after '.'");
@@ -1418,7 +1460,14 @@ class Parser {
 
   private parseImplDecl(): FuncDecl[] {
     this.expect("kw_impl");
+    const implTypeParams = this.parseTypeParams();
     const typeName = this.expect("ident", "Expected type name after 'impl'").lexeme;
+    const targetTypeArgs = this.parseTypeParams();
+    const selfTypeArgs: ValueType[] | undefined = (targetTypeArgs ?? implTypeParams)?.map((tp) => ({
+      kind: "named",
+      name: tp,
+    }));
+    const selfNamedType: ValueType = { kind: "named", name: typeName, typeArgs: selfTypeArgs };
     this.expect("lbrace", "Expected '{' after impl type name");
     const methods: FuncDecl[] = [];
     while (!this.check("rbrace") && !this.check("eof")) {
@@ -1427,7 +1476,11 @@ class Parser {
         ? this.advance()
         : this.expect("kw_function", "Expected 'fn' inside 'impl' block");
       const mName = this.expect("ident", "Expected method name").lexeme;
-      const typeParams = this.parseTypeParams();
+      const mTypeParams = this.parseTypeParams();
+      const typeParams =
+        implTypeParams || mTypeParams
+          ? [...(implTypeParams ?? []), ...(mTypeParams ?? [])]
+          : undefined;
       this.expect("lparen", "Expected '(' after method name");
       const params: ParamDecl[] = [];
       if (!this.check("rparen")) {
@@ -1438,7 +1491,7 @@ class Parser {
           this.expect("ident", "Expected 'self'");
           params.push({
             name: "self",
-            type: { kind: "ref", mut, type: { kind: "named", name: typeName } },
+            type: { kind: "ref", mut, type: selfNamedType },
             span: ampTok.span,
           });
           this.match("comma");
@@ -1446,7 +1499,7 @@ class Parser {
           const sTok = this.advance();
           params.push({
             name: "self",
-            type: { kind: "value", type: { kind: "named", name: typeName } },
+            type: { kind: "value", type: selfNamedType },
             span: sTok.span,
           });
           this.match("comma");

@@ -206,6 +206,8 @@ function substGenericType(t: TideType, typeParams?: string[], typeArgs?: ValueTy
     return vt;
   };
   if (t.kind === "slice") return { kind: "slice", elem: apply(t.elem) };
+  if (t.kind === "list") return { kind: "list", elem: apply(t.elem) };
+  if (t.kind === "map") return { kind: "map", key: apply(t.key), value: apply(t.value) };
   if (t.kind === "arena") return t;
   return apply(t);
 }
@@ -321,12 +323,16 @@ function guessType(
       return { kind: "named", name: expr.name, typeArgs: expr.typeArgs };
     case "alloc":
       return { kind: "slice", elem: expr.elemType };
+    case "list_new":
+      return { kind: "list", elem: expr.elemType };
+    case "map_new":
+      return { kind: "map", key: expr.keyType, value: expr.valType };
     case "json_parse":
       return expr.targetType;
     case "array_lit": {
       if (expr.elements.length === 0) return undefined;
       const elT = guessType(expr.elements[0]!, localTypes, prog);
-      if (elT && elT.kind !== "slice" && elT.kind !== "arena") {
+      if (elT && elT.kind !== "slice" && elT.kind !== "list" && elT.kind !== "map" && elT.kind !== "arena") {
         return { kind: "array", size: expr.elements.length, elem: elT };
       }
       return undefined;
@@ -361,6 +367,10 @@ function guessType(
           return { kind: "prim", name: "bool" };
         }
       }
+      if (resolved?.kind === "map") {
+        if (expr.member === "get") return resolved.value;
+        if (expr.member === "has") return { kind: "prim", name: "bool" };
+      }
       if (resolved?.kind === "named") {
         const mEntry = collectStructMethods(resolved.name, prog).find((x) => x.name === expr.member);
         if (mEntry && mEntry.fn.returnType.kind !== "void") return mEntry.fn.returnType;
@@ -382,6 +392,10 @@ function guessType(
       if (resolved?.kind === "prim" && resolved.name === "Json") {
         return { kind: "prim", name: "Json" };
       }
+      if (resolved?.kind === "map") {
+        if (expr.member === "get") return resolved.value;
+        if (expr.member === "has") return { kind: "prim", name: "bool" };
+      }
       if (resolved?.kind === "named") {
         const f = collectStructFields(resolved.name, prog).find((x) => x.name === expr.field);
         return f?.type;
@@ -392,7 +406,7 @@ function guessType(
       const base = guessType(expr.target, localTypes, prog);
       if (base?.kind === "prim" && base.name === "string") return { kind: "prim", name: "u8" };
       if (base?.kind === "prim" && base.name === "Json") return { kind: "prim", name: "Json" };
-      if (base?.kind === "slice" || base?.kind === "array") return base.elem;
+      if (base?.kind === "slice" || base?.kind === "array" || base?.kind === "list") return base.elem;
       return undefined;
     }
     case "slice_view": {
@@ -1320,6 +1334,32 @@ export class TideLanguageServer {
           }
           if (resolved.kind === "slice" || resolved.kind === "array") {
             return [{ label: "len", kind: LSP_COMPLETION_KIND.Field, detail: "i32" }];
+          }
+          if (resolved.kind === "list") {
+            const el = formatType(resolved.elem);
+            return [
+              { label: "len", kind: LSP_COMPLETION_KIND.Field, detail: "i32" },
+              { label: "push", kind: LSP_COMPLETION_KIND.Function, detail: `fn(val: ${el}): void` },
+              { label: "clear", kind: LSP_COMPLETION_KIND.Function, detail: "fn(): void" },
+            ];
+          }
+          if (resolved.kind === "map") {
+            const kt = formatType(resolved.key);
+            const vt = formatType(resolved.value);
+            return [
+              { label: "len", kind: LSP_COMPLETION_KIND.Field, detail: "i32" },
+              { label: "set", kind: LSP_COMPLETION_KIND.Function, detail: `fn(key: ${kt}, val: ${vt}): void` },
+              { label: "get", kind: LSP_COMPLETION_KIND.Function, detail: `fn(key: ${kt}, fallback: ${vt}): ${vt}` },
+              { label: "has", kind: LSP_COMPLETION_KIND.Function, detail: `fn(key: ${kt}): bool` },
+              { label: "del", kind: LSP_COMPLETION_KIND.Function, detail: `fn(key: ${kt}): void` },
+            ];
+          }
+          if (resolved.kind === "arena") {
+            return [
+              { label: "alloc", kind: LSP_COMPLETION_KIND.Function, detail: "alloc(T, count): T[]" },
+              { label: "list", kind: LSP_COMPLETION_KIND.Function, detail: "list(T[, cap]): List<T>" },
+              { label: "map", kind: LSP_COMPLETION_KIND.Function, detail: "map(K, V[, cap]): Map<K, V>" },
+            ];
           }
         }
 

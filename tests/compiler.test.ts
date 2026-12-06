@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { execSync } from "node:child_process";
 import {
@@ -2098,4 +2099,149 @@ line2\`;
     `;
     runDifferential("ergo_sugars", src, `3600|86400|10|10|0,7,10\n`);
   }, 20_000);
+
+  test("per-file Span diagnostics report the imported module file and snippet", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tide-span-"));
+    try {
+      const helperPath = path.join(dir, "helper.tide");
+      const mainPath = path.join(dir, "main.tide");
+      fs.writeFileSync(
+        helperPath,
+        `fn broken(): i32 {\n  let x: i32 = "not_an_int";\n  return x;\n}\n`
+      );
+      fs.writeFileSync(
+        mainPath,
+        `import "./helper.tide";\nfn main(): void {\n  println(broken());\n}\n`
+      );
+      let caught: unknown;
+      try {
+        compileTideFile(mainPath);
+      } catch (e) {
+        caught = e;
+      }
+      const err =
+        caught instanceof MultiVerificationError
+          ? caught.errors[0]!
+          : (caught as VerificationError);
+      expect(err).toBeInstanceOf(VerificationError);
+      expect(err.span?.file).toBe(helperPath);
+      expect(err.span?.line).toBe(2);
+      const rendered = formatDiagnostic(err, fs.readFileSync(mainPath, "utf8"), mainPath);
+      expect(rendered).toContain("helper.tide:2:");
+      expect(rendered).toContain(`let x: i32 = "not_an_int";`);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("generic impl<T> Struct<T> monomorphizes value, &self, and &mut self methods natively", () => {
+    const src = `
+      struct Box<T> {
+        val: T;
+      }
+
+      impl<T> Box<T> {
+        fn get(&self): T {
+          return self.val;
+        }
+        fn set(&mut self, next: T): void {
+          self.val = next;
+        }
+        fn clone_val(self): T {
+          return self.val;
+        }
+      }
+
+      fn main(): void {
+        var bi = Box<i32> { val: 10 };
+        bi.set(42);
+        var bs = Box<string> { val: "hi" };
+        bs.set("tide");
+        println("\${bi.get()}|\${bi.clone_val()}|\${bs.get()}");
+      }
+    `;
+    runDifferential("generic_impl", src, `42|42|tide\n`);
+  }, 20_000);
+
+  test("arena-backed List<T> and Map<K, V> match natively across interpreter and Odin", () => {
+    const src = `
+      struct Endpoint {
+        path: string;
+        hits: i32;
+      }
+
+      fn add_hit(stats: &mut List<Endpoint>, idx_map: &mut Map<string, i32>, ep: string): void {
+        if (idx_map.has(ep)) {
+          let idx = idx_map.get(ep, 0);
+          stats[idx].hits += 1;
+        } else {
+          let idx = stats.len;
+          idx_map.set(ep, idx);
+          stats.push(Endpoint { path: ep, hits: 1 });
+        }
+      }
+
+      fn main(): void {
+        arena scratch {
+          var stats = scratch.list(Endpoint, 4);
+          var idx_map = scratch.map(string, i32, 4);
+          add_hit(&mut stats, &mut idx_map, "/a");
+          add_hit(&mut stats, &mut idx_map, "/b");
+          add_hit(&mut stats, &mut idx_map, "/a");
+          add_hit(&mut stats, &mut idx_map, "/c");
+          idx_map.del("/b");
+
+          var total = 0;
+          for (let s of stats) {
+            total += s.hits;
+          }
+          let missing = idx_map.get("/b", -1);
+          let has_a = idx_map.has("/a");
+          let map_len = idx_map.len;
+          let list_len = stats.len;
+          stats.clear();
+          println("\${total}|\${missing}|\${has_a}|\${map_len}|\${list_len}|\${stats.len}");
+        }
+      }
+    `;
+    runDifferential("arena_list_map", src, `4|-1|true|2|3|0\n`);
+  }, 20_000);
+
+  test("List<T> and Map<K, V> enforce INV-1 (no struct field or return) and INV-4 (no arena escape)", () => {
+    expectInvariant(
+      `
+      struct Bad {
+        items: List<i32>;
+      }
+      fn main(): void {}
+    `,
+      "INV-1"
+    );
+
+    expectInvariant(
+      `
+      fn leak(): Map<string, i32> {
+        arena a {
+          return a.map(string, i32);
+        }
+      }
+      fn main(): void {}
+    `,
+      "INV-1"
+    );
+
+    expectInvariant(
+      `
+      fn main(): void {
+        arena outer {
+          var xs = outer.list(i32);
+          arena inner {
+            xs = inner.list(i32);
+          }
+        }
+      }
+    `,
+      "INV-4"
+    );
+  });
 });

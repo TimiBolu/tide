@@ -5,6 +5,7 @@
 export interface Span {
   line: number;
   col: number;
+  file?: string;
 }
 
 export type IntType =
@@ -58,6 +59,8 @@ export type ValueType =
 export type TideType =
   | ValueType
   | { kind: "slice"; elem: ValueType }
+  | { kind: "list"; elem: ValueType }
+  | { kind: "map"; key: ValueType; value: ValueType }
   | { kind: "arena" };
 
 export type ReturnType =
@@ -427,6 +430,21 @@ export type Expr =
       subject: Expr;
       arms: MatchExprArm[];
       span?: Span;
+    }
+  | {
+      kind: "list_new";
+      arena: string;
+      elemType: ValueType;
+      cap?: Expr;
+      span?: Span;
+    }
+  | {
+      kind: "map_new";
+      arena: string;
+      keyType: ValueType;
+      valType: ValueType;
+      cap?: Expr;
+      span?: Span;
     };
 
 export interface MatchExprArm {
@@ -486,6 +504,12 @@ export function typesEqual(
     }
     case "slice":
       return typesEqual(a.elem, (b as { kind: "slice"; elem: ValueType }).elem, resolveSize);
+    case "list":
+      return typesEqual(a.elem, (b as { kind: "list"; elem: ValueType }).elem, resolveSize);
+    case "map": {
+      const bm = b as { kind: "map"; key: ValueType; value: ValueType };
+      return typesEqual(a.key, bm.key, resolveSize) && typesEqual(a.value, bm.value, resolveSize);
+    }
     case "arena":
       return true;
     case "fn": {
@@ -515,6 +539,10 @@ export function formatType(t: TideType | ReturnType): string {
       return `[${t.size}]${formatType(t.elem)}`;
     case "slice":
       return `${formatType(t.elem)}[]`;
+    case "list":
+      return `List<${formatType(t.elem)}>`;
+    case "map":
+      return `Map<${formatType(t.key)}, ${formatType(t.value)}>`;
     case "arena":
       return "Arena";
     case "fn":

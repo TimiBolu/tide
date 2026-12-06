@@ -41,6 +41,8 @@ export type RuntimeVal =
   | UnionVal
   | ArrayVal
   | SliceVal
+  | ListVal
+  | MapVal
   | FnVal
   | JsonVal;
 
@@ -78,6 +80,18 @@ export interface SliceVal {
   offset: number;
   len: number;
   arena?: ArenaToken;
+}
+
+export interface ListVal {
+  __kind: "list";
+  items: RuntimeVal[];
+  arena: ArenaToken;
+}
+
+export interface MapVal {
+  __kind: "map";
+  entries: Map<string, RuntimeVal>;
+  arena: ArenaToken;
 }
 
 interface Cell {
@@ -260,6 +274,10 @@ export function interpretProgram(
       case "slice":
         // Fat pointer copy (shares backing storage)
         return { ...v };
+      case "list":
+      case "map":
+        // Arena-backed handle copy (shares backing storage)
+        return v;
       case "fn":
         return { ...v };
       case "json":
@@ -295,11 +313,36 @@ export function interpretProgram(
         }
         return `[${elems.join(", ")}]`;
       }
+      case "list": {
+        checkArenaAlive(v.arena, "list");
+        return `[${v.items.map(formatRuntimeVal).join(", ")}]`;
+      }
+      case "map": {
+        checkArenaAlive(v.arena, "map");
+        const pairs: string[] = [];
+        for (const [k, val] of v.entries.entries()) {
+          pairs.push(`${k}: ${formatRuntimeVal(val)}`);
+        }
+        return `{${pairs.join(", ")}}`;
+      }
       case "fn":
         return `<fn ${v.name}>`;
       case "json":
         return v.raw;
     }
+  }
+
+  function checkArenaAlive(arena: ArenaToken, label: string): void {
+    if (!arena.alive) {
+      throw new RuntimeError(`Use-after-free: accessed ${label} from freed arena`);
+    }
+  }
+
+  function mapKey(k: RuntimeVal): string {
+    if (typeof k === "string") return `s:${k}`;
+    if (typeof k === "number") return `n:${k}`;
+    if (typeof k === "boolean") return `b:${k}`;
+    return `v:${JSON.stringify(runtimeValToPlain(k))}`;
   }
 
   function checkSliceAlive(s: SliceVal): void {
@@ -323,6 +366,16 @@ export function interpretProgram(
         const arr: unknown[] = [];
         for (let i = 0; i < v.len; i++) arr.push(runtimeValToPlain(v.backing[v.offset + i]));
         return arr;
+      }
+      case "list": {
+        checkArenaAlive(v.arena, "list");
+        return v.items.map(runtimeValToPlain);
+      }
+      case "map": {
+        checkArenaAlive(v.arena, "map");
+        const o: Record<string, unknown> = {};
+        for (const [k, val] of v.entries.entries()) o[k] = runtimeValToPlain(val);
+        return o;
       }
       case "enum":
         return v.variant;
@@ -533,6 +586,9 @@ export function interpretProgram(
         } else if (iterable && typeof iterable === "object" && iterable.__kind === "slice") {
           checkSliceAlive(iterable);
           items = iterable.backing.slice(iterable.offset, iterable.offset + iterable.len);
+        } else if (iterable && typeof iterable === "object" && iterable.__kind === "list") {
+          checkArenaAlive(iterable.arena, "list");
+          items = iterable.items;
         } else {
           throw new RuntimeError("Invalid iterable in for..of loop");
         }
@@ -690,11 +746,17 @@ export function interpretProgram(
       return;
     }
     if (lv.kind === "index") {
-      const parent = evalLValueRef(lv.target, env) as ArrayVal | SliceVal;
+      const parent = evalLValueRef(lv.target, env) as ArrayVal | SliceVal | ListVal;
       const idx = evalExpr(lv.index, env) as number;
       if (parent.__kind === "array") {
         if (idx < 0 || idx >= parent.items.length) {
           throw new RuntimeError(`Array index ${idx} out of bounds (len ${parent.items.length})`);
+        }
+        parent.items[idx] = applyAssignOp(parent.items[idx], op, rhs);
+      } else if (parent.__kind === "list") {
+        checkArenaAlive(parent.arena, "list");
+        if (idx < 0 || idx >= parent.items.length) {
+          throw new RuntimeError(`List index ${idx} out of bounds (len ${parent.items.length})`);
         }
         parent.items[idx] = applyAssignOp(parent.items[idx], op, rhs);
       } else {
@@ -720,11 +782,21 @@ export function interpretProgram(
         set value(v: RuntimeVal) { parent.fields[field] = v; },
       };
     }
-    const parent = evalLValueRef(lv.target, env) as ArrayVal | SliceVal;
+    const parent = evalLValueRef(lv.target, env) as ArrayVal | SliceVal | ListVal;
     const idx = evalExpr(lv.index, env) as number;
     if (parent.__kind === "array") {
       if (idx < 0 || idx >= parent.items.length) {
         throw new RuntimeError(`Array index ${idx} out of bounds`);
+      }
+      return {
+        get value() { return parent.items[idx]; },
+        set value(v: RuntimeVal) { parent.items[idx] = v; },
+      };
+    }
+    if (parent.__kind === "list") {
+      checkArenaAlive(parent.arena, "list");
+      if (idx < 0 || idx >= parent.items.length) {
+        throw new RuntimeError(`List index ${idx} out of bounds`);
       }
       return {
         get value() { return parent.items[idx]; },
@@ -750,11 +822,18 @@ export function interpretProgram(
       const parent = evalLValueRef(lv.target, env) as StructVal;
       return parent.fields[lv.field];
     }
-    const parent = evalLValueRef(lv.target, env) as ArrayVal | SliceVal;
+    const parent = evalLValueRef(lv.target, env) as ArrayVal | SliceVal | ListVal;
     const idx = evalExpr(lv.index, env) as number;
     if (parent.__kind === "array") {
       if (idx < 0 || idx >= parent.items.length) {
         throw new RuntimeError(`Array index ${idx} out of bounds`);
+      }
+      return parent.items[idx];
+    }
+    if (parent.__kind === "list") {
+      checkArenaAlive(parent.arena, "list");
+      if (idx < 0 || idx >= parent.items.length) {
+        throw new RuntimeError(`List index ${idx} out of bounds`);
       }
       return parent.items[idx];
     }
@@ -898,6 +977,14 @@ export function interpretProgram(
               checkSliceAlive(target);
               return target.len;
             }
+            if (target.__kind === "list") {
+              checkArenaAlive(target.arena, "list");
+              return target.items.length;
+            }
+            if (target.__kind === "map") {
+              checkArenaAlive(target.arena, "map");
+              return target.entries.size;
+            }
           }
         }
         return (target as StructVal).fields[expr.field];
@@ -949,6 +1036,41 @@ export function interpretProgram(
           if (m === "slice") { const [s, e] = evalArgs() as [number, number]; return target.slice(Math.max(0, s), e); }
           if (m === "parse_i64") { const fb = evalArgs()[0] as number; const n = Number.parseInt(target.trim(), 10); return Number.isNaN(n) ? fb : n; }
         }
+        if (target && typeof target === "object" && (target as any).__kind === "list") {
+          const listVal = target as ListVal;
+          checkArenaAlive(listVal.arena, "list");
+          if (m === "push") {
+            listVal.items.push(cloneValue(evalArgs()[0]));
+            return undefined;
+          }
+          if (m === "clear") {
+            listVal.items.length = 0;
+            return undefined;
+          }
+        }
+        if (target && typeof target === "object" && (target as any).__kind === "map") {
+          const mapVal = target as MapVal;
+          checkArenaAlive(mapVal.arena, "map");
+          if (m === "set") {
+            const [k, v] = evalArgs();
+            mapVal.entries.set(mapKey(k), cloneValue(v));
+            return undefined;
+          }
+          if (m === "get") {
+            const [k, fb] = evalArgs();
+            const mk = mapKey(k);
+            return mapVal.entries.has(mk) ? cloneValue(mapVal.entries.get(mk)) : cloneValue(fb);
+          }
+          if (m === "has") {
+            const [k] = evalArgs();
+            return mapVal.entries.has(mapKey(k));
+          }
+          if (m === "del") {
+            const [k] = evalArgs();
+            mapVal.entries.delete(mapKey(k));
+            return undefined;
+          }
+        }
         if (target && typeof target === "object" && (target as any).__kind === "struct") {
           const sName = (target as StructVal).name;
           const findMethod = (name: string, seen = new Set<string>()): string | undefined => {
@@ -994,10 +1116,17 @@ export function interpretProgram(
           }
           return target.charCodeAt(idx);
         }
-        const seq = target as ArrayVal | SliceVal;
+        const seq = target as ArrayVal | SliceVal | ListVal;
         if (seq.__kind === "array") {
           if (idx < 0 || idx >= seq.items.length) {
             throw new RuntimeError(`Array index ${idx} out of bounds (len ${seq.items.length})`);
+          }
+          return seq.items[idx];
+        }
+        if (seq.__kind === "list") {
+          checkArenaAlive(seq.arena, "list");
+          if (idx < 0 || idx >= seq.items.length) {
+            throw new RuntimeError(`List index ${idx} out of bounds (len ${seq.items.length})`);
           }
           return seq.items[idx];
         }
@@ -1055,6 +1184,24 @@ export function interpretProgram(
         if (count < 0) throw new RuntimeError(`Negative alloc count: ${count}`);
         const backing = Array.from({ length: count }, () => defaultValueFor(expr.elemType));
         return { __kind: "slice", backing, offset: 0, len: count, arena };
+      }
+
+      case "list_new": {
+        const arena = env.lookupArena(expr.arena);
+        if (expr.cap) {
+          const cap = evalExpr(expr.cap, env) as number;
+          if (cap < 0) throw new RuntimeError(`Negative list capacity: ${cap}`);
+        }
+        return { __kind: "list", items: [], arena };
+      }
+
+      case "map_new": {
+        const arena = env.lookupArena(expr.arena);
+        if (expr.cap) {
+          const cap = evalExpr(expr.cap, env) as number;
+          if (cap < 0) throw new RuntimeError(`Negative map capacity: ${cap}`);
+        }
+        return { __kind: "map", entries: new Map<string, RuntimeVal>(), arena };
       }
 
       case "struct_init": {

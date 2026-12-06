@@ -46,6 +46,8 @@ function mangleValueType(t: ValueType): string {
 
 function mangleTideType(t: TideType): string {
   if (t.kind === "slice") return `slice_${mangleValueType(t.elem)}`;
+  if (t.kind === "list") return `list_${mangleValueType(t.elem)}`;
+  if (t.kind === "map") return `map_${mangleValueType(t.key)}_${mangleValueType(t.value)}`;
   if (t.kind === "arena") return "Arena";
   return mangleValueType(t);
 }
@@ -295,13 +297,13 @@ export function monomorphizeProgram(rawProg: Program): Program {
     return mangled;
   }
 
-  function instantiateFunc(name: string, args: ValueType[], span?: Span): string {
+  function instantiateFunc(name: string, args: ValueType[], span?: Span, mangledOverride?: string): string {
     const decl = genericFuncs.get(name);
     if (!decl) {
       throw new VerificationError("TYPE", `'${name}' is not a generic function`, span);
     }
     const subst = buildSubst("function", name, decl.typeParams!, args, span);
-    const mangled = mangleInstance(name, args);
+    const mangled = mangledOverride ?? mangleInstance(name, args);
     if (!emittedFuncs.has(mangled)) {
       const concreteParams = decl.params.map((p) => substParam(p, subst));
       const concreteRet = substReturnType(decl.returnType, subst, decl.span);
@@ -368,6 +370,16 @@ export function monomorphizeProgram(rawProg: Program): Program {
     if (t.kind === "slice") {
       return { kind: "slice", elem: substValueType(t.elem, subst, span) };
     }
+    if (t.kind === "list") {
+      return { kind: "list", elem: substValueType(t.elem, subst, span) };
+    }
+    if (t.kind === "map") {
+      return {
+        kind: "map",
+        key: substValueType(t.key, subst, span),
+        value: substValueType(t.value, subst, span),
+      };
+    }
     if (t.kind === "arena") return t;
     return substValueType(t, subst, span);
   }
@@ -413,7 +425,7 @@ export function monomorphizeProgram(rawProg: Program): Program {
       case "index": {
         const base = inferLValueType(lv.target, varTypes);
         if (base?.kind === "prim" && base.name === "string") return { kind: "prim", name: "u8" };
-        if (base?.kind === "slice" || base?.kind === "array") return base.elem;
+        if (base?.kind === "slice" || base?.kind === "array" || base?.kind === "list") return base.elem;
         return undefined;
       }
     }
@@ -451,6 +463,10 @@ export function monomorphizeProgram(rawProg: Program): Program {
         return { kind: "named", name: expr.name };
       case "alloc":
         return { kind: "slice", elem: expr.elemType };
+      case "list_new":
+        return { kind: "list", elem: expr.elemType };
+      case "map_new":
+        return { kind: "map", key: expr.keyType, value: expr.valType };
       case "json_parse":
         return expr.targetType;
       case "try": {
@@ -477,7 +493,7 @@ export function monomorphizeProgram(rawProg: Program): Program {
         return expr.arms.length > 0 ? inferConcreteType(expr.arms[0]!.value, varTypes) : undefined;
       case "array_lit": {
         const first = expr.elements[0] ? inferConcreteType(expr.elements[0], varTypes) : undefined;
-        if (first && first.kind !== "slice" && first.kind !== "arena") {
+        if (first && first.kind !== "slice" && first.kind !== "list" && first.kind !== "map" && first.kind !== "arena") {
           return { kind: "array", size: expr.elements.length, elem: first };
         }
         return undefined;
@@ -511,7 +527,7 @@ export function monomorphizeProgram(rawProg: Program): Program {
       case "index": {
         const base = inferConcreteType(expr.target, varTypes);
         if (base?.kind === "prim" && base.name === "string") return { kind: "prim", name: "u8" };
-        if (base?.kind === "slice" || base?.kind === "array") return base.elem;
+        if (base?.kind === "slice" || base?.kind === "array" || base?.kind === "list") return base.elem;
         return undefined;
       }
       case "slice_view": {
@@ -533,7 +549,7 @@ export function monomorphizeProgram(rawProg: Program): Program {
   ): void {
     if (pattern.kind === "named" && (!pattern.typeArgs || pattern.typeArgs.length === 0)) {
       if (typeParamSet.has(pattern.name)) {
-        if (!inferred.has(pattern.name) && actual.kind !== "slice" && actual.kind !== "arena") {
+        if (!inferred.has(pattern.name) && actual.kind !== "slice" && actual.kind !== "list" && actual.kind !== "map" && actual.kind !== "arena") {
           inferred.set(pattern.name, actual);
         }
         return;
@@ -541,6 +557,15 @@ export function monomorphizeProgram(rawProg: Program): Program {
     }
     if (pattern.kind === "slice" && actual.kind === "slice") {
       unifyPattern(pattern.elem, actual.elem, typeParamSet, inferred);
+      return;
+    }
+    if (pattern.kind === "list" && actual.kind === "list") {
+      unifyPattern(pattern.elem, actual.elem, typeParamSet, inferred);
+      return;
+    }
+    if (pattern.kind === "map" && actual.kind === "map") {
+      unifyPattern(pattern.key, actual.key, typeParamSet, inferred);
+      unifyPattern(pattern.value, actual.value, typeParamSet, inferred);
       return;
     }
     if (pattern.kind === "array" && actual.kind === "array") {
@@ -696,12 +721,23 @@ export function monomorphizeProgram(rawProg: Program): Program {
         }
         return { ...expr, args };
       }
-      case "member_call":
+      case "member_call": {
+        const target = substExpr(expr.target, subst, varTypes);
+        const args = expr.args.map((a) => substExpr(a, subst, varTypes));
+        const targetType = inferConcreteType(target, varTypes);
+        if (targetType?.kind === "named" && mangledOrigins.has(targetType.name)) {
+          const origin = mangledOrigins.get(targetType.name)!;
+          const genMethodName = `${origin.base}__${expr.member}`;
+          if (genericFuncs.has(genMethodName)) {
+            instantiateFunc(genMethodName, origin.args, expr.span, `${targetType.name}__${expr.member}`);
+          }
+        }
         return {
           ...expr,
-          target: substExpr(expr.target, subst, varTypes),
-          args: expr.args.map((a) => substExpr(a, subst, varTypes)),
+          target,
+          args,
         };
+      }
       case "array_lit":
         return { ...expr, elements: expr.elements.map((e) => substExpr(e, subst, varTypes)) };
       case "alloc":
@@ -709,6 +745,19 @@ export function monomorphizeProgram(rawProg: Program): Program {
           ...expr,
           elemType: substValueType(expr.elemType, subst, expr.span),
           count: substExpr(expr.count, subst, varTypes),
+        };
+      case "list_new":
+        return {
+          ...expr,
+          elemType: substValueType(expr.elemType, subst, expr.span),
+          cap: expr.cap ? substExpr(expr.cap, subst, varTypes) : undefined,
+        };
+      case "map_new":
+        return {
+          ...expr,
+          keyType: substValueType(expr.keyType, subst, expr.span),
+          valType: substValueType(expr.valType, subst, expr.span),
+          cap: expr.cap ? substExpr(expr.cap, subst, varTypes) : undefined,
         };
       case "struct_init": {
         const fields = expr.fields.map((f) => ({

@@ -196,7 +196,7 @@ export function verifyProgram(rawProg: Program): void {
 
   for (const a of prog.typeAliases ?? []) {
     registerTypeName(a.name, a.span);
-    if (a.target.kind === "slice" || a.target.kind === "arena") {
+    if (a.target.kind === "slice" || a.target.kind === "list" || a.target.kind === "map" || a.target.kind === "arena") {
       throw new VerificationError(
         "INV-1",
         `Type alias '${a.name}' cannot alias '${formatType(a.target)}'`,
@@ -253,6 +253,12 @@ export function verifyProgram(rawProg: Program): void {
     if (t.kind === "slice") {
       return { kind: "slice", elem: resolveValueType(t.elem) };
     }
+    if (t.kind === "list") {
+      return { kind: "list", elem: resolveValueType(t.elem) };
+    }
+    if (t.kind === "map") {
+      return { kind: "map", key: resolveValueType(t.key), value: resolveValueType(t.value) };
+    }
     if (t.kind === "arena") {
       return t;
     }
@@ -296,7 +302,7 @@ export function verifyProgram(rawProg: Program): void {
     if (consts.has(c.name) || typeNames.has(c.name)) {
       throw new VerificationError("SCOPE", `Duplicate constant name '${c.name}'`, c.span);
     }
-    if (c.type.kind === "slice" || c.type.kind === "arena") {
+    if (c.type.kind === "slice" || c.type.kind === "list" || c.type.kind === "map" || c.type.kind === "arena") {
       throw new VerificationError(
         "INV-1",
         `Constant '${c.name}' cannot have type '${formatType(c.type)}'`,
@@ -335,7 +341,7 @@ export function verifyProgram(rawProg: Program): void {
         );
       }
       seenFields.add(f.name);
-      if (f.type.kind === "slice" || f.type.kind === "arena") {
+      if (f.type.kind === "slice" || f.type.kind === "list" || f.type.kind === "map" || f.type.kind === "arena") {
         throw new VerificationError(
           "INV-1",
           `Struct '${s.name}' field '${f.name}' cannot have type '${formatType(f.type)}'`,
@@ -390,7 +396,7 @@ export function verifyProgram(rawProg: Program): void {
       }
       seen.add(v.name);
       if (v.payload) {
-        if (v.payload.kind === "slice" || v.payload.kind === "arena") {
+        if (v.payload.kind === "slice" || v.payload.kind === "list" || v.payload.kind === "map" || v.payload.kind === "arena") {
           throw new VerificationError(
             "INV-1",
             `Union '${u.name}' variant '${v.name}' cannot hold type '${formatType(v.payload)}'`,
@@ -413,7 +419,7 @@ export function verifyProgram(rawProg: Program): void {
     if (funcs.has(name)) {
       throw new VerificationError("TYPE", `Duplicate function '${name}'`, sig.span);
     }
-    if (sig.returnType.kind === "slice" || sig.returnType.kind === "arena") {
+    if (sig.returnType.kind === "slice" || sig.returnType.kind === "list" || sig.returnType.kind === "map" || sig.returnType.kind === "arena") {
       throw new VerificationError(
         "INV-1",
         `Function '${name}' cannot return type '${formatType(sig.returnType)}'`,
@@ -647,7 +653,7 @@ function validateValueType(t: ValueType, ctx: ProgramCtx, span?: Span): void {
     validateValueType(t.elem, ctx, span);
   } else if (t.kind === "fn") {
     for (const p of t.params) validateValueType(p, ctx, span);
-    if (t.returnType.kind === "slice" || t.returnType.kind === "arena") {
+    if (t.returnType.kind === "slice" || t.returnType.kind === "list" || t.returnType.kind === "map" || t.returnType.kind === "arena") {
       throw new VerificationError(
         "INV-1",
         `Function pointer cannot return '${formatType(t.returnType)}'`,
@@ -661,8 +667,11 @@ function validateValueType(t: ValueType, ctx: ProgramCtx, span?: Span): void {
 }
 
 function validateTideType(t: TideType, ctx: ProgramCtx, span?: Span): void {
-  if (t.kind === "slice") {
+  if (t.kind === "slice" || t.kind === "list") {
     validateValueType(t.elem, ctx, span);
+  } else if (t.kind === "map") {
+    validateValueType(t.key, ctx, span);
+    validateValueType(t.value, ctx, span);
   } else if (t.kind === "arena") {
     return;
   } else {
@@ -928,12 +937,12 @@ function verifyStmt(
         );
       }
 
-      // INV-4: No dangling arena or stack-view memory when assigning slices
-      if (stmt.target.kind === "var" && targetType.kind === "slice") {
+      // INV-4: No dangling arena or stack-view memory when assigning arena-backed values
+      if (stmt.target.kind === "var" && (targetType.kind === "slice" || targetType.kind === "list" || targetType.kind === "map")) {
         if (rootEntry.declDepth < valInfo.provenanceDepth) {
           throw new VerificationError(
             "INV-4",
-            `Dangling slice: cannot assign slice from depth ${valInfo.provenanceDepth} to '${rootName}' declared at depth ${rootEntry.declDepth}`,
+            `Dangling arena reference: cannot assign '${formatType(targetType)}' from depth ${valInfo.provenanceDepth} to '${rootName}' declared at depth ${rootEntry.declDepth}`,
             stmt.span
           );
         }
@@ -1192,14 +1201,14 @@ function verifyStmt(
       const iterInfo = inferExpr(stmt.iterable, env, ctx);
       const iterType = ctx.resolveReturnType(iterInfo.type);
       let elemType: TideType;
-      if (iterType.kind === "slice" || iterType.kind === "array") {
+      if (iterType.kind === "slice" || iterType.kind === "array" || iterType.kind === "list") {
         elemType = ctx.resolveType(iterType.elem);
       } else if (iterType.kind === "prim" && iterType.name === "string") {
         elemType = { kind: "prim", name: "u8" };
       } else {
         throw new VerificationError(
           "TYPE",
-          `Cannot iterate over type '${formatType(iterType)}' in 'for..of' loop (expected slice, array, or string)`,
+          `Cannot iterate over type '${formatType(iterType)}' in 'for..of' loop (expected slice, list, array, or string)`,
           stmt.span
         );
       }
@@ -1677,7 +1686,7 @@ function resolveLValueType(
     }
     case "field": {
       const baseType = resolveLValueType(lv.target, env, ctx);
-      if ((baseType.kind === "slice" || baseType.kind === "array") && lv.field === "len") {
+      if ((baseType.kind === "slice" || baseType.kind === "array" || baseType.kind === "list" || baseType.kind === "map") && lv.field === "len") {
         throw new VerificationError(
           "INV-2",
           `Cannot assign to immutable length '.len'`,
@@ -1704,10 +1713,10 @@ function resolveLValueType(
     }
     case "index": {
       const baseType = resolveLValueType(lv.target, env, ctx);
-      if (baseType.kind !== "slice" && baseType.kind !== "array") {
+      if (baseType.kind !== "slice" && baseType.kind !== "array" && baseType.kind !== "list") {
         throw new VerificationError(
           "TYPE",
-          `Cannot index non-slice/non-array type '${formatType(baseType)}'`,
+          `Cannot index non-slice/non-array/non-list type '${formatType(baseType)}'`,
           lv.span
         );
       }
@@ -1795,7 +1804,7 @@ function inferExpr(
       if (fnSig) {
         const valueParams: ValueType[] = [];
         for (const p of fnSig.params) {
-          if (p.type.kind !== "value" || p.type.type.kind === "slice" || p.type.type.kind === "arena") {
+          if (p.type.kind !== "value" || p.type.type.kind === "slice" || p.type.type.kind === "list" || p.type.type.kind === "map" || p.type.type.kind === "arena") {
             throw new VerificationError(
               "TYPE",
               `Function '${expr.name}' cannot be used as a function pointer because parameter '${p.name}' is not a plain value type`,
@@ -2053,6 +2062,8 @@ function inferExpr(
       if (
         (targetInfo.type.kind === "slice" ||
           targetInfo.type.kind === "array" ||
+          targetInfo.type.kind === "list" ||
+          targetInfo.type.kind === "map" ||
           (targetInfo.type.kind === "prim" && targetInfo.type.name === "string")) &&
         expr.field === "len"
       ) {
@@ -2207,6 +2218,111 @@ function inferExpr(
       }
 
       // User `impl StructName` method call (including promoted methods from `use Base;` embeds)
+      if (targetInfo.type.kind === "list") {
+        const elemT = ctx.resolveType(targetInfo.type.elem);
+        const requireMutTarget = () => {
+          if (expr.target.kind === "var") {
+            const ve = env.lookup(expr.target.name);
+            if (ve && !ve.mutable) {
+              throw new VerificationError(
+                "INV-2",
+                `Cannot call mutating method '.${expr.member}()' on immutable binding '${expr.target.name}'`,
+                expr.span
+              );
+            }
+          }
+        };
+        if (expr.member === "push") {
+          requireMutTarget();
+          if (expr.args.length !== 1) {
+            throw new VerificationError("TYPE", `List.push expects 1 argument, got ${expr.args.length}`, expr.span);
+          }
+          const aInfo = inferExpr(expr.args[0]!, env, ctx, elemT);
+          if (aInfo.isRef || !typesEqual(ctx.resolveReturnType(aInfo.type), elemT, ctx.resolveSize)) {
+            throw new VerificationError(
+              "TYPE",
+              `List.push expects '${formatType(elemT)}', got '${formatType(aInfo.type)}'`,
+              expr.args[0]!.span
+            );
+          }
+          return { type: { kind: "void" }, provenanceDepth: 0, isRef: false };
+        }
+        if (expr.member === "clear") {
+          requireMutTarget();
+          if (expr.args.length !== 0) {
+            throw new VerificationError("TYPE", `List.clear expects 0 arguments, got ${expr.args.length}`, expr.span);
+          }
+          return { type: { kind: "void" }, provenanceDepth: 0, isRef: false };
+        }
+      }
+
+      if (targetInfo.type.kind === "map") {
+        const keyT = ctx.resolveType(targetInfo.type.key);
+        const valT = ctx.resolveType(targetInfo.type.value);
+        const requireMutTarget = () => {
+          if (expr.target.kind === "var") {
+            const ve = env.lookup(expr.target.name);
+            if (ve && !ve.mutable) {
+              throw new VerificationError(
+                "INV-2",
+                `Cannot call mutating method '.${expr.member}()' on immutable binding '${expr.target.name}'`,
+                expr.span
+              );
+            }
+          }
+        };
+        if (expr.member === "set") {
+          requireMutTarget();
+          if (expr.args.length !== 2) {
+            throw new VerificationError("TYPE", `Map.set expects 2 arguments (key, value), got ${expr.args.length}`, expr.span);
+          }
+          const kInfo = inferExpr(expr.args[0]!, env, ctx, keyT);
+          const vInfo = inferExpr(expr.args[1]!, env, ctx, valT);
+          if (kInfo.isRef || !typesEqual(ctx.resolveReturnType(kInfo.type), keyT, ctx.resolveSize)) {
+            throw new VerificationError("TYPE", `Map.set key expects '${formatType(keyT)}', got '${formatType(kInfo.type)}'`, expr.args[0]!.span);
+          }
+          if (vInfo.isRef || !typesEqual(ctx.resolveReturnType(vInfo.type), valT, ctx.resolveSize)) {
+            throw new VerificationError("TYPE", `Map.set value expects '${formatType(valT)}', got '${formatType(vInfo.type)}'`, expr.args[1]!.span);
+          }
+          return { type: { kind: "void" }, provenanceDepth: 0, isRef: false };
+        }
+        if (expr.member === "get") {
+          if (expr.args.length !== 2) {
+            throw new VerificationError("TYPE", `Map.get expects 2 arguments (key, fallback), got ${expr.args.length}`, expr.span);
+          }
+          const kInfo = inferExpr(expr.args[0]!, env, ctx, keyT);
+          const fbInfo = inferExpr(expr.args[1]!, env, ctx, valT);
+          if (kInfo.isRef || !typesEqual(ctx.resolveReturnType(kInfo.type), keyT, ctx.resolveSize)) {
+            throw new VerificationError("TYPE", `Map.get key expects '${formatType(keyT)}', got '${formatType(kInfo.type)}'`, expr.args[0]!.span);
+          }
+          if (fbInfo.isRef || !typesEqual(ctx.resolveReturnType(fbInfo.type), valT, ctx.resolveSize)) {
+            throw new VerificationError("TYPE", `Map.get fallback expects '${formatType(valT)}', got '${formatType(fbInfo.type)}'`, expr.args[1]!.span);
+          }
+          return { type: valT, provenanceDepth: 0, isRef: false };
+        }
+        if (expr.member === "has") {
+          if (expr.args.length !== 1) {
+            throw new VerificationError("TYPE", `Map.has expects 1 argument (key), got ${expr.args.length}`, expr.span);
+          }
+          const kInfo = inferExpr(expr.args[0]!, env, ctx, keyT);
+          if (kInfo.isRef || !typesEqual(ctx.resolveReturnType(kInfo.type), keyT, ctx.resolveSize)) {
+            throw new VerificationError("TYPE", `Map.has key expects '${formatType(keyT)}', got '${formatType(kInfo.type)}'`, expr.args[0]!.span);
+          }
+          return { type: { kind: "prim", name: "bool" }, provenanceDepth: 0, isRef: false };
+        }
+        if (expr.member === "del") {
+          requireMutTarget();
+          if (expr.args.length !== 1) {
+            throw new VerificationError("TYPE", `Map.del expects 1 argument (key), got ${expr.args.length}`, expr.span);
+          }
+          const kInfo = inferExpr(expr.args[0]!, env, ctx, keyT);
+          if (kInfo.isRef || !typesEqual(ctx.resolveReturnType(kInfo.type), keyT, ctx.resolveSize)) {
+            throw new VerificationError("TYPE", `Map.del key expects '${formatType(keyT)}', got '${formatType(kInfo.type)}'`, expr.args[0]!.span);
+          }
+          return { type: { kind: "void" }, provenanceDepth: 0, isRef: false };
+        }
+      }
+
       if (targetInfo.type.kind === "named") {
         const mFn = findStructMethod(targetInfo.type.name, expr.member, ctx);
         if (mFn) {
@@ -2324,7 +2440,7 @@ function inferExpr(
       const targetInfo = inferExpr(expr.target, env, ctx);
       const isStr = targetInfo.type.kind === "prim" && targetInfo.type.name === "string";
       const isJson = targetInfo.type.kind === "prim" && targetInfo.type.name === "Json";
-      if (targetInfo.type.kind !== "slice" && targetInfo.type.kind !== "array" && !isStr && !isJson) {
+      if (targetInfo.type.kind !== "slice" && targetInfo.type.kind !== "array" && targetInfo.type.kind !== "list" && !isStr && !isJson) {
         throw new VerificationError(
           "TYPE",
           `Cannot index type '${formatType(targetInfo.type)}'`,
@@ -2395,7 +2511,7 @@ function inferExpr(
       }
       const expectedElem = expected?.kind === "array" ? expected.elem : undefined;
       const firstInfo = inferExpr(expr.elements[0]!, env, ctx, expectedElem);
-      if (firstInfo.isRef || firstInfo.type.kind === "void" || firstInfo.type.kind === "slice") {
+      if (firstInfo.isRef || firstInfo.type.kind === "void" || firstInfo.type.kind === "slice" || firstInfo.type.kind === "list" || firstInfo.type.kind === "map" || firstInfo.type.kind === "arena") {
         throw new VerificationError(
           "INV-1",
           `Array literal elements must be value types, got '${formatType(firstInfo.type)}'`,
@@ -2439,6 +2555,61 @@ function inferExpr(
       }
       return {
         type: { kind: "slice", elem: ctx.resolveValueType(expr.elemType) },
+        provenanceDepth: depth,
+        isRef: false,
+      };
+    }
+
+    case "list_new": {
+      const depth = env.lookupArena(expr.arena);
+      if (depth === undefined) {
+        throw new VerificationError(
+          "SCOPE",
+          `Unknown or out-of-scope arena '${expr.arena}'`,
+          expr.span
+        );
+      }
+      validateValueType(expr.elemType, ctx, expr.span);
+      if (expr.cap) {
+        const capInfo = inferExpr(expr.cap, env, ctx, { kind: "prim", name: "i32" });
+        if (capInfo.isRef || !isIntType(capInfo.type)) {
+          throw new VerificationError(
+            "TYPE",
+            `list capacity must be an integer type, got '${formatType(capInfo.type)}'`,
+            expr.cap.span
+          );
+        }
+      }
+      return {
+        type: { kind: "list", elem: ctx.resolveValueType(expr.elemType) },
+        provenanceDepth: depth,
+        isRef: false,
+      };
+    }
+
+    case "map_new": {
+      const depth = env.lookupArena(expr.arena);
+      if (depth === undefined) {
+        throw new VerificationError(
+          "SCOPE",
+          `Unknown or out-of-scope arena '${expr.arena}'`,
+          expr.span
+        );
+      }
+      validateValueType(expr.keyType, ctx, expr.span);
+      validateValueType(expr.valType, ctx, expr.span);
+      if (expr.cap) {
+        const capInfo = inferExpr(expr.cap, env, ctx, { kind: "prim", name: "i32" });
+        if (capInfo.isRef || !isIntType(capInfo.type)) {
+          throw new VerificationError(
+            "TYPE",
+            `map capacity must be an integer type, got '${formatType(capInfo.type)}'`,
+            expr.cap.span
+          );
+        }
+      }
+      return {
+        type: { kind: "map", key: ctx.resolveValueType(expr.keyType), value: ctx.resolveValueType(expr.valType) },
         provenanceDepth: depth,
         isRef: false,
       };
@@ -2819,7 +2990,7 @@ function inferExpr(
         }
 
         const msgInfo = inferExpr(expr.args[1]!, env, ctx, expectedMsgType);
-        if (msgInfo.isRef || msgInfo.type.kind === "slice" || msgInfo.type.kind === "arena" || msgInfo.type.kind === "void") {
+        if (msgInfo.isRef || msgInfo.type.kind === "slice" || msgInfo.type.kind === "list" || msgInfo.type.kind === "map" || msgInfo.type.kind === "arena" || msgInfo.type.kind === "void") {
           throw new VerificationError(
             "INV-1",
             `Cannot send '${formatType(msgInfo.type)}' across isolate boundary (must be a pure value)`,

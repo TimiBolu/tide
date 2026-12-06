@@ -140,7 +140,7 @@ const KEYWORDS: Record<string, TokenKind> = {
   impl: "kw_impl",
 };
 
-export function tokenize(source: string): Token[] {
+export function tokenize(source: string, file?: string): Token[] {
   const tokens: Token[] = [];
   let i = 0;
   let line = 1;
@@ -194,7 +194,7 @@ export function tokenize(source: string): Token[] {
       continue;
     }
 
-    const span: Span = { line, col };
+    const span: Span = file ? { line, col, file } : { line, col };
 
     // Char/Byte literals 'a', '\n', '\0'
     if (ch === "'") {
