@@ -14,42 +14,42 @@ struct NatsOptions {
     host: string = "127.0.0.1";
     port: i32 = 4222;
     name: string = "tide-client";
-    user: string = "";
-    pass: string = "";
-    token: string = "";
+    user: string;
+    pass: string;
+    token: string;
     timeout_ms: i32 = 5000;
 }
 
 struct NatsServerInfo {
-    server_id: string = "";
-    version: string = "";
+    server_id: string;
+    version: string;
     max_payload: i64 = 1048576;
-    jetstream: bool = false;
-    headers: bool = false;
+    jetstream: bool;
+    headers: bool;
 }
 
 struct NatsMsg {
     subject: string;
     sid: i32;
-    reply: string = "";
-    headers: string = "";
+    reply: string;
+    headers: string;
     data: string;
 }
 
 struct JsErrorBody {
-    code: i32 = 0;
+    code: i32;
     description: string = "jetstream error";
 }
 
 struct JsStreamConfig {
-    name: string = "";
+    name: string;
 }
 
 struct JsStreamState {
-    messages: i64 = 0;
-    bytes: i64 = 0;
-    first_seq: i64 = 0;
-    last_seq: i64 = 0;
+    messages: i64;
+    bytes: i64;
+    first_seq: i64;
+    last_seq: i64;
 }
 
 struct JsStreamResp {
@@ -60,9 +60,9 @@ struct JsStreamResp {
 
 struct JsPubAckResp {
     error: Option<JsErrorBody>;
-    stream: string = "";
-    seq: i64 = 0;
-    duplicate: bool = false;
+    stream: string;
+    seq: i64;
+    duplicate: bool;
 }
 
 struct JsErrorResp {
@@ -71,22 +71,22 @@ struct JsErrorResp {
 
 struct JsStreamInfo {
     name: string;
-    messages: i64 = 0;
-    bytes: i64 = 0;
-    first_seq: i64 = 0;
-    last_seq: i64 = 0;
-    raw_json: string = "";
+    messages: i64;
+    bytes: i64;
+    first_seq: i64;
+    last_seq: i64;
+    raw_json: string;
 }
 
 struct JsPubAck {
     stream: string;
     seq: i64;
-    duplicate: bool = false;
+    duplicate: bool;
 }
 
 struct NatsClient {
     sock: i32 = -1;
-    connected: bool = false;
+    connected: bool;
     next_sid: i32 = 1;
     info: NatsServerInfo;
 }

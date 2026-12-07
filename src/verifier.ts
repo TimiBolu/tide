@@ -2696,14 +2696,29 @@ function inferExpr(
       const allFields = allStructFields(s, ctx);
       for (const declField of allFields) {
         const valExpr = provided.get(declField.name) ?? declField.defaultValue;
-        if (!valExpr) {
-          throw new VerificationError(
-            "INV-5",
-            `Missing initializer for field '${declField.name}' in struct '${expr.name}'`,
-            expr.span
-          );
-        }
         const resolvedFieldType = ctx.resolveType(declField.type);
+        if (!valExpr) {
+          // Deterministic zero-value default for primitives, arrays, structs, enums, and Option<T>
+          let hasZeroDefault =
+            resolvedFieldType.kind === "prim" ||
+            resolvedFieldType.kind === "array" ||
+            (resolvedFieldType.kind === "named" &&
+              (ctx.structs.has(resolvedFieldType.name) || ctx.enums.has(resolvedFieldType.name)));
+          if (!hasZeroDefault && resolvedFieldType.kind === "named") {
+            const u = ctx.unions.get(resolvedFieldType.name);
+            if (u && u.variants.some((v) => v.name === "None" && !v.payload)) {
+              hasZeroDefault = true;
+            }
+          }
+          if (!hasZeroDefault) {
+            throw new VerificationError(
+              "INV-5",
+              `Missing initializer for field '${declField.name}' in struct '${expr.name}'`,
+              expr.span
+            );
+          }
+          continue;
+        }
         const valInfo = inferExpr(valExpr, env, ctx, resolvedFieldType);
         if (valInfo.isRef) {
           throw new VerificationError(

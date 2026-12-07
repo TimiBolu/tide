@@ -2450,6 +2450,16 @@ function emitStructLiteral(
       const v = provided.get(fDecl.name) ?? fDecl.defaultValue;
       if (v) {
         parts.push(`${fDecl.name} = ${emitExpr(v, ctx, fDecl.type)}`);
+      } else {
+        const opt = getOptionUnion(fDecl.type, ctx.global);
+        if (opt) {
+          parts.push(`${fDecl.name} = ${opt.unionName}_None{}`);
+        } else if (fDecl.type.kind === "named" && ctx.global.structs.has(fDecl.type.name)) {
+          const defLit = emitStructDefaultLiteral(fDecl.type.name, ctx);
+          if (defLit !== `${fDecl.type.name}{}`) {
+            parts.push(`${fDecl.name} = ${defLit}`);
+          }
+        }
       }
     }
   } else {

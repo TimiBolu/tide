@@ -1275,6 +1275,8 @@ export function interpretProgram(
           for (const df of sd.fields) {
             if (df.defaultValue) {
               fields[df.name] = cloneValue(evalExpr(df.defaultValue, env));
+            } else {
+              fields[df.name] = defaultValueFor(df.type);
             }
           }
         };
