@@ -318,7 +318,7 @@ function HomePage() {
                 );
               })}
             </div>
-            <span style={{ color: "var(--text-muted)" }}>tide v2.0</span>
+            <span style={{ color: "var(--text-muted)" }}>tide v0.1</span>
           </div>
 
           <pre

@@ -56,7 +56,7 @@ export function SiteShell({ children }: { children: React.ReactNode }) {
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
             <span className="inline-flex items-center gap-1.5 font-bold" style={{ color: "var(--text-contrast)" }}>
               <span style={{ color: "var(--signal-ok)" }}>●</span>
-              Tide v2.0
+              Tide v0.1
             </span>
             <span>Odin/LLVM native backend</span>
             <span className="hidden sm:inline">87/87 differential tests passing</span>

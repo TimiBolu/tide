@@ -12,7 +12,7 @@ function DocsPage() {
     <>
       <section className="flex flex-col gap-y-3">
         <div className="tide-eyebrow">// DOCUMENTATION</div>
-        <h1 className="tide-h1">Tide v2.0 Documentation</h1>
+        <h1 className="tide-h1">Tide Documentation</h1>
         <p>
           Everything you need to install Tide, write memory-safe zero-GC systems code, manage capability-sandboxed
           packages, and ship native binaries in Docker.
