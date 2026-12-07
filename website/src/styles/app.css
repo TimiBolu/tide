@@ -1,0 +1,268 @@
+@import "tailwindcss";
+
+/*
+ * Exact PlanetScale-inspired terminal-editorial design tokens
+ * Pure system monospace, sharp 0px corners, hairline borders,
+ * #111 dark / #fafafa light surfaces, #f35815 orange accent, #fbca00 banner, #47b7f8 links.
+ */
+
+:root {
+  --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  --font-sans: ui-sans-serif, system-ui, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";
+
+  --color-white: #fff;
+  --color-black: #000;
+  --color-gray-50: #fafafa;
+  --color-gray-100: #ebebeb;
+  --color-gray-200: #e1e1e1;
+  --color-gray-300: #c1c1c1;
+  --color-gray-400: #a1a1a1;
+  --color-gray-500: #818181;
+  --color-gray-550: #737373;
+  --color-gray-600: #616161;
+  --color-gray-700: #414141;
+  --color-gray-800: #2b2b2b;
+  --color-gray-850: #1a1a1a;
+  --color-gray-900: #111;
+
+  --color-orange-500: #f35815;
+  --color-orange-600: #b83a05;
+  --color-blue-400: #47b7f8;
+  --color-blue-600: #0b6ec5;
+  --color-green-500: #27b648;
+  --color-green-600: #13862e;
+  --color-red-400: #ff7082;
+  --color-yellow-banner: #fbca00;
+
+  /* Default dark theme (matching PlanetScale desktop dark capture) */
+  --bg-primary: var(--color-gray-900);
+  --bg-secondary: var(--color-gray-850);
+  --bg-inverted: var(--color-white);
+  --bg-code: color-mix(in oklab, var(--color-gray-700) 45%, transparent);
+
+  --text-contrast: var(--color-white);
+  --text-primary: var(--color-gray-200);
+  --text-secondary: var(--color-gray-400);
+  --text-inverted: var(--color-gray-900);
+  --text-decoration: var(--color-gray-700);
+  --text-disabled: var(--color-gray-600);
+
+  --text-orange: var(--color-orange-500);
+  --text-blue: var(--color-blue-400);
+  --text-green: var(--color-green-500);
+  --text-red: var(--color-red-400);
+
+  --border-primary: var(--color-gray-300);
+  --border-subtle: var(--color-gray-700);
+  --quote-border: var(--color-gray-600);
+}
+
+html.light {
+  --bg-primary: var(--color-gray-50);
+  --bg-secondary: var(--color-gray-100);
+  --bg-inverted: var(--color-gray-900);
+  --bg-code: var(--color-gray-100);
+
+  --text-contrast: var(--color-black);
+  --text-primary: var(--color-gray-700);
+  --text-secondary: var(--color-gray-550);
+  --text-inverted: var(--color-white);
+  --text-decoration: var(--color-gray-300);
+  --text-disabled: var(--color-gray-400);
+
+  --text-orange: var(--color-orange-500);
+  --text-blue: var(--color-blue-600);
+  --text-green: var(--color-green-600);
+  --text-red: #d92038;
+
+  --border-primary: var(--color-gray-700);
+  --border-subtle: var(--color-gray-300);
+  --quote-border: var(--color-gray-300);
+}
+
+html {
+  background-color: var(--bg-primary);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 16px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+body {
+  margin: 0;
+  background-color: var(--bg-primary);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 16px;
+  line-height: 1.5;
+  text-wrap: pretty;
+}
+
+/* Signature H1 with 2px orange vertical left bar pulled into left gutter */
+.ps-h1 {
+  font-size: 16px;
+  line-height: 24px;
+  font-weight: 700;
+  color: var(--text-contrast);
+  margin-left: -16px;
+  border-left: 2px solid var(--color-orange-500);
+  padding-left: 16px;
+  text-indent: -2px;
+}
+
+/* Signature H2: 16px bold underlined with 1px gray-500 underline offset 4px */
+.ps-h2 {
+  font-size: 16px;
+  line-height: 24px;
+  font-weight: 700;
+  color: var(--text-contrast);
+  text-decoration: underline;
+  text-underline-offset: 4px;
+  text-decoration-thickness: 1px;
+  text-decoration-color: var(--color-gray-500);
+}
+
+.ps-h3 {
+  font-size: 16px;
+  line-height: 24px;
+  font-weight: 700;
+  color: var(--text-contrast);
+  margin-bottom: 8px;
+}
+
+/* Inline links */
+.ps-link {
+  color: var(--text-blue);
+  text-decoration: none;
+}
+
+.ps-link:hover {
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+
+/* Sharp zero-radius buttons */
+.ps-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
+  padding-inline: 10px;
+  background-color: var(--color-orange-500);
+  color: #fff;
+  font-weight: 600;
+  font-size: 16px;
+  line-height: 1;
+  border-radius: 0;
+  border: 2px solid var(--color-orange-500);
+  text-decoration: none;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.ps-btn:hover {
+  background-color: var(--color-orange-600);
+  border-color: var(--color-orange-600);
+}
+
+.ps-btn-outline {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
+  padding-inline: 10px;
+  background-color: transparent;
+  color: var(--text-primary);
+  font-weight: 600;
+  font-size: 16px;
+  line-height: 1;
+  border-radius: 0;
+  border: 2px solid var(--color-orange-500);
+  text-decoration: none;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 120ms ease, background-color 120ms ease;
+}
+
+.ps-btn-outline:hover {
+  color: var(--text-contrast);
+  background-color: color-mix(in oklab, var(--color-orange-500) 14%, transparent);
+}
+
+/* Hairline collapsed grid (exact .logo-wall pattern) */
+.ps-grid-cell {
+  border: 1px solid var(--border-primary);
+  margin: -0.5px;
+}
+
+/* Dotted monospace divider (<hr class="dot-fill">) */
+.dot-fill {
+  border: 0;
+  height: 16px;
+  line-height: 1rem;
+  overflow: hidden;
+  color: var(--text-disabled);
+  user-select: none;
+  margin-block: 24px;
+}
+
+.dot-fill::before {
+  content: "................................................................................................................................................................................................................................................";
+  white-space: nowrap;
+  letter-spacing: 0.08em;
+}
+
+/* Asterisk unordered lists */
+.ps-list {
+  list-style-type: "*  ";
+  padding-inline-start: 1.5em;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ps-list li::marker {
+  color: var(--text-secondary);
+}
+
+/* Left-bordered blockquote */
+.ps-quote {
+  border-left: 2px solid var(--quote-border);
+  padding-left: 12px;
+  color: var(--text-primary);
+  margin: 0;
+}
+
+/* Code blocks & inline code */
+.ps-code {
+  background-color: var(--bg-code);
+  color: var(--text-contrast);
+  padding: 2px 6px;
+  font-size: 14px;
+}
+
+.ps-pre {
+  background-color: var(--bg-secondary);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-contrast);
+  padding: 16px 20px;
+  overflow-x: auto;
+  font-size: 14px;
+  line-height: 1.5;
+  margin: 0;
+}
+
+/* 5-column dashed-border footer box (exact PlanetScale .dashed-box repeating-linear-gradient) */
+.dashed-box {
+  background-image:
+    repeating-linear-gradient(90deg, var(--text-primary) 0, var(--text-primary) 12px, transparent 12px, transparent 16px),
+    repeating-linear-gradient(90deg, var(--text-primary) 0, var(--text-primary) 12px, transparent 12px, transparent 16px),
+    repeating-linear-gradient(0deg, var(--text-primary) 0, var(--text-primary) 12px, transparent 12px, transparent 16px),
+    repeating-linear-gradient(0deg, var(--text-primary) 0, var(--text-primary) 12px, transparent 12px, transparent 16px);
+  background-size: 100% 1px, 100% 1px, 1px 100%, 1px 100%;
+  background-position: 0 0, 0 100%, 0 0, 100% 0;
+  background-repeat: no-repeat;
+}
