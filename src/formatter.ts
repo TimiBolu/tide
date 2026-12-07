@@ -226,6 +226,40 @@ function withPlaceholders(
   return out.replace(/\uE000(\d+)\uE001/g, (_, idxStr) => placeholders[Number(idxStr)] ?? "");
 }
 
+function stripControlFlowParens(code: string): string {
+  const kwRe = /\b(if|while|for|match)\s*\(/g;
+  let out = "";
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = kwRe.exec(code)) !== null) {
+    const kw = m[1]!;
+    const openIdx = m.index + m[0].length - 1;
+    let depth = 0;
+    let closeIdx = -1;
+    for (let i = openIdx; i < code.length; i++) {
+      if (code[i] === "(") depth++;
+      else if (code[i] === ")") {
+        depth--;
+        if (depth === 0) {
+          closeIdx = i;
+          break;
+        }
+      }
+    }
+    if (closeIdx === -1) continue;
+    const after = code.slice(closeIdx + 1);
+    if (!/^\s*\{/.test(after)) continue;
+    const inner = code.slice(openIdx + 1, closeIdx).trim();
+    // Keep parens if inner ends with a struct literal or contains top-level `{`
+    if (inner.includes("{")) continue;
+    out += code.slice(last, m.index) + `${kw} ${inner}`;
+    last = closeIdx + 1;
+    kwRe.lastIndex = last;
+  }
+  out += code.slice(last);
+  return out;
+}
+
 /**
  * Normalizes Prettier-style horizontal spacing in code segments only,
  * and canonicalizes `function` -> `fn`.
@@ -234,6 +268,9 @@ function normalizeCodeSpacing(segments: Segment[]): string {
   return withPlaceholders(segments, (combined, placeholders) => {
     // Canonicalize `function` declaration keyword to `fn`
     combined = combined.replace(/\bfunction\b/g, "fn");
+
+    // Strip redundant outer parens on `if (...) {`, `while (...) {`, `for (...) {`, `match (...) {`
+    combined = stripControlFlowParens(combined);
 
     // Collapse runs of internal spaces/tabs
     combined = combined.replace(/[ \t]+/g, " ");
@@ -247,9 +284,9 @@ function normalizeCodeSpacing(segments: Segment[]): string {
     // Single space after control-flow keywords before '('
     combined = combined.replace(/\b(if|while|for|match)\(/g, "$1 (");
 
-    // Normalize '} else {' and '} else if ('
+    // Normalize '} else {' and '} else if'
     combined = combined.replace(/\} *else *\{/g, "} else {");
-    combined = combined.replace(/\} *else *if *\(/g, "} else if (");
+    combined = combined.replace(/\} *else *if\b/g, "} else if");
 
     // Space around binary/compound operators
     combined = combined.replace(

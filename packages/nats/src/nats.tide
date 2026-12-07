@@ -96,7 +96,7 @@ struct NatsClient {
 // ---------------------------------------------------------------------------
 
 fn parse_server_info(line: string): NatsServerInfo {
-    let payload = match (line.len > 5) {
+    let payload = match line.len > 5 {
         case true => str_slice(line, 5, line.len),
         default => ""
     };
@@ -106,18 +106,18 @@ fn parse_server_info(line: string): NatsServerInfo {
 fn wire_tok(s: string, want_idx: i32): string {
     var i = 0;
     var tok_idx = 0;
-    while (i < s.len) {
-        while (i < s.len && (s[i] == 32 || s[i] == 9)) {
+    while i < s.len {
+        while i < s.len && (s[i] == 32 || s[i] == 9) {
             i += 1;
         }
-        if (i >= s.len) {
+        if i >= s.len {
             return "";
         }
         let start = i;
-        while (i < s.len && s[i] != 32 && s[i] != 9) {
+        while i < s.len && s[i] != 32 && s[i] != 9 {
             i += 1;
         }
-        if (tok_idx == want_idx) {
+        if tok_idx == want_idx {
             return str_slice(s, start, i);
         }
         tok_idx += 1;
@@ -128,14 +128,14 @@ fn wire_tok(s: string, want_idx: i32): string {
 fn wire_tok_count(s: string): i32 {
     var i = 0;
     var count = 0;
-    while (i < s.len) {
-        while (i < s.len && (s[i] == 32 || s[i] == 9)) {
+    while i < s.len {
+        while i < s.len && (s[i] == 32 || s[i] == 9) {
             i += 1;
         }
-        if (i >= s.len) {
+        if i >= s.len {
             return count;
         }
-        while (i < s.len && s[i] != 32 && s[i] != 9) {
+        while i < s.len && s[i] != 32 && s[i] != 9 {
             i += 1;
         }
         count += 1;
@@ -161,19 +161,21 @@ fn build_connect_json(opts: NatsOptions): string {
 
 fn parse_js_stream_info(raw: string): Result<JsStreamInfo, string> {
     let resp = json_try_parse<JsStreamResp>(raw)?;
-    match (resp.error) {
-        case Some(err) { return Err(err.description); }
+    match resp.error {
+        case Some(err) {
+            return Err(err.description);
+        }
         case None {}
     }
     let cfg = resp.config ?? JsStreamConfig {};
     let st = resp.state ?? JsStreamState {};
     return Ok(JsStreamInfo {
-        name: cfg.name,
-        messages: st.messages,
-        bytes: st.bytes,
-        first_seq: st.first_seq,
-        last_seq: st.last_seq,
-        raw_json: raw
+            name: cfg.name,
+            messages: st.messages,
+            bytes: st.bytes,
+            first_seq: st.first_seq,
+            last_seq: st.last_seq,
+            raw_json: raw
     });
 }
 
@@ -183,15 +185,15 @@ fn parse_js_stream_info(raw: string): Result<JsStreamInfo, string> {
 
 fn nats_connect_with(opts: NatsOptions): Result<NatsClient, string> {
     let sock = net_connect(opts.host, opts.port);
-    if (sock < 0) {
+    if sock < 0 {
         return Err("failed to connect to ${opts.host}:${opts.port}");
     }
-    if (opts.timeout_ms > 0) {
+    if opts.timeout_ms > 0 {
         let _ok = net_set_timeout(sock, opts.timeout_ms);
     }
 
     let greeting = net_recv_line(sock);
-    if (!net_last_ok() || !greeting.starts_with("INFO ")) {
+    if !net_last_ok() || !greeting.starts_with("INFO ") {
         net_close(sock);
         return Err("expected INFO greeting, got: ${greeting}");
     }
@@ -204,14 +206,14 @@ fn nats_connect_with(opts: NatsOptions): Result<NatsClient, string> {
     };
 
     let connect_json = build_connect_json(opts);
-    match (client.send_line("CONNECT ${connect_json}")) {
+    match client.send_line("CONNECT ${connect_json}") {
         case Err(e) {
             client.close();
             return Err(e);
         }
         case Ok(_) {}
     }
-    match (client.ping()) {
+    match client.ping() {
         case Err(e) {
             client.close();
             return Err(e);
@@ -231,7 +233,7 @@ fn nats_connect(host: string, port: i32): Result<NatsClient, string> {
 
 impl NatsClient {
     fn close(&mut self): void {
-        if (self.sock >= 0) {
+        if self.sock >= 0 {
             net_close(self.sock);
             self.sock = -1;
         }
@@ -239,11 +241,11 @@ impl NatsClient {
     }
 
     fn send_raw(&mut self, frame: string): Result<bool, string> {
-        if (!self.connected || self.sock < 0) {
+        if !self.connected || self.sock < 0 {
             return Err("not connected");
         }
         let n = net_send_all(self.sock, frame);
-        if (n < 0 || !net_last_ok()) {
+        if n < 0 || !net_last_ok() {
             self.connected = false;
             return Err("socket write failed");
         }
@@ -256,18 +258,18 @@ impl NatsClient {
 
     fn ping(&mut self): Result<bool, string> {
         _ = self.send_line("PING")?;
-        for (i in 0..64) {
+        for i in 0..64 {
             let line = net_recv_line(self.sock);
-            if (!net_last_ok()) {
+            if !net_last_ok() {
                 self.connected = false;
                 return Err("connection closed waiting for PONG");
             }
-            if (line == "PONG") {
+            if line == "PONG" {
                 return Ok(true);
             }
-            if (line == "PING") {
+            if line == "PING" {
                 _ = self.send_line("PONG")?;
-            } else if (line.starts_with("-ERR")) {
+            } else if line.starts_with("-ERR") {
                 return Err(line);
             }
         }
@@ -297,70 +299,85 @@ impl NatsClient {
     }
 
     fn unsubscribe(&mut self, sid: i32, max_msgs: i32): Result<bool, string> {
-        if (max_msgs > 0) {
+        if max_msgs > 0 {
             return self.send_line("UNSUB ${sid} ${max_msgs}");
         }
         return self.send_line("UNSUB ${sid}");
     }
 
     fn next_msg(&mut self): Result<NatsMsg, string> {
-        if (!self.connected || self.sock < 0) {
+        if !self.connected || self.sock < 0 {
             return Err("not connected");
         }
-        while (true) {
+        while true {
             let line = net_recv_line(self.sock);
-            if (!net_last_ok()) {
+            if !net_last_ok() {
                 self.connected = false;
                 return Err("socket closed");
             }
-            if (line == "PING") {
+            if line == "PING" {
                 _ = self.send_line("PONG")?;
                 continue;
             }
-            if (line == "PONG" || line == "+OK" || line.len == 0 || line.starts_with("INFO ")) {
+            if line == "PONG" || line == "+OK" || line.len == 0 || line.starts_with("INFO ") {
                 continue;
             }
-            if (line.starts_with("-ERR")) {
+            if line.starts_with("-ERR") {
                 return Err(line);
             }
-            if (line.starts_with("MSG ")) {
+            if line.starts_with("MSG ") {
                 let ntok = wire_tok_count(line);
                 let subject = wire_tok(line, 1);
                 let sid = str_parse_i64(wire_tok(line, 2), 0) as i32;
                 let has_reply = ntok >= 5;
-                let reply = match (has_reply) { case true => wire_tok(line, 3), default => "" };
-                let nbytes_tok = match (has_reply) { case true => wire_tok(line, 4), default => wire_tok(line, 3) };
+                let reply = match has_reply { case true => wire_tok(line, 3), default => "" };
+                let nbytes_tok = match has_reply {
+                    case true => wire_tok(line, 4),
+                    default => wire_tok(line, 3)
+                };
                 let nbytes = str_parse_i64(nbytes_tok, 0) as i32;
                 let payload = net_recv_exact(self.sock, nbytes);
-                if (!net_last_ok()) {
+                if !net_last_ok() {
                     self.connected = false;
                     return Err("failed to read MSG payload");
                 }
                 let _crlf = net_recv_exact(self.sock, 2);
                 return Ok(NatsMsg { subject: subject, sid: sid, reply: reply, data: payload });
             }
-            if (line.starts_with("HMSG ")) {
+            if line.starts_with("HMSG ") {
                 let ntok = wire_tok_count(line);
                 let subject = wire_tok(line, 1);
                 let sid = str_parse_i64(wire_tok(line, 2), 0) as i32;
                 let has_reply = ntok >= 6;
-                let reply = match (has_reply) { case true => wire_tok(line, 3), default => "" };
-                let hdr_tok = match (has_reply) { case true => wire_tok(line, 4), default => wire_tok(line, 3) };
-                let tot_tok = match (has_reply) { case true => wire_tok(line, 5), default => wire_tok(line, 4) };
+                let reply = match has_reply { case true => wire_tok(line, 3), default => "" };
+                let hdr_tok = match has_reply {
+                    case true => wire_tok(line, 4),
+                    default => wire_tok(line, 3)
+                };
+                let tot_tok = match has_reply {
+                    case true => wire_tok(line, 5),
+                    default => wire_tok(line, 4)
+                };
                 let hdr_bytes = str_parse_i64(hdr_tok, 0) as i32;
                 let total_bytes = str_parse_i64(tot_tok, 0) as i32;
                 let hdrs = net_recv_exact(self.sock, hdr_bytes);
-                if (!net_last_ok()) {
+                if !net_last_ok() {
                     self.connected = false;
                     return Err("failed to read HMSG headers");
                 }
                 let payload = net_recv_exact(self.sock, total_bytes - hdr_bytes);
-                if (!net_last_ok()) {
+                if !net_last_ok() {
                     self.connected = false;
                     return Err("failed to read HMSG payload");
                 }
                 let _crlf = net_recv_exact(self.sock, 2);
-                return Ok(NatsMsg { subject: subject, sid: sid, reply: reply, headers: hdrs, data: payload });
+                return Ok(NatsMsg {
+                        subject: subject,
+                        sid: sid,
+                        reply: reply,
+                        headers: hdrs,
+                        data: payload
+                });
             }
         }
         return Err("unreachable");
@@ -371,10 +388,10 @@ impl NatsClient {
         let sid = self.subscribe(inbox)?;
         _ = self.unsubscribe(sid, 1)?;
         _ = self.publish_reply(subject, inbox, payload)?;
-        for (i in 0..256) {
+        for i in 0..256 {
             let msg = self.next_msg()?;
-            if (msg.sid == sid) {
-                if (msg.headers.contains("503")) {
+            if msg.sid == sid {
+                if msg.headers.contains("503") {
                     return Err("no responders");
                 }
                 return Ok(msg);
@@ -404,23 +421,29 @@ impl NatsClient {
     }
 
     fn js_get_or_create_stream(&mut self, name: string, subject_pattern: string, max_age_ns: i64): Result<JsStreamInfo, string> {
-        match (self.js_stream_info(name)) {
-            case Ok(info) { return Ok(info); }
-            case Err(_) { return self.js_create_stream(name, subject_pattern, max_age_ns); }
+        match self.js_stream_info(name) {
+            case Ok(info) {
+                return Ok(info);
+            }
+            case Err(_) {
+                return self.js_create_stream(name, subject_pattern, max_age_ns);
+            }
         }
     }
 
     fn js_publish(&mut self, subject: string, payload: string): Result<JsPubAck, string> {
         let reply = self.request(subject, payload)?;
         let resp = json_try_parse<JsPubAckResp>(reply.data)?;
-        match (resp.error) {
-            case Some(err) { return Err(err.description); }
+        match resp.error {
+            case Some(err) {
+                return Err(err.description);
+            }
             case None {}
         }
         return Ok(JsPubAck {
-            stream: resp.stream,
-            seq: resp.seq,
-            duplicate: resp.duplicate
+                stream: resp.stream,
+                seq: resp.seq,
+                duplicate: resp.duplicate
         });
     }
 
@@ -428,8 +451,10 @@ impl NatsClient {
         let req_json = `{"stream_name":${json_quote_str(stream)},"config":{"durable_name":${json_quote_str(durable)},"ack_policy":"explicit","filter_subject":${json_quote_str(filter_subject)}}}`;
         let reply = self.request("$JS.API.CONSUMER.CREATE.${stream}.${durable}", req_json)?;
         let resp = json_try_parse<JsErrorResp>(reply.data)?;
-        match (resp.error) {
-            case Some(err) { return Err(err.description); }
+        match resp.error {
+            case Some(err) {
+                return Err(err.description);
+            }
             case None {}
         }
         return Ok(true);
@@ -446,14 +471,14 @@ impl NatsClient {
 
 impl NatsMsg {
     fn ack(&self, client: &mut NatsClient): Result<bool, string> {
-        if (self.reply.len == 0) {
+        if self.reply.len == 0 {
             return Err("message has no reply subject");
         }
         return client.publish(self.reply, "+ACK");
     }
 
     fn nak(&self, client: &mut NatsClient): Result<bool, string> {
-        if (self.reply.len == 0) {
+        if self.reply.len == 0 {
             return Err("message has no reply subject");
         }
         return client.publish(self.reply, "-NAK");

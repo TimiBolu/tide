@@ -74,7 +74,28 @@ let GLOBAL_LAMBDA_ID = 0;
 
 class Parser {
   private pos = 0;
+  private noStructLit = false;
   private liftedLambdas: FuncDecl[] = [];
+
+  private parseExprNoStructLit(): Expr {
+    const prev = this.noStructLit;
+    this.noStructLit = true;
+    try {
+      return this.parseExpr();
+    } finally {
+      this.noStructLit = prev;
+    }
+  }
+
+  private withStructLit<T>(fn: () => T): T {
+    const prev = this.noStructLit;
+    this.noStructLit = false;
+    try {
+      return fn();
+    } finally {
+      this.noStructLit = prev;
+    }
+  }
 
   constructor(private readonly tokens: Token[]) {}
 
@@ -776,9 +797,7 @@ class Parser {
 
   private parseIfStmt(): Stmt {
     const kw = this.expect("kw_if");
-    this.expect("lparen", "Expected '(' after 'if'");
-    const cond = this.parseExpr();
-    this.expect("rparen", "Expected ')' after if condition");
+    const cond = this.parseExprNoStructLit();
     const thenBranch = this.parseBlock();
 
     let elseBranch: Stmt[] | undefined;
@@ -795,9 +814,7 @@ class Parser {
 
   private parseWhileStmt(): Stmt {
     const kw = this.expect("kw_while");
-    this.expect("lparen", "Expected '(' after 'while'");
-    const cond = this.parseExpr();
-    this.expect("rparen", "Expected ')' after while condition");
+    const cond = this.parseExprNoStructLit();
     const body = this.parseBlock();
     return { kind: "while", cond, body, span: kw.span };
   }
@@ -834,17 +851,17 @@ class Parser {
 
   private parseForStmt(): Stmt {
     const kw = this.expect("kw_for");
-    this.expect("lparen", "Expected '(' after 'for'");
+    const hasParen = Boolean(this.match("lparen"));
 
-    // Range loop: `for (i in start..end)` or `for (i in start..=end)`
+    // Range loop: `for i in start..end` or `for (i in start..=end)`
     if (this.check("ident") && this.check("ident", 1) && this.peek(1).lexeme === "in") {
       const idxTok = this.advance();
       this.advance(); // consume 'in'
       const startExpr = this.parseExpr();
-      this.expect("dot_dot", "Expected '..' in range 'for (i in start..end)'");
+      this.expect("dot_dot", "Expected '..' in range 'for i in start..end'");
       const inclusive = Boolean(this.match("eq"));
-      const endExpr = this.parseExpr();
-      this.expect("rparen", "Expected ')' after range for header");
+      const endExpr = hasParen ? this.parseExpr() : this.parseExprNoStructLit();
+      if (hasParen) this.expect("rparen", "Expected ')' after range for header");
       const body = this.parseBlock();
       return {
         kind: "for",
@@ -879,7 +896,7 @@ class Parser {
       throw new ParseError(this.peek().span, "Expected 'var' or 'let' initializer in 'for' loop");
     }
 
-    // Look ahead for `for (let item of expr)` or `for (let i, item of expr)`
+    // Look ahead for `for let item of expr` or `for (let i, item of expr)`
     if (
       this.check("ident", 1) &&
       ((this.check("ident", 2) && this.peek(2).lexeme === "of") ||
@@ -899,8 +916,8 @@ class Parser {
         itemVar = first;
       }
       this.expect("ident", "Expected 'of' in range for loop");
-      const iterable = this.parseExpr();
-      this.expect("rparen", "Expected ')' after range for header");
+      const iterable = hasParen ? this.parseExpr() : this.parseExprNoStructLit();
+      if (hasParen) this.expect("rparen", "Expected ')' after range for header");
       const body = this.parseBlock();
       return { kind: "for_of", indexVar, itemVar, iterable, body, span: kw.span };
     }
@@ -916,7 +933,7 @@ class Parser {
       throw new ParseError(this.peek().span, "Expected assignment operator in 'for' step");
     }
     const stepTarget = this.exprToLValue(stepLhs);
-    const stepVal = this.parseExpr();
+    const stepVal = hasParen ? this.parseExpr() : this.parseExprNoStructLit();
     const step: Extract<Stmt, { kind: "assign" }> = {
       kind: "assign",
       op: stepOp,
@@ -925,16 +942,14 @@ class Parser {
       span: stepStart,
     };
 
-    this.expect("rparen", "Expected ')' after 'for' header");
+    if (hasParen) this.expect("rparen", "Expected ')' after 'for' header");
     const body = this.parseBlock();
     return { kind: "for", init, cond, step, body, span: kw.span };
   }
 
   private parseMatchStmt(): Stmt {
     const kw = this.expect("kw_match");
-    this.expect("lparen", "Expected '(' after 'match'");
-    const subject = this.parseExpr();
-    this.expect("rparen", "Expected ')' after match subject");
+    const subject = this.parseExprNoStructLit();
     this.expect("lbrace", "Expected '{' to open match arms");
 
     const arms: MatchArm[] = [];
@@ -970,7 +985,7 @@ class Parser {
         } while (this.match("pipe"));
         let guard: Expr | undefined;
         if (this.match("kw_if")) {
-          guard = this.parseExpr();
+          guard = this.parseExprNoStructLit();
         }
         const body = this.parseBlock();
         for (const p of patterns) {
@@ -1208,9 +1223,11 @@ class Parser {
         if (this.match("lparen")) {
           const args: Expr[] = [];
           if (!this.check("rparen")) {
-            do {
-              args.push(this.parseExpr());
-            } while (this.match("comma"));
+            this.withStructLit(() => {
+              do {
+                args.push(this.parseExpr());
+              } while (this.match("comma"));
+            });
           }
           this.expect("rparen", "Expected ')' after arguments");
           expr = {
@@ -1416,7 +1433,7 @@ class Parser {
     // Parenthesized expression
     if (tok.kind === "lparen") {
       this.advance();
-      const inner = this.parseExpr();
+      const inner = this.withStructLit(() => this.parseExpr());
       this.expect("rparen", "Expected ')'");
       return inner;
     }
@@ -1434,15 +1451,17 @@ class Parser {
       if (this.match("lparen")) {
         const args: Expr[] = [];
         if (!this.check("rparen")) {
-          do {
-            args.push(this.parseExpr());
-          } while (this.match("comma"));
+          this.withStructLit(() => {
+            do {
+              args.push(this.parseExpr());
+            } while (this.match("comma"));
+          });
         }
         this.expect("rparen", "Expected ')' after call arguments");
         return { kind: "call", func: tok.lexeme, typeArgs, args, span: tok.span };
       }
 
-      if (this.check("lbrace")) {
+      if (!this.noStructLit && this.check("lbrace")) {
         this.advance();
         const fields: { name: string; value: Expr }[] = [];
         while (!this.check("rbrace") && !this.check("eof")) {
@@ -1509,9 +1528,7 @@ class Parser {
 
   private parseMatchExpr(): Extract<Expr, { kind: "match_expr" }> {
     const kw = this.expect("kw_match");
-    this.expect("lparen", "Expected '(' after 'match'");
-    const subject = this.parseExpr();
-    this.expect("rparen", "Expected ')' after match subject");
+    const subject = this.parseExprNoStructLit();
     this.expect("lbrace", "Expected '{' to start match expression");
 
     const arms: MatchExprArm[] = [];
@@ -1550,7 +1567,7 @@ class Parser {
         } while (this.match("pipe"));
         let guard: Expr | undefined;
         if (this.match("kw_if")) {
-          guard = this.parseExpr();
+          guard = this.parseExprNoStructLit();
         }
         this.expect("fat_arrow", "Expected '=>' after match expression pattern");
         const value = this.parseExpr();

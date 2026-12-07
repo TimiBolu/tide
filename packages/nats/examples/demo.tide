@@ -3,13 +3,15 @@ import "std/os";
 
 fn run_demo(port: i32): Result<bool, string> {
     var client = nats_connect_with(NatsOptions {
-        host: "127.0.0.1",
-        port: port,
-        name: "tide-demo",
-        user: "zirro",
-        pass: "s3cr3t"
+            host: "127.0.0.1",
+            port: port,
+            name: "tide-demo",
+            user: "zirro",
+            pass: "s3cr3t"
     })?;
-    defer { client.close(); }
+    defer {
+        client.close();
+    }
 
     println("Connected to NATS ${client.info.server_id} v${client.info.version} (jetstream=${client.info.jetstream})");
     _ = client.ping()?;
@@ -44,7 +46,7 @@ fn run_demo(port: i32): Result<bool, string> {
 
 fn main(): void {
     let port = str_parse_i64(io_env("TIDE_NATS_TEST_PORT", "4222"), 4222) as i32;
-    match (run_demo(port)) {
+    match run_demo(port) {
         case Ok(_) {
             println("ALL NATS + JETSTREAM CHECKS PASSED");
         }

@@ -34,7 +34,7 @@ test "build CONNECT JSON with auth" {
 
 test "parse JetStream stream info and error responses" {
     let ok_raw = `{"config":{"name":"ZIRRO_CONNECT"},"state":{"messages":42,"bytes":8192,"first_seq":1,"last_seq":42}}`;
-    match (parse_js_stream_info(ok_raw)) {
+    match parse_js_stream_info(ok_raw) {
         case Ok(info) {
             assert(info.name == "ZIRRO_CONNECT", "stream name mismatch");
             assert(info.messages == 42, "messages count mismatch");
@@ -46,7 +46,7 @@ test "parse JetStream stream info and error responses" {
     }
 
     let err_raw = `{"error":{"code":404,"description":"stream not found"}}`;
-    match (parse_js_stream_info(err_raw)) {
+    match parse_js_stream_info(err_raw) {
         case Ok(_) {
             assert(false, "expected error for 404 stream");
         }
@@ -55,7 +55,7 @@ test "parse JetStream stream info and error responses" {
         }
     }
 
-    match (parse_js_stream_info("{not valid json")) {
+    match parse_js_stream_info("{not valid json") {
         case Ok(_) {
             assert(false, "expected error for invalid JSON");
         }

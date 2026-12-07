@@ -328,8 +328,8 @@ if (args[0] === "lsp") {
   );
   if (totalFailed > 0) process.exit(1);
 } else if (args[0] === "fmt") {
-  const fmtTarget = args[1];
   const writeInPlace = args.includes("--write") || args.includes("-w");
+  const fmtTarget = args.slice(1).find((a) => !a.startsWith("-"));
   if (!fmtTarget) usage(1);
   const raw = fs.readFileSync(fmtTarget, "utf8");
   try {
