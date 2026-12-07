@@ -1533,6 +1533,8 @@ function guessExprType(expr: Expr, ctx: EmitCtx): TideType | undefined {
       return { kind: "map", key: expr.keyType, value: expr.valType };
     case "json_parse":
       return expr.fallible && expr.resultType ? expr.resultType : expr.targetType;
+    case "coalesce":
+      return guessExprType(expr.right, ctx);
     case "call": {
       if (expr.func === "clamp") return guessExprType(expr.args[0]!, ctx);
       if (expr.func === "json_from") return { kind: "prim", name: "Json" };
@@ -2323,6 +2325,28 @@ function emitExpr(expr: Expr, ctx: EmitCtx, expected?: TideType): string {
       return `_tide_from_json(${emitValueType(expr.targetType)}, ${srcCode})`;
     }
     case "coalesce": {
+      const lt = guessExprType(expr.left, ctx);
+      if (lt?.kind === "named") {
+        const u = ctx.global.unions.get(lt.name);
+        const okVar =
+          u?.variants.find((v) => v.name === "Some" && v.payload) ??
+          u?.variants.find((v) => v.name === "Ok" && v.payload);
+        if (okVar?.payload) {
+          const fnName = `_tide_coalesce_${lt.name}`;
+          if (!ctx.global.emittedJsonDecoders.has(fnName)) {
+            ctx.global.emittedJsonDecoders.add(fnName);
+            const innerT = emitTideType(okVar.payload);
+            ctx.global.extraJsonHelpers.push(
+              `${fnName} :: proc(v: ${lt.name}, fallback: ${innerT}) -> ${innerT} {`,
+              `    if _ok, _is_ok := v.(${lt.name}_${okVar.name}); _is_ok { return _ok.value }`,
+              `    return fallback`,
+              `}`,
+              ""
+            );
+          }
+          return `${fnName}(${emitExpr(expr.left, ctx)}, ${emitExpr(expr.right, ctx, okVar.payload)})`;
+        }
+      }
       const rt = guessExprType(expr.right, ctx);
       const rStr = emitExpr(expr.right, ctx);
       const chain = extractJsonFieldChain(expr.left, ctx);

@@ -1344,6 +1344,12 @@ export function interpretProgram(
 
       case "coalesce": {
         const lv = evalExpr(expr.left, env) as any;
+        if (lv && typeof lv === "object" && lv.kind === "union") {
+          if (lv.variant === "Some" || lv.variant === "Ok") {
+            return lv.payload;
+          }
+          return evalExpr(expr.right, env);
+        }
         const rv = evalExpr(expr.right, env);
         const raw = (lv?.raw ?? "") as string;
         const trimmed = raw.trim();

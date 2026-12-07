@@ -2836,8 +2836,8 @@ function inferExpr(
 
     case "coalesce": {
       const leftInfo = inferExpr(expr.left, env, ctx);
-      const rightInfo = inferExpr(expr.right, env, ctx);
       if (leftInfo.type.kind === "prim" && leftInfo.type.name === "Json") {
+        const rightInfo = inferExpr(expr.right, env, ctx);
         if (
           rightInfo.type.kind === "prim" &&
           (rightInfo.type.name === "string" || rightInfo.type.name === "bool" || isIntType(rightInfo.type))
@@ -2850,9 +2850,29 @@ function inferExpr(
           expr.span
         );
       }
+      if (leftInfo.type.kind === "named") {
+        const u = ctx.unions.get(leftInfo.type.name);
+        if (u) {
+          const okVar =
+            u.variants.find((v) => v.name === "Some" && v.payload) ??
+            u.variants.find((v) => v.name === "Ok" && v.payload);
+          if (okVar && okVar.payload) {
+            const innerType = ctx.resolveType(okVar.payload);
+            const rightInfo = inferExpr(expr.right, env, ctx, innerType);
+            if (!typesEqual(rightInfo.type, innerType, ctx.resolveSize)) {
+              throw new VerificationError(
+                "TYPE",
+                `Operator '??' fallback type mismatch: expected '${formatType(innerType)}', got '${formatType(rightInfo.type)}'`,
+                expr.span
+              );
+            }
+            return { type: innerType, provenanceDepth: 0, isRef: false };
+          }
+        }
+      }
       throw new VerificationError(
         "TYPE",
-        `Operator '??' requires a 'Json' left-hand side, got '${formatType(leftInfo.type)}'`,
+        `Operator '??' requires a 'Json', 'Option<T>', or 'Result<T, E>' left-hand side, got '${formatType(leftInfo.type)}'`,
         expr.span
       );
     }

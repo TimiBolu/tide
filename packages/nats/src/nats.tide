@@ -165,8 +165,8 @@ fn parse_js_stream_info(raw: string): Result<JsStreamInfo, string> {
         case Some(err) { return Err(err.description); }
         case None {}
     }
-    let cfg = unwrap_or<JsStreamConfig>(resp.config, JsStreamConfig {});
-    let st = unwrap_or<JsStreamState>(resp.state, JsStreamState {});
+    let cfg = resp.config ?? JsStreamConfig {};
+    let st = resp.state ?? JsStreamState {};
     return Ok(JsStreamInfo {
         name: cfg.name,
         messages: st.messages,
