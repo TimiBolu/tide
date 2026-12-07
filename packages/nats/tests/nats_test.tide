@@ -1,42 +1,57 @@
 import "../src/nats";
 
 test "parse INFO greeting" {
-    let info: NatsServerInfo = _nats_parse_info("INFO {\"server_id\":\"NATS1\",\"version\":\"2.10.22\",\"max_payload\":1048576,\"jetstream\":true,\"headers\":true}");
+    let info = parse_server_info("INFO {\"server_id\":\"NATS1\",\"version\":\"2.10.22\",\"max_payload\":1048576,\"jetstream\":true,\"headers\":true}");
     assert(info.server_id == "NATS1", "server_id mismatch");
     assert(info.version == "2.10.22", "version mismatch");
     assert(info.max_payload == 1048576, "max_payload mismatch");
-    assert(info.jetstream == true, "jetstream should be true");
-    assert(info.headers == true, "headers should be true");
+    assert(info.jetstream, "jetstream should be true");
+    assert(info.headers, "headers should be true");
 }
 
 test "tokenize MSG and HMSG control lines" {
-    let line: string = "MSG zirro.connect.events 4 _INBOX.abc 12";
-    assert(_nats_tok_count(line) == 5, "expected 5 tokens");
-    assert(_nats_tok(line, 0) == "MSG", "tok 0");
-    assert(_nats_tok(line, 1) == "zirro.connect.events", "tok 1");
-    assert(_nats_tok(line, 2) == "4", "tok 2");
-    assert(_nats_tok(line, 3) == "_INBOX.abc", "tok 3");
-    assert(_nats_tok(line, 4) == "12", "tok 4");
+    let line = "MSG zirro.connect.events 4 _INBOX.abc 12";
+    assert(wire_tok_count(line) == 5, "expected 5 tokens");
+    assert(wire_tok(line, 0) == "MSG", "tok 0");
+    assert(wire_tok(line, 1) == "zirro.connect.events", "tok 1");
+    assert(wire_tok(line, 2) == "4", "tok 2");
+    assert(wire_tok(line, 3) == "_INBOX.abc", "tok 3");
+    assert(wire_tok(line, 4) == "12", "tok 4");
 }
 
 test "build CONNECT JSON with auth" {
-    let j: string = _nats_build_connect_json("zirro-connect-worker", "admin", "secret", "");
-    assert(str_contains(j, "\"lang\":\"tide\""), "lang");
-    assert(str_contains(j, "\"name\":\"zirro-connect-worker\""), "name");
-    assert(str_contains(j, "\"user\":\"admin\""), "user");
-    assert(str_contains(j, "\"pass\":\"secret\""), "pass");
+    let opts = NatsOptions {
+        name: "zirro-connect-worker",
+        user: "admin",
+        pass: "secret"
+    };
+    let j = build_connect_json(opts);
+    assert(j.contains("\"lang\":\"tide\""), "lang");
+    assert(j.contains("\"name\":\"zirro-connect-worker\""), "name");
+    assert(j.contains("\"user\":\"admin\""), "user");
+    assert(j.contains("\"pass\":\"secret\""), "pass");
 }
 
 test "parse JetStream stream info and error responses" {
-    let ok_raw: string = "{\"config\":{\"name\":\"ZIRRO_CONNECT\"},\"state\":{\"messages\":42,\"bytes\":8192,\"first_seq\":1,\"last_seq\":42}}";
-    let ok_info: JsStreamInfo = _js_parse_stream_info(ok_raw);
-    assert(ok_info.ok, "expected ok stream info");
-    assert(ok_info.name == "ZIRRO_CONNECT", "stream name mismatch");
-    assert(ok_info.messages == 42, "messages count mismatch");
-    assert(ok_info.last_seq == 42, "last_seq mismatch");
+    let ok_raw = "{\"config\":{\"name\":\"ZIRRO_CONNECT\"},\"state\":{\"messages\":42,\"bytes\":8192,\"first_seq\":1,\"last_seq\":42}}";
+    match (parse_js_stream_info(ok_raw)) {
+        case Ok(info) {
+            assert(info.name == "ZIRRO_CONNECT", "stream name mismatch");
+            assert(info.messages == 42, "messages count mismatch");
+            assert(info.last_seq == 42, "last_seq mismatch");
+        }
+        case Err(e) {
+            assert(false, "unexpected error: ${e}");
+        }
+    }
 
-    let err_raw: string = "{\"error\":{\"code\":404,\"description\":\"stream not found\"}}";
-    let err_info: JsStreamInfo = _js_parse_stream_info(err_raw);
-    assert(!err_info.ok, "expected error stream info");
-    assert(err_info.err == "stream not found", "error description mismatch");
+    let err_raw = "{\"error\":{\"code\":404,\"description\":\"stream not found\"}}";
+    match (parse_js_stream_info(err_raw)) {
+        case Ok(_) {
+            assert(false, "expected error for 404 stream");
+        }
+        case Err(e) {
+            assert(e == "stream not found", "error description mismatch");
+        }
+    }
 }
