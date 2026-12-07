@@ -155,9 +155,9 @@ const TAB_DATA: Record<
   },
   isolates: {
     title: "02. Isolate Concurrency",
-    lead: "First-class isolates and parallel for loops compile to native OS threads and Tina thread-per-core shards.",
+    lead: "First-class isolates lower to the bundled Tina thread-per-core shard runtime, while parallel for loops compile to native OS threads.",
     detail:
-      "Isolates own private state and communicate only via typed Handle<T> mailboxes carrying pure values (INV-1). No async/await function coloring, and INV-3 verifies data-race freedom statically.",
+      "Isolates own private state and communicate only via typed Handle<T> mailboxes carrying pure values (INV-1), backed by Tina's Grand Arena, generational handles, and Timer Wheel. No async/await function coloring, and INV-3 verifies data-race freedom statically.",
     diagram: ASCII_ISOLATES,
     code: `isolate Worker {
     processed: i64 = 0;

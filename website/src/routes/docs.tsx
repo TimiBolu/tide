@@ -120,8 +120,39 @@ fn classify(code: i32): string {
 
       <hr className="tide-wave" />
 
+      <section id="isolates" className="flex flex-col gap-y-4">
+        <div className="tide-section-head">
+          <span className="tide-idx">04</span>
+          <span>// Isolates & Concurrency (Tina Runtime)</span>
+        </div>
+        <p>
+          Tide provides two zero-GC concurrency models: <code className="tide-code">parallel for</code> /{" "}
+          <code className="tide-code">parallel &#123; ... &#125;</code> for data-parallel work on OS threads, and
+          first-class <code className="tide-code">isolate</code> actors lowered to the bundled{" "}
+          <strong style={{ color: "var(--text-contrast)" }}>Tina</strong> thread-per-core runtime (Grand Arena,
+          generational <code className="tide-code">Handle&lt;T&gt;</code> mailboxes, and Timer Wheel).
+        </p>
+        <pre className="tide-pre">{`union CounterMsg {
+    Add: i32;
+    Done;
+}
+
+isolate Counter {
+    total: i32 = 0;
+
+    on (msg: CounterMsg) {
+        match (msg) {
+            case Add(n) { self.total += n; }
+            case Done { println("total=\${self.total}"); stop_isolates(); }
+        }
+    }
+}`}</pre>
+      </section>
+
+      <hr className="tide-wave" />
+
       <section id="invariants" className="flex flex-col gap-y-4">
-        <div className="tide-section-head"><span className="tide-idx">04</span><span>// Static Safety Invariants (INV-1 to INV-5)</span></div>
+        <div className="tide-section-head"><span className="tide-idx">05</span><span>// Static Safety Invariants (INV-1 to INV-5)</span></div>
         <ul className="tide-list">
           <li><strong>INV-1</strong>: Structs, unions, constants, and return types contain value types only.</li>
           <li><strong>INV-2</strong>: <code className="tide-code">let</code> and <code className="tide-code">&amp;T</code> are immutable; mutation requires <code className="tide-code">var</code> or <code className="tide-code">&amp;mut T</code>.</li>
@@ -134,7 +165,7 @@ fn classify(code: i32): string {
       <hr className="tide-wave" />
 
       <section id="packages" className="flex flex-col gap-y-4">
-        <div className="tide-section-head"><span className="tide-idx">05</span><span>// Capability-Sandboxed Packages</span></div>
+        <div className="tide-section-head"><span className="tide-idx">06</span><span>// Capability-Sandboxed Packages</span></div>
         <p>
           Dependencies in <code className="tide-code">tide.json</code> are pure by default and pinned by commit SHA and
           SHA-256 directory hash in <code className="tide-code">tide.lock</code>. Monorepo subdirectories are supported
@@ -161,7 +192,7 @@ fn classify(code: i32): string {
       <hr className="tide-wave" />
 
       <section id="docker" className="flex flex-col gap-y-4">
-        <div className="tide-section-head"><span className="tide-idx">06</span><span>// Docker Multi-Stage Builds</span></div>
+        <div className="tide-section-head"><span className="tide-idx">07</span><span>// Docker Multi-Stage Builds</span></div>
         <p>
           Build Tide services on any CI or cloud platform using the official multi-arch image{" "}
           <code className="tide-code">ghcr.io/timibolu/tide:latest</code>:
@@ -183,7 +214,7 @@ ENTRYPOINT ["/app/app"]`}</pre>
       <hr className="tide-wave" />
 
       <section id="editor" className="flex flex-col gap-y-4">
-        <div className="tide-section-head"><span className="tide-idx">07</span><span>// Editor Support (tide-lsp)</span></div>
+        <div className="tide-section-head"><span className="tide-idx">08</span><span>// Editor Support (tide-lsp)</span></div>
         <p>
           Tide ships a native JSON-RPC 2.0 language server (<code className="tide-code">tide-lsp</code>) with live
           diagnostics, inferred-type hover, dot-completion (including embedded structs, <code className="tide-code">List&lt;T&gt;</code>,{" "}

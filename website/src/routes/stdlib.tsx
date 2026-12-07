@@ -153,6 +153,23 @@ fn load(id: string): Result<i32, string> {
     return Ok(42);
 }`,
   },
+  {
+    name: "std/tina",
+    capability: "pure",
+    summary: "Low-level bindings to the bundled Tina thread-per-core runtime that powers Tide's isolate actors, Grand Arena, and Timer Wheel.",
+    exports: [
+      "spawn(IsolateType): Handle<IsolateType>",
+      "send(handle, msg): i32",
+      "after(delay_ms, timer_id): void",
+      "self_handle(): i64",
+      "run_isolates(shards, RootIsolate): void",
+      "stop_isolates(): void",
+    ],
+    example: `// High-level Tide isolates lower directly to Tina shards
+let h = spawn(Worker);
+_ = send(h, Job { id: 1 });
+after(1000, 1);`,
+  },
 ];
 
 function StdlibPage() {
