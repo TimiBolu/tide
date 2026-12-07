@@ -1,7 +1,7 @@
 {
   "name": "tide",
   "version": "0.1.0",
-  "description": "Tide — Minimalist, compile-time memory-safe systems language targeting Odin",
+  "description": "Zero-GC, compile-time memory-safe systems language targeting Odin.",
   "type": "module",
   "scripts": {
     "tide": "bun run src/cli.ts",
