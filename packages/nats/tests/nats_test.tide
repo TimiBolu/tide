@@ -1,7 +1,7 @@
 import "../src/nats";
 
 test "parse INFO greeting" {
-    let info = parse_server_info("INFO {\"server_id\":\"NATS1\",\"version\":\"2.10.22\",\"max_payload\":1048576,\"jetstream\":true,\"headers\":true}");
+    let info = parse_server_info(`INFO {"server_id":"NATS1","version":"2.10.22","max_payload":1048576,"jetstream":true,"headers":true}`);
     assert(info.server_id == "NATS1", "server_id mismatch");
     assert(info.version == "2.10.22", "version mismatch");
     assert(info.max_payload == 1048576, "max_payload mismatch");
@@ -26,14 +26,14 @@ test "build CONNECT JSON with auth" {
         pass: "secret"
     };
     let j = build_connect_json(opts);
-    assert(j.contains("\"lang\":\"tide\""), "lang");
-    assert(j.contains("\"name\":\"zirro-connect-worker\""), "name");
-    assert(j.contains("\"user\":\"admin\""), "user");
-    assert(j.contains("\"pass\":\"secret\""), "pass");
+    assert(j.contains(`"lang":"tide"`), "lang");
+    assert(j.contains(`"name":"zirro-connect-worker"`), "name");
+    assert(j.contains(`"user":"admin"`), "user");
+    assert(j.contains(`"pass":"secret"`), "pass");
 }
 
 test "parse JetStream stream info and error responses" {
-    let ok_raw = "{\"config\":{\"name\":\"ZIRRO_CONNECT\"},\"state\":{\"messages\":42,\"bytes\":8192,\"first_seq\":1,\"last_seq\":42}}";
+    let ok_raw = `{"config":{"name":"ZIRRO_CONNECT"},"state":{"messages":42,"bytes":8192,"first_seq":1,"last_seq":42}}`;
     match (parse_js_stream_info(ok_raw)) {
         case Ok(info) {
             assert(info.name == "ZIRRO_CONNECT", "stream name mismatch");
@@ -45,7 +45,7 @@ test "parse JetStream stream info and error responses" {
         }
     }
 
-    let err_raw = "{\"error\":{\"code\":404,\"description\":\"stream not found\"}}";
+    let err_raw = `{"error":{"code":404,"description":"stream not found"}}`;
     match (parse_js_stream_info(err_raw)) {
         case Ok(_) {
             assert(false, "expected error for 404 stream");

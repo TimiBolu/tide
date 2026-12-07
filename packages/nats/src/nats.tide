@@ -67,13 +67,7 @@ fn parse_server_info(line: string): NatsServerInfo {
         case true => str_slice(line, 5, line.len),
         default => ""
     };
-    return NatsServerInfo {
-        server_id: json_get_str(payload, "server_id", ""),
-        version: json_get_str(payload, "version", ""),
-        max_payload: json_get_i64(payload, "max_payload", 1048576),
-        jetstream: json_get_bool(payload, "jetstream", false),
-        headers: json_get_bool(payload, "headers", false)
-    };
+    return json_parse<NatsServerInfo>(payload);
 }
 
 fn wire_tok(s: string, want_idx: i32): string {
@@ -117,20 +111,19 @@ fn wire_tok_count(s: string): i32 {
 }
 
 fn build_connect_json(opts: NatsOptions): string {
-    var body = "{\"verbose\":false,\"pedantic\":false,\"lang\":\"tide\",\"version\":\"0.1.0\",\"protocol\":1,\"headers\":true,\"no_responders\":true";
-    if (opts.name.len > 0) {
-        body = "${body},\"name\":${json_quote_str(opts.name)}";
-    }
-    if (opts.user.len > 0) {
-        body = "${body},\"user\":${json_quote_str(opts.user)}";
-    }
-    if (opts.pass.len > 0) {
-        body = "${body},\"pass\":${json_quote_str(opts.pass)}";
-    }
-    if (opts.token.len > 0) {
-        body = "${body},\"auth_token\":${json_quote_str(opts.token)}";
-    }
-    return "${body}}";
+    return json {
+        verbose: false,
+        pedantic: false,
+        lang: "tide",
+        version: "0.1.0",
+        protocol: 1,
+        headers: true,
+        no_responders: true,
+        name: opts.name,
+        user: opts.user,
+        pass: opts.pass,
+        auth_token: opts.token
+    };
 }
 
 fn parse_js_stream_info(raw: string): Result<JsStreamInfo, string> {
@@ -364,7 +357,14 @@ impl NatsClient {
     }
 
     fn js_create_stream(&mut self, name: string, subject_pattern: string, max_age_ns: i64): Result<JsStreamInfo, string> {
-        let req_json = "{\"name\":${json_quote_str(name)},\"subjects\":[${json_quote_str(subject_pattern)}],\"retention\":\"limits\",\"storage\":\"file\",\"max_age\":${max_age_ns}}";
+        let subjects: [1]string = [subject_pattern];
+        let req_json = json {
+            name: name,
+            subjects: subjects,
+            retention: "limits",
+            storage: "file",
+            max_age: max_age_ns
+        };
         let reply = self.request("$JS.API.STREAM.CREATE.${name}", req_json)?;
         return parse_js_stream_info(reply.data);
     }
@@ -382,15 +382,11 @@ impl NatsClient {
             let err_obj = json_get_raw(reply.data, "error");
             return Err(json_get_str(err_obj, "description", "jetstream publish error"));
         }
-        return Ok(JsPubAck {
-            stream: json_get_str(reply.data, "stream", ""),
-            seq: json_get_i64(reply.data, "seq", 0),
-            duplicate: json_get_bool(reply.data, "duplicate", false)
-        });
+        return Ok(json_parse<JsPubAck>(reply.data));
     }
 
     fn js_create_pull_consumer(&mut self, stream: string, durable: string, filter_subject: string): Result<bool, string> {
-        let req_json = "{\"stream_name\":${json_quote_str(stream)},\"config\":{\"durable_name\":${json_quote_str(durable)},\"ack_policy\":\"explicit\",\"filter_subject\":${json_quote_str(filter_subject)}}}";
+        let req_json = `{"stream_name":${json_quote_str(stream)},"config":{"durable_name":${json_quote_str(durable)},"ack_policy":"explicit","filter_subject":${json_quote_str(filter_subject)}}}`;
         let reply = self.request("$JS.API.CONSUMER.CREATE.${stream}.${durable}", req_json)?;
         if (json_has_key(reply.data, "error")) {
             let err_obj = json_get_raw(reply.data, "error");
@@ -400,7 +396,10 @@ impl NatsClient {
     }
 
     fn js_fetch_one(&mut self, stream: string, durable: string, expires_ns: i64): Result<NatsMsg, string> {
-        let req_json = "{\"batch\":1,\"expires\":${expires_ns}}";
+        let req_json = json {
+            batch: 1,
+            expires: expires_ns
+        };
         return self.request("$JS.API.CONSUMER.MSG.NEXT.${stream}.${durable}", req_json);
     }
 }

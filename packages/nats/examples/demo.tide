@@ -16,10 +16,11 @@ fn run_demo(port: i32): Result<bool, string> {
 
     // 1. Core NATS Pub/Sub
     let sid = client.subscribe("orders.created")?;
-    _ = client.publish("orders.created", "{\"id\":\"ord_1\"}")?;
+    let order_json = json { id: "ord_1" };
+    _ = client.publish("orders.created", order_json)?;
     let msg = client.next_msg()?;
     assert(msg.subject == "orders.created", "subject mismatch");
-    assert(msg.data == "{\"id\":\"ord_1\"}", "payload mismatch");
+    assert(msg.data == order_json, "payload mismatch");
     println("Core pub/sub OK: [${msg.subject}] ${msg.data}");
     _ = client.unsubscribe(sid, 0)?;
 
@@ -27,13 +28,14 @@ fn run_demo(port: i32): Result<bool, string> {
     let stream = client.js_get_or_create_stream("ZIRRO_CONNECT", "zirro.connect.>", 86400000000000)?;
     println("JetStream stream ready: ${stream.name}");
 
-    let ack = client.js_publish("zirro.connect.health", "{\"status\":\"healthy\"}")?;
+    let health_json = json { status: "healthy" };
+    let ack = client.js_publish("zirro.connect.health", health_json)?;
     assert(ack.stream == "ZIRRO_CONNECT" && ack.seq == 1, "puback mismatch");
     println("JetStream publish OK: stream=${ack.stream} seq=${ack.seq}");
 
     _ = client.js_create_pull_consumer("ZIRRO_CONNECT", "worker-1", "zirro.connect.>")?;
     let pulled = client.js_fetch_one("ZIRRO_CONNECT", "worker-1", 2000000000)?;
-    assert(pulled.data == "{\"status\":\"healthy\"}", "pulled payload mismatch");
+    assert(pulled.data == health_json, "pulled payload mismatch");
     _ = pulled.ack(&mut client)?;
     println("JetStream pull + ACK OK: [${pulled.subject}] ${pulled.data}");
 
