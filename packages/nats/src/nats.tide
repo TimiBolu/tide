@@ -1,0 +1,589 @@
+// Tide NATS Core & JetStream Client (100% pure Tide over std/net + std/json_dyn)
+//
+// Wire protocol: INFO / CONNECT / PING / PONG / PUB / SUB / UNSUB / MSG / HMSG / +OK / -ERR
+// JetStream:     $JS.API.STREAM.INFO / CREATE, PubAck publish, Pull Consumer +ACK/-NAK
+
+import "std/net";
+import "std/io";
+import "std/strings";
+import "std/crypto";
+import "std/json_dyn";
+
+struct NatsServerInfo {
+    server_id: string;
+    version: string;
+    max_payload: i64;
+    jetstream: bool;
+    headers: bool;
+}
+
+struct NatsClient {
+    sock: i32;
+    connected: bool;
+    next_sid: i32;
+    info: NatsServerInfo;
+    last_err: string;
+}
+
+struct NatsMsg {
+    ok: bool;
+    subject: string;
+    sid: i32;
+    reply: string;
+    headers: string;
+    data: string;
+    err: string;
+}
+
+struct JsStreamInfo {
+    ok: bool;
+    name: string;
+    messages: i64;
+    bytes: i64;
+    first_seq: i64;
+    last_seq: i64;
+    raw_json: string;
+    err: string;
+}
+
+struct JsPubAck {
+    ok: bool;
+    stream: string;
+    seq: i64;
+    duplicate: bool;
+    err: string;
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+function _nats_empty_msg(err: string): NatsMsg {
+    return NatsMsg {
+        ok: false,
+        subject: "",
+        sid: 0,
+        reply: "",
+        headers: "",
+        data: "",
+        err: err
+    };
+}
+
+const NATS_CRLF: string = "\r\n";
+
+function _nats_send_line(c: &mut NatsClient, line: string): bool {
+    if (!c.connected || c.sock < 0) {
+        c.last_err = "not connected";
+        return false;
+    }
+    let frame: string = `${line}${NATS_CRLF}`;
+    let n: i32 = net_send_all(c.sock, frame);
+    if (n < 0 || !net_last_ok()) {
+        c.connected = false;
+        c.last_err = "socket write failed";
+        return false;
+    }
+    return true;
+}
+
+function _nats_parse_info(line: string): NatsServerInfo {
+    // Expected: INFO {...}
+    var payload: string = "";
+    if (line.len > 5) {
+        payload = str_slice(line, 5, line.len);
+    }
+    return NatsServerInfo {
+        server_id: json_get_str(payload, "server_id", ""),
+        version: json_get_str(payload, "version", ""),
+        max_payload: json_get_i64(payload, "max_payload", 1048576),
+        jetstream: json_get_bool(payload, "jetstream", false),
+        headers: json_get_bool(payload, "headers", false)
+    };
+}
+
+// Extract the n-th whitespace-delimited token (0-indexed) from `s`.
+function _nats_tok(s: string, want_idx: i32): string {
+    var i: i32 = 0;
+    var tok_idx: i32 = 0;
+    while (i < s.len) {
+        while (i < s.len && (s[i] == 32 || s[i] == 9)) {
+            i += 1;
+        }
+        if (i >= s.len) {
+            return "";
+        }
+        let start: i32 = i;
+        while (i < s.len && s[i] != 32 && s[i] != 9) {
+            i += 1;
+        }
+        if (tok_idx == want_idx) {
+            return str_slice(s, start, i);
+        }
+        tok_idx += 1;
+    }
+    return "";
+}
+
+function _nats_tok_count(s: string): i32 {
+    var i: i32 = 0;
+    var count: i32 = 0;
+    while (i < s.len) {
+        while (i < s.len && (s[i] == 32 || s[i] == 9)) {
+            i += 1;
+        }
+        if (i >= s.len) {
+            return count;
+        }
+        while (i < s.len && s[i] != 32 && s[i] != 9) {
+            i += 1;
+        }
+        count += 1;
+    }
+    return count;
+}
+
+function _nats_build_connect_json(name: string, user: string, pass: string, token: string): string {
+    var body: string = "{\"verbose\":false,\"pedantic\":false,\"lang\":\"tide\",\"version\":\"0.1.0\",\"protocol\":1,\"headers\":true,\"no_responders\":true";
+    if (name.len > 0) {
+        body = `${body},"name":${json_quote_str(name)}`;
+    }
+    if (user.len > 0) {
+        body = `${body},"user":${json_quote_str(user)}`;
+    }
+    if (pass.len > 0) {
+        body = `${body},"pass":${json_quote_str(pass)}`;
+    }
+    if (token.len > 0) {
+        body = `${body},"auth_token":${json_quote_str(token)}`;
+    }
+    return `${body}}`;
+}
+
+// ---------------------------------------------------------------------------
+// Connection lifecycle
+// ---------------------------------------------------------------------------
+
+function nats_connect_opts(
+    host: string,
+    port: i32,
+    name: string,
+    user: string,
+    pass: string,
+    token: string,
+    timeout_ms: i32
+): NatsClient {
+    var client: NatsClient = NatsClient {
+        sock: -1,
+        connected: false,
+        next_sid: 1,
+        info: NatsServerInfo {
+            server_id: "",
+            version: "",
+            max_payload: 1048576,
+            jetstream: false,
+            headers: false
+        },
+        last_err: ""
+    };
+
+    let sock: i32 = net_connect(host, port);
+    if (sock < 0) {
+        client.last_err = `failed to connect to ${host}:${port}`;
+        return client;
+    }
+    if (timeout_ms > 0) {
+        let _ok: bool = net_set_timeout(sock, timeout_ms);
+    }
+
+    client.sock = sock;
+    client.connected = true;
+
+    // 1. Read server INFO greeting
+    let greeting: string = net_recv_line(sock);
+    if (!net_last_ok() || !str_has_prefix(greeting, "INFO ")) {
+        net_close(sock);
+        client.sock = -1;
+        client.connected = false;
+        client.last_err = `expected INFO greeting, got: ${greeting}`;
+        return client;
+    }
+    client.info = _nats_parse_info(greeting);
+
+    // 2. Send CONNECT + PING to verify auth and liveness
+    let connect_json: string = _nats_build_connect_json(name, user, pass, token);
+    if (!_nats_send_line(&mut client, `CONNECT ${connect_json}`)) {
+        net_close(sock);
+        client.sock = -1;
+        return client;
+    }
+    if (!nats_ping(&mut client)) {
+        net_close(sock);
+        client.sock = -1;
+        client.connected = false;
+        return client;
+    }
+    return client;
+}
+
+function nats_connect(host: string, port: i32): NatsClient {
+    return nats_connect_opts(host, port, "tide-client", "", "", "", 5000);
+}
+
+function nats_connect_auth(host: string, port: i32, name: string, user: string, pass: string): NatsClient {
+    return nats_connect_opts(host, port, name, user, pass, "", 5000);
+}
+
+function nats_close(c: &mut NatsClient): void {
+    if (c.sock >= 0) {
+        net_close(c.sock);
+        c.sock = -1;
+    }
+    c.connected = false;
+}
+
+// ---------------------------------------------------------------------------
+// Core NATS operations
+// ---------------------------------------------------------------------------
+
+function nats_ping(c: &mut NatsClient): bool {
+    if (!_nats_send_line(c, "PING")) {
+        return false;
+    }
+    var guard: i32 = 0;
+    while (guard < 64) {
+        guard += 1;
+        let line: string = net_recv_line(c.sock);
+        if (!net_last_ok()) {
+            c.connected = false;
+            c.last_err = "connection closed waiting for PONG";
+            return false;
+        }
+        if (line == "PONG") {
+            return true;
+        }
+        if (line == "PING") {
+            let _p: bool = _nats_send_line(c, "PONG");
+        } else if (str_has_prefix(line, "-ERR")) {
+            c.last_err = line;
+            return false;
+        }
+    }
+    c.last_err = "timeout waiting for PONG";
+    return false;
+}
+
+function nats_publish(c: &mut NatsClient, subject: string, payload: string): bool {
+    if (!c.connected || c.sock < 0) {
+        c.last_err = "not connected";
+        return false;
+    }
+    let frame: string = `PUB ${subject} ${payload.len}${NATS_CRLF}${payload}${NATS_CRLF}`;
+    let n: i32 = net_send_all(c.sock, frame);
+    if (n < 0 || !net_last_ok()) {
+        c.connected = false;
+        c.last_err = "publish write failed";
+        return false;
+    }
+    return true;
+}
+
+function nats_publish_reply(c: &mut NatsClient, subject: string, reply: string, payload: string): bool {
+    if (!c.connected || c.sock < 0) {
+        c.last_err = "not connected";
+        return false;
+    }
+    let frame: string = `PUB ${subject} ${reply} ${payload.len}${NATS_CRLF}${payload}${NATS_CRLF}`;
+    let n: i32 = net_send_all(c.sock, frame);
+    if (n < 0 || !net_last_ok()) {
+        c.connected = false;
+        c.last_err = "publish_reply write failed";
+        return false;
+    }
+    return true;
+}
+
+function nats_subscribe(c: &mut NatsClient, subject: string): i32 {
+    let sid: i32 = c.next_sid;
+    c.next_sid += 1;
+    if (!_nats_send_line(c, `SUB ${subject} ${sid}`)) {
+        return -1;
+    }
+    return sid;
+}
+
+function nats_subscribe_queue(c: &mut NatsClient, subject: string, queue: string): i32 {
+    let sid: i32 = c.next_sid;
+    c.next_sid += 1;
+    if (!_nats_send_line(c, `SUB ${subject} ${queue} ${sid}`)) {
+        return -1;
+    }
+    return sid;
+}
+
+function nats_unsubscribe(c: &mut NatsClient, sid: i32, max_msgs: i32): bool {
+    if (max_msgs > 0) {
+        return _nats_send_line(c, `UNSUB ${sid} ${max_msgs}`);
+    }
+    return _nats_send_line(c, `UNSUB ${sid}`);
+}
+
+function nats_next_msg(c: &mut NatsClient): NatsMsg {
+    if (!c.connected || c.sock < 0) {
+        return _nats_empty_msg("not connected");
+    }
+    while (true) {
+        let line: string = net_recv_line(c.sock);
+        if (!net_last_ok()) {
+            c.connected = false;
+            c.last_err = "socket closed";
+            return _nats_empty_msg("socket closed");
+        }
+        if (line == "PING") {
+            let _p: bool = _nats_send_line(c, "PONG");
+            continue;
+        }
+        if (line == "PONG" || line == "+OK" || line.len == 0 || str_has_prefix(line, "INFO ")) {
+            continue;
+        }
+        if (str_has_prefix(line, "-ERR")) {
+            c.last_err = line;
+            return _nats_empty_msg(line);
+        }
+        if (str_has_prefix(line, "MSG ")) {
+            // MSG <subject> <sid> [reply-to] <#bytes>
+            let ntok: i32 = _nats_tok_count(line);
+            let subject: string = _nats_tok(line, 1);
+            let sid: i32 = str_parse_i64(_nats_tok(line, 2), 0) as i32;
+            var reply: string = "";
+            var nbytes: i32 = 0;
+            if (ntok >= 5) {
+                reply = _nats_tok(line, 3);
+                nbytes = str_parse_i64(_nats_tok(line, 4), 0) as i32;
+            } else {
+                nbytes = str_parse_i64(_nats_tok(line, 3), 0) as i32;
+            }
+            let payload: string = net_recv_exact(c.sock, nbytes);
+            if (!net_last_ok()) {
+                c.connected = false;
+                return _nats_empty_msg("failed to read MSG payload");
+            }
+            let _crlf: string = net_recv_exact(c.sock, 2);
+            return NatsMsg {
+                ok: true,
+                subject: subject,
+                sid: sid,
+                reply: reply,
+                headers: "",
+                data: payload,
+                err: ""
+            };
+        }
+        if (str_has_prefix(line, "HMSG ")) {
+            // HMSG <subject> <sid> [reply-to] <#hdr_bytes> <#total_bytes>
+            let ntok: i32 = _nats_tok_count(line);
+            let subject: string = _nats_tok(line, 1);
+            let sid: i32 = str_parse_i64(_nats_tok(line, 2), 0) as i32;
+            var reply: string = "";
+            var hdr_bytes: i32 = 0;
+            var total_bytes: i32 = 0;
+            if (ntok >= 6) {
+                reply = _nats_tok(line, 3);
+                hdr_bytes = str_parse_i64(_nats_tok(line, 4), 0) as i32;
+                total_bytes = str_parse_i64(_nats_tok(line, 5), 0) as i32;
+            } else {
+                hdr_bytes = str_parse_i64(_nats_tok(line, 3), 0) as i32;
+                total_bytes = str_parse_i64(_nats_tok(line, 4), 0) as i32;
+            }
+            let hdrs: string = net_recv_exact(c.sock, hdr_bytes);
+            if (!net_last_ok()) {
+                c.connected = false;
+                return _nats_empty_msg("failed to read HMSG headers");
+            }
+            let body_bytes: i32 = total_bytes - hdr_bytes;
+            let payload: string = net_recv_exact(c.sock, body_bytes);
+            if (!net_last_ok()) {
+                c.connected = false;
+                return _nats_empty_msg("failed to read HMSG payload");
+            }
+            let _crlf: string = net_recv_exact(c.sock, 2);
+            return NatsMsg {
+                ok: true,
+                subject: subject,
+                sid: sid,
+                reply: reply,
+                headers: hdrs,
+                data: payload,
+                err: ""
+            };
+        }
+    }
+    return _nats_empty_msg("unreachable");
+}
+
+function nats_request(c: &mut NatsClient, subject: string, payload: string): NatsMsg {
+    let inbox: string = `_INBOX.tide.${crypto_rand_hex(8)}`;
+    let sid: i32 = nats_subscribe(c, inbox);
+    if (sid < 0) {
+        return _nats_empty_msg(c.last_err);
+    }
+    let _u: bool = nats_unsubscribe(c, sid, 1);
+    if (!nats_publish_reply(c, subject, inbox, payload)) {
+        return _nats_empty_msg(c.last_err);
+    }
+    var guard: i32 = 0;
+    while (guard < 256) {
+        guard += 1;
+        let msg: NatsMsg = nats_next_msg(c);
+        if (!msg.ok) {
+            return msg;
+        }
+        if (msg.sid == sid) {
+            if (str_contains(msg.headers, "503")) {
+                return _nats_empty_msg("no responders");
+            }
+            return msg;
+        }
+    }
+    return _nats_empty_msg("request reply not received");
+}
+
+// ---------------------------------------------------------------------------
+// JetStream API (JSON request/reply over NATS subjects)
+// ---------------------------------------------------------------------------
+
+function _js_parse_stream_info(raw: string): JsStreamInfo {
+    if (json_has_key(raw, "error")) {
+        let err_obj: string = json_get_raw(raw, "error");
+        let desc: string = json_get_str(err_obj, "description", "jetstream error");
+        return JsStreamInfo {
+            ok: false,
+            name: "",
+            messages: 0,
+            bytes: 0,
+            first_seq: 0,
+            last_seq: 0,
+            raw_json: raw,
+            err: desc
+        };
+    }
+    let cfg: string = json_get_raw(raw, "config");
+    let state: string = json_get_raw(raw, "state");
+    return JsStreamInfo {
+        ok: true,
+        name: json_get_str(cfg, "name", ""),
+        messages: json_get_i64(state, "messages", 0),
+        bytes: json_get_i64(state, "bytes", 0),
+        first_seq: json_get_i64(state, "first_seq", 0),
+        last_seq: json_get_i64(state, "last_seq", 0),
+        raw_json: raw,
+        err: ""
+    };
+}
+
+function js_stream_info(c: &mut NatsClient, stream: string): JsStreamInfo {
+    let reply: NatsMsg = nats_request(c, `$JS.API.STREAM.INFO.${stream}`, "");
+    if (!reply.ok) {
+        return JsStreamInfo {
+            ok: false,
+            name: "",
+            messages: 0,
+            bytes: 0,
+            first_seq: 0,
+            last_seq: 0,
+            raw_json: "",
+            err: reply.err
+        };
+    }
+    return _js_parse_stream_info(reply.data);
+}
+
+function js_create_stream(c: &mut NatsClient, name: string, subject_pattern: string, max_age_ns: i64): JsStreamInfo {
+    let req_json: string = `{"name":${json_quote_str(name)},"subjects":[${json_quote_str(subject_pattern)}],"retention":"limits","storage":"file","max_age":${max_age_ns}}`;
+    let reply: NatsMsg = nats_request(c, `$JS.API.STREAM.CREATE.${name}`, req_json);
+    if (!reply.ok) {
+        return JsStreamInfo {
+            ok: false,
+            name: "",
+            messages: 0,
+            bytes: 0,
+            first_seq: 0,
+            last_seq: 0,
+            raw_json: "",
+            err: reply.err
+        };
+    }
+    return _js_parse_stream_info(reply.data);
+}
+
+function js_get_or_create_stream(c: &mut NatsClient, name: string, subject_pattern: string, max_age_ns: i64): JsStreamInfo {
+    let existing: JsStreamInfo = js_stream_info(c, name);
+    if (existing.ok) {
+        return existing;
+    }
+    return js_create_stream(c, name, subject_pattern, max_age_ns);
+}
+
+function js_publish(c: &mut NatsClient, subject: string, payload: string): JsPubAck {
+    let reply: NatsMsg = nats_request(c, subject, payload);
+    if (!reply.ok) {
+        return JsPubAck {
+            ok: false,
+            stream: "",
+            seq: 0,
+            duplicate: false,
+            err: reply.err
+        };
+    }
+    if (json_has_key(reply.data, "error")) {
+        let err_obj: string = json_get_raw(reply.data, "error");
+        return JsPubAck {
+            ok: false,
+            stream: "",
+            seq: 0,
+            duplicate: false,
+            err: json_get_str(err_obj, "description", "jetstream publish error")
+        };
+    }
+    return JsPubAck {
+        ok: true,
+        stream: json_get_str(reply.data, "stream", ""),
+        seq: json_get_i64(reply.data, "seq", 0),
+        duplicate: json_get_bool(reply.data, "duplicate", false),
+        err: ""
+    };
+}
+
+function js_create_pull_consumer(c: &mut NatsClient, stream: string, durable: string, filter_subject: string): bool {
+    let req_json: string = `{"stream_name":${json_quote_str(stream)},"config":{"durable_name":${json_quote_str(durable)},"ack_policy":"explicit","filter_subject":${json_quote_str(filter_subject)}}}`;
+    let reply: NatsMsg = nats_request(c, `$JS.API.CONSUMER.CREATE.${stream}.${durable}`, req_json);
+    if (!reply.ok) {
+        c.last_err = reply.err;
+        return false;
+    }
+    if (json_has_key(reply.data, "error")) {
+        let err_obj: string = json_get_raw(reply.data, "error");
+        c.last_err = json_get_str(err_obj, "description", "consumer create failed");
+        return false;
+    }
+    return true;
+}
+
+function js_fetch_one(c: &mut NatsClient, stream: string, durable: string, expires_ns: i64): NatsMsg {
+    let req_json: string = `{"batch":1,"expires":${expires_ns}}`;
+    return nats_request(c, `$JS.API.CONSUMER.MSG.NEXT.${stream}.${durable}`, req_json);
+}
+
+function js_ack(c: &mut NatsClient, msg: &NatsMsg): bool {
+    if (msg.reply.len == 0) {
+        return false;
+    }
+    return nats_publish(c, msg.reply, "+ACK");
+}
+
+function js_nak(c: &mut NatsClient, msg: &NatsMsg): bool {
+    if (msg.reply.len == 0) {
+        return false;
+    }
+    return nats_publish(c, msg.reply, "-NAK");
+}

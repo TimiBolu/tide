@@ -1,0 +1,76 @@
+import "../src/nats";
+
+function main(): void {
+    // 1. Unit checks
+    let info: NatsServerInfo = _nats_parse_info("INFO {\"server_id\":\"NATS1\",\"version\":\"2.10.22\",\"max_payload\":1048576,\"jetstream\":true,\"headers\":true}");
+    if (info.server_id != "NATS1" || !info.jetstream) {
+        println("FAIL: INFO parse");
+        return;
+    }
+
+    let port_str: string = io_env("TIDE_NATS_TEST_PORT", "4222");
+    let port: i32 = str_parse_i64(port_str, 4222) as i32;
+
+    var c: NatsClient = nats_connect_auth("127.0.0.1", port, "tide-demo", "zirro", "s3cr3t");
+    if (!c.connected) {
+        println(`FAIL: connect: ${c.last_err}`);
+        return;
+    }
+    println(`Connected to NATS server ${c.info.server_id} v${c.info.version} (jetstream=${c.info.jetstream})`);
+
+    if (!nats_ping(&mut c)) {
+        println(`FAIL: ping: ${c.last_err}`);
+        return;
+    }
+
+    // 2. Core NATS Pub/Sub
+    let sid: i32 = nats_subscribe(&mut c, "orders.created");
+    if (sid <= 0) {
+        println("FAIL: subscribe");
+        return;
+    }
+    if (!nats_publish(&mut c, "orders.created", "{\"id\":\"ord_1\"}")) {
+        println("FAIL: publish");
+        return;
+    }
+    let m: NatsMsg = nats_next_msg(&mut c);
+    if (!m.ok || m.subject != "orders.created" || m.data != "{\"id\":\"ord_1\"}") {
+        println(`FAIL: pub/sub msg: ok=${m.ok} subj=${m.subject} data=${m.data} err=${m.err}`);
+        return;
+    }
+    println(`Core pub/sub OK: [${m.subject}] ${m.data}`);
+    let _u: bool = nats_unsubscribe(&mut c, sid, 0);
+
+    // 3. JetStream: get_or_create_stream -> publish -> pull consumer -> fetch -> ack
+    let stream: JsStreamInfo = js_get_or_create_stream(&mut c, "ZIRRO_CONNECT", "zirro.connect.>", 86400000000000);
+    if (!stream.ok || stream.name != "ZIRRO_CONNECT") {
+        println(`FAIL: stream: ${stream.err}`);
+        return;
+    }
+    println(`JetStream stream ready: ${stream.name}`);
+
+    let ack: JsPubAck = js_publish(&mut c, "zirro.connect.health", "{\"status\":\"healthy\"}");
+    if (!ack.ok || ack.stream != "ZIRRO_CONNECT" || ack.seq != 1) {
+        println(`FAIL: js_publish: ${ack.err}`);
+        return;
+    }
+    println(`JetStream publish OK: stream=${ack.stream} seq=${ack.seq}`);
+
+    if (!js_create_pull_consumer(&mut c, "ZIRRO_CONNECT", "worker-1", "zirro.connect.>")) {
+        println(`FAIL: consumer: ${c.last_err}`);
+        return;
+    }
+    let pulled: NatsMsg = js_fetch_one(&mut c, "ZIRRO_CONNECT", "worker-1", 2000000000);
+    if (!pulled.ok || pulled.data != "{\"status\":\"healthy\"}") {
+        println(`FAIL: js_fetch_one: ${pulled.err}`);
+        return;
+    }
+    if (!js_ack(&mut c, &pulled)) {
+        println("FAIL: js_ack");
+        return;
+    }
+    println(`JetStream pull + ACK OK: [${pulled.subject}] ${pulled.data}`);
+
+    nats_close(&mut c);
+    println("ALL NATS + JETSTREAM CHECKS PASSED");
+}
