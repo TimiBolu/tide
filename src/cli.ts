@@ -2,7 +2,7 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { execSync } from "node:child_process";
+import { execSync, spawnSync } from "node:child_process";
 import {
   addDependency,
   ALL_CAPABILITIES,
@@ -169,7 +169,21 @@ if (args[0] === "lsp") {
     process.exit(1);
   }
 } else if (args[0] === "test") {
-  const targetArg = args[1] && !args[1].startsWith("-") ? args[1] : ".";
+  const nativeMode = args.includes("--native") || args.includes("-n");
+  const testFilterIdx = args.findIndex((a) => a === "-t" || a === "--filter");
+  const testFilter = testFilterIdx >= 0 ? (args[testFilterIdx + 1] ?? "").toLowerCase() : "";
+
+  let targetArg = ".";
+  for (let i = 1; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "-t" || a === "--filter") {
+      i++;
+      continue;
+    }
+    if (a.startsWith("-")) continue;
+    targetArg = a;
+    break;
+  }
   const absTarget = path.resolve(targetArg);
 
   function discoverTestFiles(dirOrFile: string): string[] {
@@ -199,12 +213,19 @@ if (args[0] === "lsp") {
     return found.sort();
   }
 
-  const testFilterIdx = args.findIndex((a) => a === "-t" || a === "--filter");
-  const testFilter = testFilterIdx >= 0 ? (args[testFilterIdx + 1] ?? "").toLowerCase() : "";
   const testFiles = discoverTestFiles(absTarget);
   if (testFiles.length === 0) {
     console.log("No *_test.tide files found.");
     process.exit(0);
+  }
+
+  let odinBin: string | undefined;
+  if (nativeMode) {
+    odinBin = resolveOdinBin();
+    if (!odinBin) {
+      console.error("tide test --native: FAIL ('odin' binary not found in PATH or ~/.local/bin/odin)");
+      process.exit(1);
+    }
   }
 
   let totalPassed = 0;
@@ -215,29 +236,88 @@ if (args[0] === "lsp") {
     const rel = path.relative(process.cwd(), file) || path.basename(file);
     console.log(`\n${rel}:`);
     try {
-      const rawResults = runTideTestsFile(file);
-      const results = testFilter
-        ? rawResults.filter((r) => r.name.toLowerCase().includes(testFilter))
-        : rawResults;
-      if (results.length === 0) {
-        if (!testFilter) console.log("  (no test blocks)");
-        continue;
-      }
-      for (const r of results) {
-        const ms = r.durationMs.toFixed(2);
-        if (r.passed) {
-          totalPassed++;
-          console.log(`  ✓ ${r.name} [${ms}ms]`);
-        } else {
-          totalFailed++;
-          console.error(`  ✗ ${r.name} [${ms}ms]`);
-          if (r.error) console.error(`      ${r.error}`);
+      if (nativeMode) {
+        const ast = monomorphizeProgram(loadProgramFromFile(file));
+        verifyProgram(ast);
+        const matchingTests = (ast.tests ?? []).filter(
+          (t) => !testFilter || t.name.toLowerCase().includes(testFilter)
+        );
+        if (matchingTests.length === 0) {
+          if (!testFilter) console.log("  (no test blocks)");
+          continue;
+        }
+        const odin = emitOdin(ast, { testMode: true, testFilter });
+        const pkgCollections = collectPackageOdinCollections(path.dirname(path.resolve(file)));
+        const allCollectionFlags = [ODIN_COLLECTION_FLAG, ...pkgCollections].join(" ");
+        const tmpBase = path.join(os.tmpdir(), `tide_test_${process.pid}_${Date.now()}`);
+        const tmpOdin = `${tmpBase}.odin`;
+        const tmpBin = `${tmpBase}.bin`;
+        fs.writeFileSync(tmpOdin, odin, "utf8");
+        try {
+          execSync(
+            `"${odinBin}" build "${tmpOdin}" -file ${allCollectionFlags} -o:none -use-separate-modules -out:"${tmpBin}"`,
+            { stdio: "pipe" }
+          );
+          const runRes = spawnSync(tmpBin, [], { encoding: "utf8" });
+          const stdoutLines = (runRes.stdout ?? "").split(/\r?\n/).filter(Boolean);
+          let parsedAny = false;
+          for (const line of stdoutLines) {
+            if (line.startsWith("TIDE_TEST_PASS\t")) {
+              parsedAny = true;
+              const [, name, ms] = line.split("\t");
+              totalPassed++;
+              console.log(`  ✓ ${name} [${ms}ms]`);
+            } else if (line.startsWith("TIDE_TEST_FAIL\t")) {
+              parsedAny = true;
+              const parts = line.split("\t");
+              const name = parts[1] ?? "test";
+              const ms = parts[2] ?? "0.00";
+              const errMsg = parts.slice(3).join("\t");
+              totalFailed++;
+              console.error(`  ✗ ${name} [${ms}ms]`);
+              if (errMsg) console.error(`      ${errMsg}`);
+            } else {
+              console.log(`    ${line}`);
+            }
+          }
+          if (!parsedAny && runRes.status !== 0) {
+            totalFailed++;
+            console.error(`  ✗ (native test crashed with exit ${runRes.status})`);
+            if (runRes.stderr) console.error(runRes.stderr);
+          }
+        } finally {
+          if (fs.existsSync(tmpOdin)) fs.unlinkSync(tmpOdin);
+          if (fs.existsSync(tmpBin)) fs.unlinkSync(tmpBin);
+        }
+      } else {
+        const rawResults = runTideTestsFile(file);
+        const results = testFilter
+          ? rawResults.filter((r) => r.name.toLowerCase().includes(testFilter))
+          : rawResults;
+        if (results.length === 0) {
+          if (!testFilter) console.log("  (no test blocks)");
+          continue;
+        }
+        for (const r of results) {
+          const ms = r.durationMs.toFixed(2);
+          if (r.passed) {
+            totalPassed++;
+            console.log(`  ✓ ${r.name} [${ms}ms]`);
+          } else {
+            totalFailed++;
+            console.error(`  ✗ ${r.name} [${ms}ms]`);
+            if (r.error) console.error(`      ${r.error}`);
+          }
         }
       }
     } catch (err: any) {
       totalFailed++;
       const src = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
-      const rendered = src ? formatDiagnostic(err, src, rel) : err?.message ?? String(err);
+      const rendered = err?.stderr
+        ? err.stderr.toString()
+        : src
+          ? formatDiagnostic(err, src, rel)
+          : err?.message ?? String(err);
       console.error(`  ✗ (compile/verify error)\n${rendered}`);
     }
   }

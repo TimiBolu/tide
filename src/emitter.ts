@@ -18,6 +18,11 @@ import type {
 // Tide v0.2 — Deterministic Odin Code Emitter
 // ============================================================================
 
+export interface EmitOdinOptions {
+  testMode?: boolean;
+  testFilter?: string;
+}
+
 interface GlobalCtx {
   structs: Map<string, StructDecl>;
   enums: Map<string, EnumDecl>;
@@ -26,6 +31,7 @@ interface GlobalCtx {
   funcReturnTypes: Map<string, ReturnType>;
   funcParams: Map<string, ParamType[]>;
   odinExternCalls: Map<string, string>; // Tide local name -> "_odin_pkg.sym"
+  testMode?: boolean;
 }
 
 interface EmitCtx {
@@ -50,7 +56,7 @@ interface ProgramUsage {
   calledFuncs: Set<string>;
 }
 
-function scanProgramUsage(prog: Program): ProgramUsage {
+function scanProgramUsage(prog: Program, includeTests = false): ProgramUsage {
   const hasJsonType = (t: TideType | ReturnType | undefined): boolean =>
     Boolean(t && t.kind === "prim" && t.name === "Json");
 
@@ -213,7 +219,7 @@ function scanProgramUsage(prog: Program): ProgramUsage {
     }
   };
 
-  for (const body of allBodies(prog)) scanStmts(body);
+  for (const body of allBodies(prog, includeTests)) scanStmts(body);
   if (u.usesErgStr) u.usesFmt = true;
   return u;
 }
@@ -404,11 +410,18 @@ function computeReachableProgram(prog: Program): Program {
   };
 }
 
-export function emitOdin(rawProg: Program): string {
-  const prog = computeReachableProgram(rawProg);
+export function emitOdin(rawProg: Program, opts?: EmitOdinOptions): string {
+  const testMode = Boolean(opts?.testMode);
+  const testFilter = (opts?.testFilter ?? "").toLowerCase();
+  const selectedTests = testMode
+    ? (rawProg.tests ?? []).filter((t) => !testFilter || t.name.toLowerCase().includes(testFilter))
+    : [];
+  const prog = computeReachableProgram(
+    testMode ? { ...rawProg, tests: selectedTests } : rawProg
+  );
   const lines: string[] = ["package main", ""];
 
-  const usage = scanProgramUsage(prog);
+  const usage = scanProgramUsage(prog, testMode);
   const usesArena = usage.usesArena;
   const usesPool = usage.usesPool;
   const usesErgJson = usage.usesErgJson;
@@ -465,10 +478,29 @@ export function emitOdin(rawProg: Program): string {
     lines.push('import _tide_sync "core:sync"');
     lines.push('import _tide_par_os "core:os"');
   }
+  if (testMode) {
+    lines.push('import _tide_test_fmt "core:fmt"');
+    lines.push('import _tide_test_time "core:time"');
+    lines.push('import _tide_test_os "core:os"');
+  }
   for (const [pkg, alias] of usedPkgAliases) {
     lines.push(`import ${alias} "${pkg}"`);
   }
-  if (usesArena || usesPool || usesFmt || usesJson || usesIsolates || usesParallel || usedPkgAliases.size > 0) lines.push("");
+  if (usesArena || usesPool || usesFmt || usesJson || usesIsolates || usesParallel || testMode || usedPkgAliases.size > 0) lines.push("");
+
+  if (testMode) {
+    lines.push(
+      "_tide_test_failed: bool",
+      "_tide_test_err: string",
+      '_tide_test_assert :: proc(cond: bool, msg: string = "assertion failed") {',
+      "    if !cond && !_tide_test_failed {",
+      "        _tide_test_failed = true",
+      "        _tide_test_err = msg",
+      "    }",
+      "}",
+      ""
+    );
+  }
 
   if (usesJsonEncode) {
     lines.push(
@@ -513,6 +545,7 @@ export function emitOdin(rawProg: Program): string {
       ...prog.functions.map((f) => [f.name, f.params.map((p) => p.type)] as const),
     ]),
     odinExternCalls,
+    testMode,
   };
 
   // Top-level constants
@@ -595,13 +628,50 @@ export function emitOdin(rawProg: Program): string {
   // Functions
   let hasNonVoidMain = false;
   for (const fn of prog.functions) {
+    if (testMode && fn.name === "main") continue;
     const isNonVoidMain = fn.name === "main" && fn.returnType.kind !== "void";
     if (isNonVoidMain) hasNonVoidMain = true;
     emitFunction(fn, isNonVoidMain ? "tide_main" : fn.name, global, lines);
     lines.push("");
   }
 
-  if (hasNonVoidMain) {
+  if (testMode) {
+    for (let i = 0; i < selectedTests.length; i++) {
+      const t = selectedTests[i]!;
+      const synthFn: FuncDecl = {
+        name: `_tide_test_${i}`,
+        params: [],
+        returnType: { kind: "void" },
+        body: t.body,
+        span: t.span,
+      };
+      emitFunction(synthFn, `_tide_test_${i}`, global, lines);
+      lines.push("");
+    }
+    lines.push("main :: proc() {");
+    lines.push("    _failed_count := 0");
+    for (let i = 0; i < selectedTests.length; i++) {
+      const t = selectedTests[i]!;
+      const escapedName = JSON.stringify(t.name);
+      lines.push("    {");
+      lines.push("        _tide_test_failed = false");
+      lines.push('        _tide_test_err = ""');
+      lines.push("        _t0 := _tide_test_time.tick_now()");
+      lines.push(`        _tide_test_${i}()`);
+      lines.push("        _ms := _tide_test_time.duration_milliseconds(_tide_test_time.tick_since(_t0))");
+      lines.push("        if _tide_test_failed {");
+      lines.push("            _failed_count += 1");
+      lines.push(`            _tide_test_fmt.printf("TIDE_TEST_FAIL\\t%s\\t%.2f\\t%s\\n", ${escapedName}, _ms, _tide_test_err)`);
+      lines.push("        } else {");
+      lines.push(`            _tide_test_fmt.printf("TIDE_TEST_PASS\\t%s\\t%.2f\\n", ${escapedName}, _ms)`);
+      lines.push("        }");
+      lines.push("    }");
+    }
+    lines.push("    if _failed_count > 0 {");
+    lines.push("        _tide_test_os.exit(1)");
+    lines.push("    }");
+    lines.push("}", "");
+  } else if (hasNonVoidMain) {
     lines.push("main :: proc() {");
     lines.push("    _ = tide_main()");
     lines.push("}", "");
@@ -726,12 +796,17 @@ function exprHasJson(expr: Expr, mode: "encode" | "parse"): boolean {
   }
 }
 
-function allBodies(prog: Program): Stmt[][] {
+function allBodies(prog: Program, includeTests = false): Stmt[][] {
   const bodies: Stmt[][] = prog.functions.map((f) => f.body);
   for (const iso of prog.isolates ?? []) {
     if (iso.initBody) bodies.push(iso.initBody);
     if (iso.onBody) bodies.push(iso.onBody);
     if (iso.timerBody) bodies.push(iso.timerBody);
+  }
+  if (includeTests) {
+    for (const t of prog.tests ?? []) {
+      bodies.push(t.body);
+    }
   }
   return bodies;
 }
@@ -1951,7 +2026,7 @@ function emitExpr(expr: Expr, ctx: EmitCtx, expected?: TideType): string {
         return `_tide_iso_run(${emitExpr(expr.args[0]!, ctx)}, _TIDE_ISO_ID_${expr.args[1].name})`;
       }
       const args = expr.args.map((a) => emitExpr(a, ctx)).join(", ");
-      if (expr.func === "assert") return `assert(${args})`;
+      if (expr.func === "assert") return ctx.global.testMode ? `_tide_test_assert(${args})` : `assert(${args})`;
       if (expr.func === "print") return `fmt.print(${args})`;
       if (expr.func === "println") return `fmt.println(${args})`;
       const odinQualified = ctx.global.odinExternCalls.get(expr.func);
