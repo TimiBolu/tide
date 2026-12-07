@@ -32,6 +32,22 @@ describe("Tide Package Manager v2 (Capabilities + SHA-256 Store + Audit)", () =>
       defaultName: "tide-slug",
     });
 
+    expect(parseDepSpec("github:TimiBolu/owl/drivers/tide@main")).toEqual({
+      kind: "git",
+      urlOrPath: "https://github.com/TimiBolu/owl.git",
+      ref: "main",
+      subdir: "drivers/tide",
+      defaultName: "tide",
+    });
+
+    expect(parseDepSpec("git@github.com:beaverHQ/boxtra-project.git//sdk/tide@main")).toEqual({
+      kind: "git",
+      urlOrPath: "git@github.com:beaverHQ/boxtra-project.git",
+      ref: "main",
+      subdir: "sdk/tide",
+      defaultName: "tide",
+    });
+
     expect(() => parseDepSpec("not-a-valid-spec")).toThrow(PackageError);
   });
 

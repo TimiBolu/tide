@@ -332,6 +332,7 @@ export function parseDepSpec(spec: string): {
   kind: "file" | "git";
   urlOrPath: string;
   ref?: string;
+  subdir?: string;
   defaultName: string;
 } {
   if (spec.startsWith("file:")) {
@@ -350,26 +351,42 @@ export function parseDepSpec(spec: string): {
 
   if (raw.startsWith("github:")) {
     const slug = raw.slice(7);
-    const parts = slug.split("/");
-    if (parts.length !== 2 || !parts[0] || !parts[1]) {
-      throw new PackageError(`Invalid github spec '${spec}'; expected github:owner/repo[@ref]`);
+    const parts = slug.split("/").filter(Boolean);
+    if (parts.length < 2 || !parts[0] || !parts[1]) {
+      throw new PackageError(`Invalid github spec '${spec}'; expected github:owner/repo[/subdir][@ref]`);
     }
     const repoName = parts[1].replace(/\.git$/, "");
+    const subdir = parts.length > 2 ? parts.slice(2).join("/") : undefined;
     return {
       kind: "git",
       urlOrPath: `https://github.com/${parts[0]}/${repoName}.git`,
       ref,
-      defaultName: repoName,
+      ...(subdir ? { subdir } : {}),
+      defaultName: subdir ? path.basename(subdir) : repoName,
     };
   }
 
   if (raw.startsWith("https://") || raw.startsWith("git@")) {
-    const base = path.basename(raw).replace(/\.git$/, "");
-    return { kind: "git", urlOrPath: raw, ref, defaultName: base };
+    let url = raw;
+    let subdir: string | undefined;
+    // Support monorepo subdirectory syntax: `git@github.com:org/repo.git//sub/dir` or `https://...git//sub/dir`
+    const subIdx = raw.indexOf("//", raw.startsWith("https://") ? 8 : 0);
+    if (subIdx > 0) {
+      url = raw.slice(0, subIdx);
+      subdir = raw.slice(subIdx + 2).replace(/^\/+/, "");
+    }
+    const base = path.basename(url).replace(/\.git$/, "");
+    return {
+      kind: "git",
+      urlOrPath: url,
+      ref,
+      ...(subdir ? { subdir } : {}),
+      defaultName: subdir ? path.basename(subdir) : base,
+    };
   }
 
   throw new PackageError(
-    `Unsupported dependency spec '${spec}'. Use 'file:../path', 'github:owner/repo[@ref]', or a git URL.`
+    `Unsupported dependency spec '${spec}'. Use 'file:../path', 'github:owner/repo[/subdir][@ref]', or a git URL.`
   );
 }
 
@@ -408,12 +425,29 @@ function installOne(
       resolvedRef = srcAbs;
     } else {
       const targetRef = locked?.resolved ?? parsed.ref;
-      execSync(`git clone --quiet "${parsed.urlOrPath}" "${stageDir}"`, { stdio: "pipe" });
-      if (targetRef) {
-        execSync(`git -C "${stageDir}" checkout --quiet "${targetRef}"`, { stdio: "pipe" });
+      const cloneDir = parsed.subdir ? `${stageDir}_repo` : stageDir;
+      if (parsed.subdir) fs.mkdirSync(cloneDir, { recursive: true });
+      try {
+        execSync(`git clone --quiet "${parsed.urlOrPath}" "${cloneDir}"`, { stdio: "pipe" });
+        if (targetRef) {
+          execSync(`git -C "${cloneDir}" checkout --quiet "${targetRef}"`, { stdio: "pipe" });
+        }
+        resolvedRef = execSync(`git -C "${cloneDir}" rev-parse HEAD`, { encoding: "utf8" }).trim();
+        if (parsed.subdir) {
+          const subAbs = path.join(cloneDir, parsed.subdir);
+          if (!fs.existsSync(subAbs)) {
+            throw new PackageError(`Subdirectory '${parsed.subdir}' not found in '${parsed.urlOrPath}'`);
+          }
+          fs.cpSync(subAbs, stageDir, {
+            recursive: true,
+            filter: (s) => !s.includes("tide_modules") && !s.includes(".git"),
+          });
+        } else {
+          fs.rmSync(path.join(stageDir, ".git"), { recursive: true, force: true });
+        }
+      } finally {
+        if (parsed.subdir) fs.rmSync(cloneDir, { recursive: true, force: true });
       }
-      resolvedRef = execSync(`git -C "${stageDir}" rev-parse HEAD`, { encoding: "utf8" }).trim();
-      fs.rmSync(path.join(stageDir, ".git"), { recursive: true, force: true });
     }
 
     const integrity = hashDirectory(stageDir);
