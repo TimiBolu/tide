@@ -23,14 +23,14 @@ describe("Tide Language Server v1.3 (tide-lsp)", () => {
       "// Represents an authenticated user",
       "struct User { id: i32; name: string; }",
       "// Adds two integers together",
-      "function add_pair(a: i32, b: i32): i32 {",
+      "fn add_pair(a: i32, b: i32): i32 {",
       "    return a + b;",
       "}",
       "// Returns the user's name",
-      "function get_name(u: &User): string {",
+      "fn get_name(u: &User): string {",
       "    return u.name;",
       "}",
-      "function main(): void {",
+      "fn main(): void {",
       "    let u = User { id: 1, name: \"Tide\" };",
       "    let label = get_name(&u);",
       "    let sum = add_pair(10, 20);",
@@ -58,7 +58,7 @@ describe("Tide Language Server v1.3 (tide-lsp)", () => {
       params: { textDocument: { uri }, position: { line: 15, character: 16 } },
     });
     const fnHover = out.find((m) => m.id === 2);
-    expect(fnHover.result.contents.value).toContain("function add_pair(a: i32, b: i32): i32");
+    expect(fnHover.result.contents.value).toContain("fn add_pair(a: i32, b: i32): i32");
     expect(fnHover.result.contents.value).toContain("Adds two integers together");
 
     // 4. Hover over inferred local variable (`label` on line 18 -> `let label: string`)
@@ -160,7 +160,7 @@ describe("Tide Language Server v1.3 (tide-lsp)", () => {
     lsp.handleMessage({
       jsonrpc: "2.0",
       method: "textDocument/didChange",
-      params: { textDocument: { uri }, contentChanges: [{ text: "function main(): void {\nlet a = 1;\n}\n" }] },
+      params: { textDocument: { uri }, contentChanges: [{ text: "fn main(): void {\nlet a = 1;\n}\n" }] },
     });
     lsp.handleMessage({
       jsonrpc: "2.0",
@@ -172,7 +172,7 @@ describe("Tide Language Server v1.3 (tide-lsp)", () => {
     expect(fmtResp.result[0].newText).toBe("fn main(): void {\n    let a = 1;\n}\n");
 
     // 12. Live error diagnostics (INV-2 mutation of `let`)
-    const badSrc = "function main(): void {\n    let x = 10;\n    x = 20;\n}\n";
+    const badSrc = "fn main(): void {\n    let x = 10;\n    x = 20;\n}\n";
     lsp.handleMessage({
       jsonrpc: "2.0",
       method: "textDocument/didChange",
@@ -233,7 +233,7 @@ describe("Tide Language Server v1.3 (tide-lsp)", () => {
 
     const src = [
       "struct User { name: string; }",
-      "function greet(u: User): string {",
+      "fn greet(u: User): string {",
       "    let raw = `line1",
       "  line2 { braced }",
       "line3`;",
@@ -287,7 +287,7 @@ describe("Tide Language Server v1.3 (tide-lsp)", () => {
 
     // Formatting preserves multiline backtick string verbatim AND normalizes Prettier-style spacing
     const messy = [
-      "function main():void{",
+      "fn main():void{",
       "let raw=`keep",
       "  exact { indent }",
       "end`;",
@@ -312,6 +312,6 @@ describe("Tide Language Server v1.3 (tide-lsp)", () => {
     expect(fmt).toContain("fn main(): void {\n");
     expect(fmt).toContain("    let raw = `keep\n  exact { indent }\nend`;\n");
     expect(fmt).toContain('    let x = json_from("{}").a ?? "fallback";\n');
-    expect(fmt).toContain('    if (x == "fallback") {\n        println(raw);\n    }\n');
+    expect(fmt).toContain('    if x == "fallback" {\n        println(raw);\n    }\n');
   });
 });

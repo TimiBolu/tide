@@ -105,7 +105,6 @@ const LSP_COMPLETION_KIND = {
 const SEMANTIC_TOKEN_TYPES = [
   "keyword",
   "type",
-  "function",
   "variable",
   "parameter",
   "property",
@@ -132,7 +131,7 @@ const TOKEN_TYPE_IDX: Record<(typeof SEMANTIC_TOKEN_TYPES)[number], number> = {
 
 const KEYWORDS = [
   "pub", "import", "const", "type", "struct", "enum", "union", "impl", "isolate", "extern",
-  "function", "fn", "test", "let", "var", "mut", "if", "else", "while", "for", "of",
+  "fn", "test", "let", "var", "mut", "if", "else", "while", "for", "of",
   "parallel", "task", "match", "case", "default", "arena", "defer", "break", "continue",
   "return", "as", "true", "false", "alloc", "json", "json_from", "json_parse",
   "print", "println", "assert", "spawn", "send", "after", "self_handle",
@@ -912,7 +911,7 @@ export class TideLanguageServer {
       }));
       const ps = params.map((p) => p.label).join(", ");
       const ret = formatType(ex.returnType);
-      const sig = `extern${ex.odinPkg ? ` "${ex.odinPkg}"` : ""} function ${ex.name}(${ps}): ${ret}`;
+      const sig = `extern${ex.odinPkg ? ` "${ex.odinPkg}"` : ""} fn ${ex.name}(${ps}): ${ret}`;
       out.push({
         name: ex.name,
         kind: LSP_SYMBOL_KIND.Function,
@@ -936,7 +935,7 @@ export class TideLanguageServer {
       }));
       const ps = params.map((p) => p.label).join(", ");
       const ret = formatType(fn.returnType);
-      const sig = `${fn.exported ? "pub " : ""}function ${fn.name}(${ps}): ${ret}`;
+      const sig = `${fn.exported ? "pub " : ""}fn ${fn.name}(${ps}): ${ret}`;
       out.push({
         name: fn.name,
         kind: LSP_SYMBOL_KIND.Function,

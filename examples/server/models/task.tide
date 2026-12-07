@@ -27,17 +27,19 @@ struct TaskStore {
     items: [MAX_TASKS]Task;
 }
 
-function store_init(store: &mut TaskStore): void {
+fn store_init(store: &mut TaskStore): void {
     store.next_id = 1;
     store.count = 0;
     store.completed_count = 0;
 }
 
 // Saves all active tasks as JSONL (one TaskView JSON per line) to disk
-function store_save(store: &TaskStore, file_path: string): bool {
+fn store_save(store: &TaskStore, file_path: string): bool {
     var payload = "";
-    for (let item of store.items) {
-        if (!item.active) { continue; }
+    for let item of store.items {
+        if !item.active {
+            continue;
+        }
         let line = json(task_to_view(&item));
         payload = "${payload}${line}\n";
     }
@@ -45,27 +47,35 @@ function store_save(store: &TaskStore, file_path: string): bool {
 }
 
 // Loads persisted JSONL tasks from disk on server startup
-function store_load(store: &mut TaskStore, file_path: string): i32 {
-    if (!io_file_exists(file_path)) { return 0; }
+fn store_load(store: &mut TaskStore, file_path: string): i32 {
+    if !io_file_exists(file_path) {
+        return 0;
+    }
     let raw = io_read_file(file_path);
     var loaded = 0;
     var start = 0;
 
-    for (var i = 0; i <= raw.len; i += 1) {
+    for var i = 0; i <= raw.len; i += 1 {
         let at_end = i == raw.len;
-        if (!at_end && raw[i] != '\n') { continue; }
-        if (i > start) {
+        if !at_end && raw[i] != '\n' {
+            continue;
+        }
+        if i > start {
             let line = raw[start..i];
             let v = json_parse(TaskView, line);
-            if (v.id > 0 && loaded < MAX_TASKS) {
+            if v.id > 0 && loaded < MAX_TASKS {
                 store.items[loaded].id = v.id;
                 store.items[loaded].active = true;
                 store.items[loaded].done = v.done;
                 str64_set(&mut store.items[loaded].title, v.title);
                 str16_set(&mut store.items[loaded].priority, v.priority);
                 store.count += 1;
-                if (v.done) { store.completed_count += 1; }
-                if (v.id >= store.next_id) { store.next_id = v.id + 1; }
+                if v.done {
+                    store.completed_count += 1;
+                }
+                if v.id >= store.next_id {
+                    store.next_id = v.id + 1;
+                }
                 loaded += 1;
             }
         }
@@ -74,7 +84,7 @@ function store_load(store: &mut TaskStore, file_path: string): i32 {
     return loaded;
 }
 
-function task_to_view(task: &Task): TaskView {
+fn task_to_view(task: &Task): TaskView {
     return TaskView {
         id: task.id,
         title: str64_str(&task.title),
@@ -83,18 +93,18 @@ function task_to_view(task: &Task): TaskView {
     };
 }
 
-function store_find_index(store: &TaskStore, id: i32): i32 {
-    for (let i, item of store.items) {
-        if (item.active && item.id == id) {
+fn store_find_index(store: &TaskStore, id: i32): i32 {
+    for let i, item of store.items {
+        if item.active && item.id == id {
             return i;
         }
     }
     return -1;
 }
 
-function store_create(store: &mut TaskStore, title: string, prio: string): i32 {
-    for (var i = 0; i < MAX_TASKS; i += 1) {
-        if (!store.items[i].active) {
+fn store_create(store: &mut TaskStore, title: string, prio: string): i32 {
+    for var i = 0; i < MAX_TASKS; i += 1 {
+        if !store.items[i].active {
             let id = store.next_id;
             store.next_id += 1;
             store.count += 1;
@@ -110,7 +120,7 @@ function store_create(store: &mut TaskStore, title: string, prio: string): i32 {
     return -1;
 }
 
-function store_update(
+fn store_update(
     store: &mut TaskStore,
     id: i32,
     has_title: bool,
@@ -121,42 +131,64 @@ function store_update(
     prio: string
 ): i32 {
     let idx = store_find_index(&store, id);
-    if (idx < 0) { return -1; }
+    if idx < 0 {
+        return -1;
+    }
 
-    if (has_title) { str64_set(&mut store.items[idx].title, title); }
-    if (has_prio)  { str16_set(&mut store.items[idx].priority, prio); }
-    if (has_done && store.items[idx].done != done) {
+    if has_title {
+        str64_set(&mut store.items[idx].title, title);
+    }
+    if has_prio {
+        str16_set(&mut store.items[idx].priority, prio);
+    }
+    if has_done && store.items[idx].done != done {
         store.items[idx].done = done;
-        if (done) { store.completed_count += 1; } else { store.completed_count -= 1; }
+        if done {
+            store.completed_count += 1;
+        } else {
+            store.completed_count -= 1;
+        }
     }
     return idx;
 }
 
-function store_toggle(store: &mut TaskStore, id: i32): i32 {
+fn store_toggle(store: &mut TaskStore, id: i32): i32 {
     let idx = store_find_index(&store, id);
-    if (idx < 0) { return -1; }
+    if idx < 0 {
+        return -1;
+    }
 
     let next_done = !store.items[idx].done;
     store.items[idx].done = next_done;
-    if (next_done) { store.completed_count += 1; } else { store.completed_count -= 1; }
+    if next_done {
+        store.completed_count += 1;
+    } else {
+        store.completed_count -= 1;
+    }
     return idx;
 }
 
-function store_delete(store: &mut TaskStore, id: i32): bool {
+fn store_delete(store: &mut TaskStore, id: i32): bool {
     let idx = store_find_index(&store, id);
-    if (idx < 0) { return false; }
+    if idx < 0 {
+        return false;
+    }
 
-    if (store.items[idx].done) { store.completed_count -= 1; }
+    if store.items[idx].done {
+        store.completed_count -= 1;
+    }
     store.items[idx].active = false;
     store.count -= 1;
     return true;
 }
 
-function store_clear(store: &mut TaskStore, completed_only: bool): i32 {
+fn store_clear(store: &mut TaskStore, completed_only: bool): i32 {
     var removed = 0;
-    for (var i = 0; i < MAX_TASKS; i += 1) {
-        if (store.items[i].active && (!completed_only || store.items[i].done)) {
-            if (store.items[i].done) { store.completed_count -= 1; }
+    for var i = 0; i < MAX_TASKS; i += 1 {
+        if store.items[i].active && (!completed_only || store.items[i].done) {
+            if store.items[i].done {
+                store.completed_count -= 1;
+            }
             store.items[i].active = false;
             store.count -= 1;
             removed += 1;
@@ -165,22 +197,30 @@ function store_clear(store: &mut TaskStore, completed_only: bool): i32 {
     return removed;
 }
 
-function render_single_task_json(store: &TaskStore, idx: i32): string {
+fn render_single_task_json(store: &TaskStore, idx: i32): string {
     return json(task_to_view(&store.items[idx]));
 }
 
-function render_task_list_json(store: &TaskStore, done_filter: string, query: string): string {
+fn render_task_list_json(store: &TaskStore, done_filter: string, query: string): string {
     arena tmp(16384) {
         var views = alloc(tmp, TaskView, MAX_TASKS);
         var matched = 0;
 
-        for (let item of store.items) {
-            if (!item.active) { continue; }
-            if (done_filter == "true" && !item.done)  { continue; }
-            if (done_filter == "false" && item.done)  { continue; }
+        for let item of store.items {
+            if !item.active {
+                continue;
+            }
+            if done_filter == "true" && !item.done {
+                continue;
+            }
+            if done_filter == "false" && item.done {
+                continue;
+            }
 
             let view = task_to_view(&item);
-            if (query.len > 0 && !str_contains(view.title, query)) { continue; }
+            if query.len > 0 && !str_contains(view.title, query) {
+                continue;
+            }
 
             views[matched] = view;
             matched += 1;

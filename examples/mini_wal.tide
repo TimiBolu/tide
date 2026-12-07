@@ -30,13 +30,13 @@ fn write_record(fd: i32, offset: i64, lsn: u64, key: string, val: string): bool 
 fn read_record_val(fd: i32, offset: i64): string {
     arena frame_mem {
         var buf = frame_mem.alloc(u8, FRAME_SIZE);
-        if (fs_pread(fd, buf, offset) != FRAME_SIZE) {
+        if fs_pread(fd, buf, offset) != FRAME_SIZE {
             return "";
         }
         let magic = bytes_read_u32_le(buf, 0);
         let stored_crc = bytes_read_u32_le(buf, 60);
         let calc_crc = bytes_crc32c(buf[0..60]);
-        if (magic != WAL_MAGIC || stored_crc != calc_crc) {
+        if magic != WAL_MAGIC || stored_crc != calc_crc {
             return "<CORRUPT>";
         }
         let val_len = bytes_read_u16_le(buf, 14) as i32;
@@ -63,7 +63,7 @@ fn main(): void {
         next_off += FRAME_SIZE as i64;
 
         println("WAL size: ${fs_size(fd)} bytes (${index.len} indexed keys)");
-        for (let k, off of index) {
+        for let k, off of index {
             let v = read_record_val(fd, off);
             println("  ${k} @ offset ${off} -> ${v}");
         }

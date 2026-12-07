@@ -125,10 +125,10 @@ describe("Tide v0.2 — Valid Programs & Odin Lowering", () => {
   test("allows multiple shared borrows of the same variable in one call", () => {
     const src = `
       struct Vec2 { x: i32; y: i32; }
-      function dot(a: &Vec2, b: &Vec2): i32 {
+      fn dot(a: &Vec2, b: &Vec2): i32 {
         return a.x * b.x + a.y * b.y;
       }
-      function main(): void {
+      fn main(): void {
         let v: Vec2 = Vec2 { x: 3, y: 4 };
         let mag2: i32 = dot(&v, &v);
       }
@@ -143,14 +143,14 @@ describe("Tide v0.2 — Valid Programs & Odin Lowering", () => {
   test("forwards ref parameter cleanly without double-taking address", () => {
     const src = `
       struct Counter { val: i32; }
-      function bump(c: &mut Counter): void {
+      fn bump(c: &mut Counter): void {
         c.val += 1;
       }
-      function bump_twice(c: &mut Counter): void {
+      fn bump_twice(c: &mut Counter): void {
         bump(&mut c);
         bump(&mut c);
       }
-      function main(): void {
+      fn main(): void {
         var c: Counter = Counter { val: 0 };
         bump_twice(&mut c);
       }
@@ -164,7 +164,7 @@ describe("Tide v0.2 — Valid Programs & Odin Lowering", () => {
 
   test("allows inner arena slice to reference outer arena slice without escaping", () => {
     const src = `
-      function main(): void {
+      fn main(): void {
         arena outer {
           var a: i32[] = alloc(outer, i32, 8);
           arena inner {
@@ -184,10 +184,10 @@ describe("Tide v0.2 — Valid Programs & Odin Lowering", () => {
   test("supports fixed-size arrays inside structs and as return values", () => {
     const src = `
       struct Matrix2 { rows: [2][2]f32; }
-      function identity(): Matrix2 {
+      fn identity(): Matrix2 {
         return Matrix2 { rows: [[1.0, 0.0], [0.0, 1.0]] };
       }
-      function main(): void {
+      fn main(): void {
         let m: Matrix2 = identity();
         let n: i32 = m.rows.len;
       }
@@ -200,13 +200,13 @@ describe("Tide v0.2 — Valid Programs & Odin Lowering", () => {
   test("supports match with default arm and union duplicate payload types", () => {
     const src = `
       union Either { Left: i32; Right: i32; }
-      function unwrap(e: Either): i32 {
+      fn unwrap(e: Either): i32 {
         match (e) {
           case Left(x) { return x; }
           default { return 0; }
         }
       }
-      function main(): void {
+      fn main(): void {
         let v: i32 = unwrap(Either.Right(99));
       }
     `;
@@ -228,7 +228,7 @@ describe("Tide v0.2 — Static Safety Invariants", () => {
     expectInvariant(
       `
       struct Bad { items: i32[]; }
-      function main(): void {}
+      fn main(): void {}
       `,
       "INV-1"
     );
@@ -238,7 +238,7 @@ describe("Tide v0.2 — Static Safety Invariants", () => {
     expectInvariant(
       `
       union Bad { Slice: i32[]; None; }
-      function main(): void {}
+      fn main(): void {}
       `,
       "INV-1"
     );
@@ -247,7 +247,7 @@ describe("Tide v0.2 — Static Safety Invariants", () => {
   test("INV-1: rejects returning a slice from a function", () => {
     expectInvariant(
       `
-      function leak(): i32[] {
+      fn leak(): i32[] {
         arena a {
           var s: i32[] = alloc(a, i32, 4);
           return s;
@@ -261,7 +261,7 @@ describe("Tide v0.2 — Static Safety Invariants", () => {
   test("INV-1: rejects storing a borrow expression in a local variable", () => {
     expectInvariant(
       `
-      function main(): void {
+      fn main(): void {
         var x: i32 = 10;
         let r: i32 = &x;
       }
@@ -273,7 +273,7 @@ describe("Tide v0.2 — Static Safety Invariants", () => {
   test("INV-1: rejects copying out of a borrowed reference parameter", () => {
     expectInvariant(
       `
-      function bad(x: &i32): i32 {
+      fn bad(x: &i32): i32 {
         let copy: i32 = x;
         return copy;
       }
@@ -285,7 +285,7 @@ describe("Tide v0.2 — Static Safety Invariants", () => {
   test("INV-2: rejects assigning to a 'let' variable or 'const'", () => {
     expectInvariant(
       `
-      function main(): void {
+      fn main(): void {
         let x: i32 = 10;
         x = 20;
       }
@@ -295,7 +295,7 @@ describe("Tide v0.2 — Static Safety Invariants", () => {
     expectInvariant(
       `
       const LIMIT: i32 = 10;
-      function main(): void {
+      fn main(): void {
         LIMIT = 20;
       }
       `,
@@ -307,7 +307,7 @@ describe("Tide v0.2 — Static Safety Invariants", () => {
     expectInvariant(
       `
       union Opt { Some: i32; None; }
-      function main(): void {
+      fn main(): void {
         let o: Opt = Opt.Some(5);
         match (o) {
           case Some(v) { v = 6; }
@@ -323,7 +323,7 @@ describe("Tide v0.2 — Static Safety Invariants", () => {
     expectInvariant(
       `
       struct Point { x: i32; }
-      function bad(p: &Point): void {
+      fn bad(p: &Point): void {
         p.x += 5;
       }
       `,
@@ -334,10 +334,10 @@ describe("Tide v0.2 — Static Safety Invariants", () => {
   test("INV-2: rejects '&mut' borrow of an immutable 'let' variable", () => {
     expectInvariant(
       `
-      function inc(x: &mut i32): void {
+      fn inc(x: &mut i32): void {
         x = 1;
       }
-      function main(): void {
+      fn main(): void {
         let a: i32 = 0;
         inc(&mut a);
       }
@@ -349,8 +349,8 @@ describe("Tide v0.2 — Static Safety Invariants", () => {
   test("INV-3: rejects aliasing '&x' and '&mut x' in the same call", () => {
     expectInvariant(
       `
-      function alias(a: &i32, b: &mut i32): void {}
-      function main(): void {
+      fn alias(a: &i32, b: &mut i32): void {}
+      fn main(): void {
         var x: i32 = 5;
         alias(&x, &mut x);
       }
@@ -362,8 +362,8 @@ describe("Tide v0.2 — Static Safety Invariants", () => {
   test("INV-3: rejects double '&mut x' in the same call", () => {
     expectInvariant(
       `
-      function swap(a: &mut i32, b: &mut i32): void {}
-      function main(): void {
+      fn swap(a: &mut i32, b: &mut i32): void {}
+      fn main(): void {
         var x: i32 = 5;
         swap(&mut x, &mut x);
       }
@@ -375,7 +375,7 @@ describe("Tide v0.2 — Static Safety Invariants", () => {
   test("INV-4: rejects assigning inner arena slice to outer arena slice variable", () => {
     expectInvariant(
       `
-      function main(): void {
+      fn main(): void {
         arena outer {
           var s: i32[] = alloc(outer, i32, 4);
           arena inner {
@@ -392,7 +392,7 @@ describe("Tide v0.2 — Static Safety Invariants", () => {
   test("INV-4: rejects indirect escape through re-assigned inner variable", () => {
     expectInvariant(
       `
-      function main(): void {
+      fn main(): void {
         arena outer {
           var s: i32[] = alloc(outer, i32, 4);
           arena inner {
@@ -410,7 +410,7 @@ describe("Tide v0.2 — Static Safety Invariants", () => {
   test("INV-4: rejects escaping arena slice into '&mut T[]' parameter", () => {
     expectInvariant(
       `
-      function try_escape(out: &mut i32[]): void {
+      fn try_escape(out: &mut i32[]): void {
         arena local {
           var buf: i32[] = alloc(local, i32, 8);
           out = buf;
@@ -424,7 +424,7 @@ describe("Tide v0.2 — Static Safety Invariants", () => {
   test("INV-4: rejects stack-array sub-slice escaping its lexical block", () => {
     expectInvariant(
       `
-      function main(): void {
+      fn main(): void {
         arena a {
           var outer: i32[] = alloc(a, i32, 4);
           if (true) {
@@ -438,12 +438,13 @@ describe("Tide v0.2 — Static Safety Invariants", () => {
     );
   });
 
-  test("INV-5: rejects struct initializer with missing field", () => {
+  test("INV-5: rejects struct initializer with missing non-Option union field", () => {
     expectInvariant(
       `
-      struct Pair { a: i32; b: i32; }
-      function main(): void {
-        let p: Pair = Pair { a: 1 };
+      union Mode { Fast; Safe; }
+      struct Config { retries: i32; mode: Mode; }
+      fn main(): void {
+        let c: Config = Config { retries: 3 };
       }
       `,
       "INV-5"
@@ -454,7 +455,7 @@ describe("Tide v0.2 — Static Safety Invariants", () => {
     expectInvariant(
       `
       union Res { Ok: i32; Err: u8; }
-      function main(): void {
+      fn main(): void {
         let r: Res = Res.Ok(1);
         match (r) {
           case Ok(v) {}
@@ -466,7 +467,7 @@ describe("Tide v0.2 — Static Safety Invariants", () => {
     expectInvariant(
       `
       enum Dir { Up, Down, Left }
-      function main(): void {
+      fn main(): void {
         let d: Dir = Dir.Up;
         match (d) {
           case Up {}
@@ -481,7 +482,7 @@ describe("Tide v0.2 — Static Safety Invariants", () => {
   test("INV-5: rejects break/continue outside loops", () => {
     expectInvariant(
       `
-      function main(): void {
+      fn main(): void {
         break;
       }
       `,
@@ -489,7 +490,7 @@ describe("Tide v0.2 — Static Safety Invariants", () => {
     );
     expectInvariant(
       `
-      function main(): void {
+      fn main(): void {
         continue;
       }
       `,
@@ -500,7 +501,7 @@ describe("Tide v0.2 — Static Safety Invariants", () => {
   test("INV-5: rejects non-void function missing return on a control-flow path", () => {
     expectInvariant(
       `
-      function maybe(flag: bool): i32 {
+      fn maybe(flag: bool): i32 {
         if (flag) {
           return 1;
         }
@@ -513,7 +514,7 @@ describe("Tide v0.2 — Static Safety Invariants", () => {
   test("TYPE: rejects implicit lossy numeric conversion without 'as'", () => {
     expectInvariant(
       `
-      function main(): void {
+      fn main(): void {
         let big: i32 = 100;
         let small: u8 = big;
       }
@@ -777,10 +778,10 @@ describe("Tide v1.0 — Type Aliases, Defer & Modules", () => {
       type EntityId = u64;
       type PlayerId = EntityId;
       struct Record { id: PlayerId; score: i32; }
-      function make_record(id: PlayerId, score: i32): Record {
+      fn make_record(id: PlayerId, score: i32): Record {
         return Record { id: id, score: score };
       }
-      function main(): i32 {
+      fn main(): i32 {
         let r: Record = make_record(42, 100);
         println(r.id, r.score);
         return 0;
@@ -799,7 +800,7 @@ describe("Tide v1.0 — Type Aliases, Defer & Modules", () => {
     expectInvariant(
       `
       type BadSlice = i32[];
-      function main(): void {}
+      fn main(): void {}
       `,
       "INV-1"
     );
@@ -810,7 +811,7 @@ describe("Tide v1.0 — Type Aliases, Defer & Modules", () => {
       `
       type A = B;
       type B = A;
-      function main(): void {}
+      fn main(): void {}
       `,
       "TYPE"
     );
@@ -818,7 +819,7 @@ describe("Tide v1.0 — Type Aliases, Defer & Modules", () => {
 
   test("executes defer statements in LIFO order including on early return", () => {
     const src = `
-      function work(early: bool): i32 {
+      fn work(early: bool): i32 {
         defer println("first-registered");
         defer {
           println("second-registered");
@@ -830,7 +831,7 @@ describe("Tide v1.0 — Type Aliases, Defer & Modules", () => {
         println("normal-end");
         return 0;
       }
-      function main(): i32 {
+      fn main(): i32 {
         return work(true);
       }
     `;
@@ -845,7 +846,7 @@ describe("Tide v1.0 — Type Aliases, Defer & Modules", () => {
   test("INV-5: rejects return/break/continue inside defer", () => {
     expectInvariant(
       `
-      function main(): void {
+      fn main(): void {
         defer { return; }
       }
       `,
@@ -853,7 +854,7 @@ describe("Tide v1.0 — Type Aliases, Defer & Modules", () => {
     );
     expectInvariant(
       `
-      function main(): void {
+      fn main(): void {
         while (true) {
           defer { break; }
         }
@@ -879,8 +880,8 @@ describe("Tide v1.0 — Type Aliases, Defer & Modules", () => {
   test("detects circular imports cleanly with LoadError", () => {
     const tmpDir = "/tmp/tide_cycle_test";
     fs.mkdirSync(tmpDir, { recursive: true });
-    fs.writeFileSync(`${tmpDir}/a.tide`, 'import "b.tide";\nfunction fa(): void {}\n');
-    fs.writeFileSync(`${tmpDir}/b.tide`, 'import "a.tide";\nfunction fb(): void {}\n');
+    fs.writeFileSync(`${tmpDir}/a.tide`, 'import "b.tide";\nfn fa(): void {}\n');
+    fs.writeFileSync(`${tmpDir}/b.tide`, 'import "a.tide";\nfn fb(): void {}\n');
     expect(() => compileTideFile(`${tmpDir}/a.tide`)).toThrow(LoadError);
   });
 });
@@ -899,13 +900,13 @@ describe("Tide v1.0 — Reference Interpreter & Differential Verification", () =
   test("mutates caller state through &mut references and preserves value semantics on copy", () => {
     const src = `
       struct Box { v: i32; }
-      function bump(b: &mut Box, delta: i32): void {
+      fn bump(b: &mut Box, delta: i32): void {
         b.v += delta;
       }
-      function no_effect(b: Box): void {
+      fn no_effect(b: Box): void {
         let x: i32 = b.v + 100;
       }
-      function main(): i32 {
+      fn main(): i32 {
         var b: Box = Box { v: 10 };
         bump(&mut b, 5);
         no_effect(b);
@@ -918,7 +919,7 @@ describe("Tide v1.0 — Reference Interpreter & Differential Verification", () =
 
   test("enforces runtime slice bounds checking in interpreter", () => {
     const src = `
-      function main(): void {
+      fn main(): void {
         arena a {
           var s: i32[] = alloc(a, i32, 3);
           s[5] = 1;
@@ -930,11 +931,11 @@ describe("Tide v1.0 — Reference Interpreter & Differential Verification", () =
 
   test("differential check: interpreter matches compiled Odin binary when Odin is installed", () => {
     const src = `
-      function fib(n: i32): i32 {
+      fn fib(n: i32): i32 {
         if (n <= 1) { return n; }
         return fib(n - 1) + fib(n - 2);
       }
-      function main(): void {
+      fn main(): void {
         println(fib(10));
       }
     `;
@@ -977,7 +978,7 @@ describe("Tide v1.0 — Reference Interpreter & Differential Verification", () =
   }, 15_000);
 
   test("rich diagnostics format source line and caret pointer cleanly", () => {
-    const src = "function main(): void {\n    let x: i32 = 10;\n    x = 20;\n}\n";
+    const src = "fn main(): void {\n    let x: i32 = 10;\n    x = 20;\n}\n";
     let caught: unknown;
     try {
       compileTide(src);
@@ -996,15 +997,15 @@ describe("Tide v1.0 — Reference Interpreter & Differential Verification", () =
     fs.mkdirSync(tmpDir, { recursive: true });
     fs.writeFileSync(
       `${tmpDir}/alpha.tide`,
-      `const FACTOR: i32 = 2;\nfunction compute(x: i32): i32 { return x * FACTOR; }\n`
+      `const FACTOR: i32 = 2;\nfn compute(x: i32): i32 { return x * FACTOR; }\n`
     );
     fs.writeFileSync(
       `${tmpDir}/beta.tide`,
-      `const FACTOR: i32 = 10;\nfunction compute(x: i32): i32 { return x + FACTOR; }\n`
+      `const FACTOR: i32 = 10;\nfn compute(x: i32): i32 { return x + FACTOR; }\n`
     );
     fs.writeFileSync(
       `${tmpDir}/main.tide`,
-      `import "alpha.tide" as a;\nimport "beta.tide" as b;\nfunction main(): void {\n  println(a.compute(5), b.compute(5), a.FACTOR + b.FACTOR);\n}\n`
+      `import "alpha.tide" as a;\nimport "beta.tide" as b;\nfn main(): void {\n  println(a.compute(5), b.compute(5), a.FACTOR + b.FACTOR);\n}\n`
     );
 
     const { ast, odin } = compileTideFile(`${tmpDir}/main.tide`);
@@ -1035,10 +1036,10 @@ describe("Tide v1.0 — Reference Interpreter & Differential Verification", () =
       const n = 2 + Math.floor(rand() * 6);
       const src = `
         struct Acc { total: i32; }
-        function step(acc: &mut Acc, v: i32): void {
+        fn step(acc: &mut Acc, v: i32): void {
           acc.total += v;
         }
-        function main(): void {
+        fn main(): void {
           var acc: Acc = Acc { total: ${a} };
           arena scratch(4096) {
             var arr: i32[] = alloc(scratch, i32, ${n});
@@ -1074,7 +1075,7 @@ describe("Tide v1.0 — Reference Interpreter & Differential Verification", () =
 describe("Tide v1.1 — Language-Complete Core", () => {
   test("char literals, string indexing, string slicing, and primitive match work natively", () => {
     const src = `
-      function count_words(s: string): i32 {
+      fn count_words(s: string): i32 {
         var words: i32 = 0;
         var in_word: bool = false;
         for (var i: i32 = 0; i < s.len; i += 1) {
@@ -1097,7 +1098,7 @@ describe("Tide v1.1 — Language-Complete Core", () => {
         return words;
       }
 
-      function main(): void {
+      fn main(): void {
         let text: string = "hello tide\\nworld";
         let first: string = text[0..5];
         println(first, count_words(text));
@@ -1121,7 +1122,7 @@ describe("Tide v1.1 — Language-Complete Core", () => {
   test("INV-5: rejects non-exhaustive primitive match without default", () => {
     expectInvariant(
       `
-      function main(): void {
+      fn main(): void {
         let x: i32 = 1;
         match (x) {
           case 1 {}
@@ -1133,16 +1134,16 @@ describe("Tide v1.1 — Language-Complete Core", () => {
     );
   });
 
-  test("pure C function pointers (fn(T1, T2): R) work in interpreter and native Odin", () => {
+  test("pure C fn pointers (fn(T1, T2): R) work in interpreter and native Odin", () => {
     const src = `
-      function add(a: i32, b: i32): i32 { return a + b; }
-      function mul(a: i32, b: i32): i32 { return a * b; }
+      fn add(a: i32, b: i32): i32 { return a + b; }
+      fn mul(a: i32, b: i32): i32 { return a * b; }
 
-      function apply(x: i32, y: i32, op: fn(i32, i32): i32): i32 {
+      fn apply(x: i32, y: i32, op: fn(i32, i32): i32): i32 {
         return op(x, y);
       }
 
-      function main(): void {
+      fn main(): void {
         let f: fn(i32, i32): i32 = mul;
         println(apply(3, 4, add), apply(3, 4, f));
       }
@@ -1165,7 +1166,7 @@ describe("Tide v1.1 — Language-Complete Core", () => {
 
   test("Arena parameters (&mut Arena) allow helpers to allocate safely and forbid escaping", () => {
     const src = `
-      function sum_squares(a: &mut Arena, n: i32): i32 {
+      fn sum_squares(a: &mut Arena, n: i32): i32 {
         var buf: i32[] = alloc(a, i32, n);
         var total: i32 = 0;
         for (var i: i32 = 0; i < buf.len; i += 1) {
@@ -1175,7 +1176,7 @@ describe("Tide v1.1 — Language-Complete Core", () => {
         return total;
       }
 
-      function main(): void {
+      fn main(): void {
         arena scratch(4096) {
           println(sum_squares(&mut scratch, 5));
         }
@@ -1200,7 +1201,7 @@ describe("Tide v1.1 — Language-Complete Core", () => {
     // INV-4: slice allocated from &mut Arena cannot escape into &mut i32[] param
     expectInvariant(
       `
-      function bad_escape(a: &mut Arena, out: &mut i32[]): void {
+      fn bad_escape(a: &mut Arena, out: &mut i32[]): void {
         var buf: i32[] = alloc(a, i32, 4);
         out = buf;
       }
@@ -1211,7 +1212,7 @@ describe("Tide v1.1 — Language-Complete Core", () => {
 
   test("bitwise compound assignments (%=, &=, |=, ^=, <<=, >>=) match between interpreter and Odin", () => {
     const src = `
-      function main(): void {
+      fn main(): void {
         var x: i32 = 15;
         x &= 6;
         x |= 8;
@@ -1270,15 +1271,15 @@ describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
       `
       const SECRET_KEY: i32 = 999;
       pub const PUBLIC_ID: i32 = 42;
-      function internal_helper(x: i32): i32 { return x + SECRET_KEY; }
-      pub function public_api(x: i32): i32 { return internal_helper(x); }
+      fn internal_helper(x: i32): i32 { return x + SECRET_KEY; }
+      pub fn public_api(x: i32): i32 { return internal_helper(x); }
       `
     );
 
     // Valid: only accesses `pub` symbols
     fs.writeFileSync(
       `${tmpDir}/ok.tide`,
-      `import "vault.tide" as v;\nfunction main(): i32 { return v.public_api(1) + v.PUBLIC_ID; }\n`
+      `import "vault.tide" as v;\nfn main(): i32 { return v.public_api(1) + v.PUBLIC_ID; }\n`
     );
     const okRes = runTideFile(`${tmpDir}/ok.tide`);
     expect(okRes.exitValue).toBe(1042);
@@ -1286,26 +1287,26 @@ describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
     // Invalid: calls private function `internal_helper`
     fs.writeFileSync(
       `${tmpDir}/bad_fn.tide`,
-      `import "vault.tide" as v;\nfunction main(): i32 { return v.internal_helper(1); }\n`
+      `import "vault.tide" as v;\nfn main(): i32 { return v.internal_helper(1); }\n`
     );
     expect(() => compileTideFile(`${tmpDir}/bad_fn.tide`)).toThrow(LoadError);
 
     // Invalid: accesses private const `SECRET_KEY`
     fs.writeFileSync(
       `${tmpDir}/bad_const.tide`,
-      `import "vault.tide" as v;\nfunction main(): i32 { return v.SECRET_KEY; }\n`
+      `import "vault.tide" as v;\nfn main(): i32 { return v.SECRET_KEY; }\n`
     );
     expect(() => compileTideFile(`${tmpDir}/bad_const.tide`)).toThrow(LoadError);
   });
 
   test("multi-error verification collects and formats all errors in a single pass", () => {
     const src = `
-      function f1(): void {
+      fn f1(): void {
         let x: i32 = 10;
         x = 20;
       }
-      function f2(a: &i32, b: &mut i32): void {}
-      function main(): i32 {
+      fn f2(a: &i32, b: &mut i32): void {}
+      fn main(): i32 {
         var y: i32 = 5;
         f2(&y, &mut y);
       }
@@ -1336,7 +1337,7 @@ describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
         active: bool;
       }
 
-      function main(): void {
+      fn main(): void {
         let u: User = json_parse(User, "{\\"id\\":7,\\"name\\":\\"Tide\\",\\"active\\":true}");
         let encoded_struct: string = json(u);
         let inline_obj: string = json {
@@ -1371,14 +1372,14 @@ describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
       struct Inner { val: i32; }
       struct Outer { items: [2]Inner; }
 
-      function bump(x: &mut Inner, delta: i32): void {
+      fn bump(x: &mut Inner, delta: i32): void {
         x.val += delta;
       }
-      function read_val(x: &Inner): i32 {
+      fn read_val(x: &Inner): i32 {
         return x.val;
       }
 
-      function main(): void {
+      fn main(): void {
         var o = Outer { items: [Inner { val: 10 }, Inner { val: 20 }] };
         for (var i = 0; i < 2; i += 1) {
           bump(&mut o.items[i], 5);
@@ -1406,8 +1407,8 @@ describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
       `
       struct Inner { val: i32; }
       struct Outer { a: Inner; b: Inner; }
-      function clash(x: &Inner, y: &mut Inner): void {}
-      function main(): void {
+      fn clash(x: &Inner, y: &mut Inner): void {}
+      fn main(): void {
         var o = Outer { a: Inner { val: 1 }, b: Inner { val: 2 } };
         clash(&o.a, &mut o.b);
       }
@@ -1418,7 +1419,7 @@ describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
 
   test("for..of loops and string interpolation match between interpreter and native Odin", () => {
     const src = `
-      function main(): void {
+      fn main(): void {
         let nums: [4]i32 = [10, 20, 30, 40];
         var sum = 0;
         for (let i, n of nums) {
@@ -1445,16 +1446,16 @@ describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
   }, 15_000);
 
   test("tide fmt normalizes indentation while preserving comments", () => {
-    const messy = `// Header comment\nfunction main(): void {\nlet x = 10;\nif (x > 5) {\nprintln(x);\n}\n}\n`;
+    const messy = `// Header comment\nfn main(): void {\nlet x = 10;\nif (x > 5) {\nprintln(x);\n}\n}\n`;
     const formatted = formatTideSource(messy);
     expect(formatted).toBe(
-      `// Header comment\nfn main(): void {\n    let x = 10;\n    if (x > 5) {\n        println(x);\n    }\n}\n`
+      `// Header comment\nfn main(): void {\n    let x = 10;\n    if x > 5 {\n        println(x);\n    }\n}\n`
     );
   });
 
   test("native test blocks and assert() built-in execute in isolation", () => {
     const src = `
-      function add(a: i32, b: i32): i32 {
+      fn add(a: i32, b: i32): i32 {
         return a + b;
       }
 
@@ -1490,7 +1491,7 @@ describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
       isolate BadIso {
         buf: i32[];
       }
-      function main(): void {}
+      fn main(): void {}
       `,
       "INV-1"
     );
@@ -1501,7 +1502,7 @@ describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
       isolate Sink {
         on (x: i32) {}
       }
-      function main(): void {
+      fn main(): void {
         arena a(128) {
           let target: i64 = 1;
           var s = alloc(a, i32, 4);
@@ -1526,7 +1527,7 @@ describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
           send(self.w, 123);
         }
       }
-      function main(): void {
+      fn main(): void {
         run_isolates(1, Boss);
       }
       `,
@@ -1561,7 +1562,7 @@ describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
     expectInvariant(
       `
       struct Box<T> { val: T; }
-      function main(): void {
+      fn main(): void {
         let b = Box<i32, string> { val: 1 };
       }
       `,
@@ -1572,12 +1573,12 @@ describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
     expectInvariant(
       `
       struct Box<T> { val: T; }
-      function swap_box<T>(a: &mut Box<T>, b: &mut Box<T>): void {
+      fn swap_box<T>(a: &mut Box<T>, b: &mut Box<T>): void {
         let tmp = a.val;
         a.val = b.val;
         b.val = tmp;
       }
-      function main(): void {
+      fn main(): void {
         var x = Box<i32> { val: 1 };
         swap_box<i32>(&mut x, &mut x);
       }
@@ -1603,12 +1604,12 @@ describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
         Ok: T;
         Err: E;
       }
-      function swap_box<T>(a: &mut Box<T>, b: &mut Box<T>): void {
+      fn swap_box<T>(a: &mut Box<T>, b: &mut Box<T>): void {
         let tmp = a.val;
         a.val = b.val;
         b.val = tmp;
       }
-      function main(): void {
+      fn main(): void {
         var a = Box<i32> { val: 10 };
         var b = Box<i32> { val: 32 };
         swap_box<i32>(&mut a, &mut b);
@@ -1639,7 +1640,7 @@ describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
     // INV-3: mutating outer scalar inside `parallel for` is a data race
     expectInvariant(
       `
-      function main(): void {
+      fn main(): void {
         let nums: [4]i32 = [1, 2, 3, 4];
         var sum = 0;
         parallel for (let i, n of nums) {
@@ -1654,8 +1655,8 @@ describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
     expectInvariant(
       `
       struct Box { v: i32; }
-      function inc(b: &mut Box): void { b.v += 1; }
-      function main(): void {
+      fn inc(b: &mut Box): void { b.v += 1; }
+      fn main(): void {
         var b = Box { v: 0 };
         parallel {
           task inc(&mut b);
@@ -1670,9 +1671,9 @@ describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
     expectInvariant(
       `
       struct Box { v: i32; }
-      function inc(b: &mut Box): void { b.v += 1; }
-      function read(b: &Box): void { println(b.v); }
-      function main(): void {
+      fn inc(b: &mut Box): void { b.v += 1; }
+      fn read(b: &Box): void { println(b.v); }
+      fn main(): void {
         var b = Box { v: 0 };
         parallel {
           task inc(&mut b);
@@ -1686,7 +1687,7 @@ describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
     // INV-5: break inside `parallel for` is forbidden
     expectInvariant(
       `
-      function main(): void {
+      fn main(): void {
         var nums: [4]i32 = [1, 2, 3, 4];
         parallel for (let i, n of nums) {
           if (n == 2) { break; }
@@ -1700,14 +1701,14 @@ describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
     // Differential check: parallel for + parallel tasks match identically between interpreter and native Odin
     const src = `
       struct Out { val: i32; }
-      function sum_half(arr: &i32[], lo: i32, hi: i32, out: &mut Out): void {
+      fn sum_half(arr: &i32[], lo: i32, hi: i32, out: &mut Out): void {
         var acc = 0;
         for (var i = lo; i < hi; i += 1) {
           acc += arr[i];
         }
         out.val = acc;
       }
-      function main(): void {
+      fn main(): void {
         arena a(4096) {
           var data = alloc(a, i32, 64);
           let factor = 3;
@@ -1763,10 +1764,10 @@ describe("Tide v2.0 — Language Ergonomics", () => {
 
   test("raw backtick strings, nested quotes in interpolation, and string + concatenation", () => {
     const src = `
-      function wrap(s: string): string {
+      fn wrap(s: string): string {
         return "[" + s + "]";
       }
-      function main(): void {
+      fn main(): void {
         let raw = \`{"hello": "world", "escaped": \\n}\`;
         let multi = \`line1
 line2\`;
@@ -1792,20 +1793,20 @@ line2\`;
         Err: E;
       }
 
-      function parse_pos(n: i32): Result<i32, string> {
+      fn parse_pos(n: i32): Result<i32, string> {
         if (n <= 0) {
           return Err("must be positive");
         }
         return Ok(n * 2);
       }
 
-      function compute(a: i32, b: i32): Result<i32, string> {
+      fn compute(a: i32, b: i32): Result<i32, string> {
         let x = parse_pos(a)?;
         let y = parse_pos(b)?;
         return Ok(x + y);
       }
 
-      function main(): void {
+      fn main(): void {
         match (compute(3, 4)) {
           case Ok(v) { println("ok=\${v}"); }
           case Err(e) { println("err=\${e}"); }
@@ -1821,7 +1822,7 @@ line2\`;
 
   test("first-class Json dot/index/coalesce access and built-in string methods", () => {
     const src = `
-      function main(): void {
+      fn main(): void {
         let raw = \`{"user":{"slug":"  My-App  ","age":29,"active":true},"items":[{"name":"alpha"},{"name":"beta"}]}\`;
         let doc = json_from(raw);
         let slug = doc.user.slug.trim().lower();
@@ -1863,24 +1864,24 @@ line2\`;
       }
 
       impl Counter {
-        function add(&mut self, delta: i32): void {
+        fn add(&mut self, delta: i32): void {
           self.value += delta;
         }
-        function get(&self): i32 {
+        fn get(&self): i32 {
           return self.value;
         }
-        function bump_twice(&mut self): void {
+        fn bump_twice(&mut self): void {
           // Auto-reborrow &mut self into another &mut Counter call
           helper_inc(self, 3);
           self.add(2);
         }
       }
 
-      function helper_inc(c: &mut Counter, d: i32): void {
+      fn helper_inc(c: &mut Counter, d: i32): void {
         c.value += d;
       }
 
-      function main(): void {
+      fn main(): void {
         var c = Counter {};
         c.bump_twice();
         println(c.get());
@@ -1893,9 +1894,9 @@ line2\`;
       `
       struct Counter { value: i32 = 0; }
       impl Counter {
-        function inc(&mut self): void { self.value += 1; }
+        fn inc(&mut self): void { self.value += 1; }
       }
-      function main(): void {
+      fn main(): void {
         let c = Counter {};
         c.inc();
       }
@@ -1907,9 +1908,9 @@ line2\`;
     expectInvariant(
       `
       struct Counter { value: i32 = 0; }
-      function mut_it(c: &mut Counter): void { c.value += 1; }
-      function bad(c: &Counter): void { mut_it(c); }
-      function main(): void {
+      fn mut_it(c: &mut Counter): void { c.value += 1; }
+      fn bad(c: &Counter): void { mut_it(c); }
+      fn main(): void {
         let c = Counter {};
         bad(&c);
       }
@@ -1926,11 +1927,11 @@ line2\`;
         debug: bool = false;
       }
 
-      function side_effect(): i32 {
+      fn side_effect(): i32 {
         return 99;
       }
 
-      function label(code: string): string {
+      fn label(code: string): string {
         match (code) {
           case "ok" { return "green"; }
           case "warn" { return "yellow"; }
@@ -1938,7 +1939,7 @@ line2\`;
         }
       }
 
-      function main(): void {
+      fn main(): void {
         _ = side_effect();
         let port = 9090;
         let c1 = Config { port };
@@ -1965,7 +1966,7 @@ line2\`;
     const mainFile = path.join(tmpDir, "main.tide");
     fs.writeFileSync(
       mainFile,
-      `function main(): void {\n  let msg = @embed("greeting.txt");\n  println(msg);\n}\n`,
+      `fn main(): void {\n  let msg = @embed("greeting.txt");\n  println(msg);\n}\n`,
       "utf8"
     );
     const { ast, odin } = compileTideFile(mainFile);

@@ -20,31 +20,31 @@ union ParseResult {
     Empty;
 }
 
-extern function abs(x: i32): i32;
+extern fn abs(x: i32): i32;
 
-function safe_divide(a: i32, b: i32): ParseResult {
-    if (b == 0) {
+fn safe_divide(a: i32, b: i32): ParseResult {
+    if b == 0 {
         return ParseResult.Err(1);
     }
     return ParseResult.Ok(a / b);
 }
 
-function sum_slice(nums: &i32[]): i32 {
+fn sum_slice(nums: &i32[]): i32 {
     var total: i32 = 0;
-    for (var i: i32 = 0; i < nums.len; i += 1) {
-        if (nums[i] < 0) {
+    for var i: i32 = 0; i < nums.len; i += 1 {
+        if nums[i] < 0 {
             continue;
         }
         total += nums[i];
-        if (total > 1000) {
+        if total > 1000 {
             break;
         }
     }
     return total;
 }
 
-function mode_scale(m: Mode): f32 {
-    match (m) {
+fn mode_scale(m: Mode): f32 {
+    match m {
         case Fast {
             return 1.0;
         }
@@ -54,7 +54,7 @@ function mode_scale(m: Mode): f32 {
     }
 }
 
-function main(): i32 {
+fn main(): i32 {
     // Fixed-size stack array using top-level const
     var samples: [MAX_SAMPLES]i32 = [10, -5, 20, 30];
     let head: i32[] = samples[0..3];
@@ -66,7 +66,7 @@ function main(): i32 {
 
     // Tagged union + exhaustive match
     let res: ParseResult = safe_divide(abs(-100), 4);
-    match (res) {
+    match res {
         case Ok(val) {
             println("Result:", val, "Scaled:", scaled, "Mask:", mask);
         }

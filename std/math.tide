@@ -1,44 +1,44 @@
 // Tide Standard Library — Math (backed directly by Odin's `core:math`)
 
-extern "core:math" function sqrt_f64(x: f64): f64 as math_sqrt;
-extern "core:math" function sqrt_f32(x: f32): f32 as math_sqrt_f32;
-extern "core:math" function pow_f64(x: f64, y: f64): f64 as math_pow;
-extern "core:math" function sin_f64(x: f64): f64 as math_sin;
-extern "core:math" function cos_f64(x: f64): f64 as math_cos;
-extern "core:math" function floor_f64(x: f64): f64 as math_floor;
-extern "core:math" function ceil_f64(x: f64): f64 as math_ceil;
-extern "core:math" function round_f64(x: f64): f64 as math_round;
-extern "core:math" function abs_f64(x: f64): f64 as math_abs_f64;
+extern "core:math" fn sqrt_f64(x: f64): f64 as math_sqrt;
+extern "core:math" fn sqrt_f32(x: f32): f32 as math_sqrt_f32;
+extern "core:math" fn pow_f64(x: f64, y: f64): f64 as math_pow;
+extern "core:math" fn sin_f64(x: f64): f64 as math_sin;
+extern "core:math" fn cos_f64(x: f64): f64 as math_cos;
+extern "core:math" fn floor_f64(x: f64): f64 as math_floor;
+extern "core:math" fn ceil_f64(x: f64): f64 as math_ceil;
+extern "core:math" fn round_f64(x: f64): f64 as math_round;
+extern "core:math" fn abs_f64(x: f64): f64 as math_abs_f64;
 
 const MATH_PI: f64 = 3.141592653589793;
 const MATH_TAU: f64 = 6.283185307179586;
 
-function math_abs_i32(x: i32): i32 {
-    if (x < 0) {
+fn math_abs_i32(x: i32): i32 {
+    if x < 0 {
         return -x;
     }
     return x;
 }
 
-function math_min_i32(a: i32, b: i32): i32 {
-    if (a < b) {
+fn math_min_i32(a: i32, b: i32): i32 {
+    if a < b {
         return a;
     }
     return b;
 }
 
-function math_max_i32(a: i32, b: i32): i32 {
-    if (a > b) {
+fn math_max_i32(a: i32, b: i32): i32 {
+    if a > b {
         return a;
     }
     return b;
 }
 
-function math_clamp_i32(x: i32, lo: i32, hi: i32): i32 {
-    if (x < lo) {
+fn math_clamp_i32(x: i32, lo: i32, hi: i32): i32 {
+    if x < lo {
         return lo;
     }
-    if (x > hi) {
+    if x > hi {
         return hi;
     }
     return x;

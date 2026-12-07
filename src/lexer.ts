@@ -10,7 +10,6 @@ export type TokenKind =
   | "kw_enum"
   | "kw_union"
   | "kw_extern"
-  | "kw_function"
   | "kw_let"
   | "kw_var"
   | "kw_if"
@@ -113,7 +112,6 @@ const KEYWORDS: Record<string, TokenKind> = {
   enum: "kw_enum",
   union: "kw_union",
   extern: "kw_extern",
-  function: "kw_function",
   let: "kw_let",
   var: "kw_var",
   if: "kw_if",

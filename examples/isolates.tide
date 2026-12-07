@@ -10,7 +10,7 @@ isolate Worker {
     total: i32;
 
     on (msg: CounterMsg) {
-        match (msg) {
+        match msg {
             case Add(n) {
                 self.total += n;
                 send(sender, CounterMsg.Add(self.total));
@@ -35,10 +35,10 @@ isolate Coordinator {
     }
 
     on (msg: CounterMsg) {
-        match (msg) {
+        match msg {
             case Add(running_total) {
                 self.replies += 1;
-                if (self.replies == 3) {
+                if self.replies == 3 {
                     println("Coordinator received 3 replies, final =", running_total);
                     // Schedule shutdown via Tina's native Timer Wheel
                     after(5, 1);
@@ -49,13 +49,13 @@ isolate Coordinator {
     }
 
     on_timer (tag: i32) {
-        if (tag == 1) {
+        if tag == 1 {
             println("Timer fired (tag = 1), shutting down worker");
             send(self.worker, CounterMsg.Done);
         }
     }
 }
 
-function main(): void {
+fn main(): void {
     run_isolates(1, Coordinator);
 }

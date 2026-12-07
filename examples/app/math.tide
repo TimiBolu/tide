@@ -5,6 +5,6 @@ struct Vec2i {
     y: Scalar;
 }
 
-function add_vec(a: &Vec2i, b: &Vec2i): Vec2i {
+fn add_vec(a: &Vec2i, b: &Vec2i): Vec2i {
     return Vec2i { x: a.x + b.x, y: a.y + b.y };
 }

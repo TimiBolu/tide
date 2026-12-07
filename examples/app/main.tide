@@ -1,6 +1,6 @@
 import "math.tide";
 
-function main(): i32 {
+fn main(): i32 {
     defer println("cleanup: done");
     defer println("cleanup: closing");
 

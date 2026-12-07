@@ -317,8 +317,8 @@ export function initProject(targetDir: string, name?: string, isLib = false): vo
   const entryFile = path.join(absDir, entry);
   if (!fs.existsSync(entryFile)) {
     const content = isLib
-      ? `// ${pkgName} — Tide library\n\npub function hello(name: string): string {\n    return "Hello, \${name}!";\n}\n`
-      : `// ${pkgName} — Tide application\n\nfunction main(): i32 {\n    let msg = "Hello from ${pkgName}!";\n    println(msg);\n    return 0;\n}\n`;
+      ? `// ${pkgName} — Tide library\n\npub fn hello(name: string): string {\n    return "Hello, \${name}!";\n}\n`
+      : `// ${pkgName} — Tide application\n\nfn main(): i32 {\n    let msg = "Hello from ${pkgName}!";\n    println(msg);\n    return 0;\n}\n`;
     fs.writeFileSync(entryFile, content, "utf8");
   }
 

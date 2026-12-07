@@ -1,16 +1,16 @@
 // Tide Standard Library — TCP Networking & Arena String Helpers (backed by Odin `core:net`)
 
-extern "tide:tidenet" function listen(host: string, port: i32): i32 as net_listen;
-extern "tide:tidenet" function connect(host: string, port: i32): i32 as net_connect;
-extern "tide:tidenet" function set_timeout(sock: i32, timeout_ms: i32): bool as net_set_timeout;
-extern "tide:tidenet" function accept(listener: i32): i32 as net_accept;
-extern "tide:tidenet" function recv_bytes(client: i32, buf: &mut u8[]): i32 as net_recv;
-extern "tide:tidenet" function recv_line(client: i32): string as net_recv_line;
-extern "tide:tidenet" function recv_exact(client: i32, n: i32): string as net_recv_exact;
-extern "tide:tidenet" function last_ok(): bool as net_last_ok;
-extern "tide:tidenet" function send_str(client: i32, data: string): i32 as net_send;
-extern "tide:tidenet" function send_all(client: i32, data: string): i32 as net_send_all;
-extern "tide:tidenet" function close_sock(sock: i32): void as net_close;
-extern "tide:tidenet" function bytes_as_str(buf: &u8[], n: i32): string as bytes_to_str;
-extern "tide:tidenet" function str_cat(a: &mut Arena, s1: string, s2: string): string as str_concat;
-extern "tide:tidenet" function int_to_str(a: &mut Arena, n: i32): string as i32_to_str;
+extern "tide:tidenet" fn listen(host: string, port: i32): i32 as net_listen;
+extern "tide:tidenet" fn connect(host: string, port: i32): i32 as net_connect;
+extern "tide:tidenet" fn set_timeout(sock: i32, timeout_ms: i32): bool as net_set_timeout;
+extern "tide:tidenet" fn accept(listener: i32): i32 as net_accept;
+extern "tide:tidenet" fn recv_bytes(client: i32, buf: &mut u8[]): i32 as net_recv;
+extern "tide:tidenet" fn recv_line(client: i32): string as net_recv_line;
+extern "tide:tidenet" fn recv_exact(client: i32, n: i32): string as net_recv_exact;
+extern "tide:tidenet" fn last_ok(): bool as net_last_ok;
+extern "tide:tidenet" fn send_str(client: i32, data: string): i32 as net_send;
+extern "tide:tidenet" fn send_all(client: i32, data: string): i32 as net_send_all;
+extern "tide:tidenet" fn close_sock(sock: i32): void as net_close;
+extern "tide:tidenet" fn bytes_as_str(buf: &u8[], n: i32): string as bytes_to_str;
+extern "tide:tidenet" fn str_cat(a: &mut Arena, s1: string, s2: string): string as str_concat;
+extern "tide:tidenet" fn int_to_str(a: &mut Arena, n: i32): string as i32_to_str;

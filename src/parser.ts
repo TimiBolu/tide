@@ -189,7 +189,7 @@ class Parser {
         const d = this.parseExternFuncDecl();
         d.exported = exported;
         externs.push(d);
-      } else if (tok.kind === "kw_fn" || tok.kind === "kw_function") {
+      } else if (tok.kind === "kw_fn") {
         const d = this.parseFuncDecl();
         d.exported = exported;
         functions.push(d);
@@ -207,7 +207,7 @@ class Parser {
       } else {
         throw new ParseError(
           tok.span,
-          `Expected top-level declaration ('pub', 'import', 'const', 'type', 'struct', 'enum', 'union', 'extern', or 'function'), got '${tok.lexeme || tok.kind}'`
+          `Expected top-level declaration ('pub', 'import', 'const', 'type', 'struct', 'enum', 'union', 'extern', or 'fn'), got '${tok.lexeme || tok.kind}'`
         );
       }
     }
@@ -478,11 +478,7 @@ class Parser {
     if (this.check("string")) {
       odinPkg = this.advance().lexeme;
     }
-    if (this.check("kw_fn") || this.check("kw_function")) {
-      this.advance();
-    } else {
-      this.expect("kw_fn", "Expected 'fn' after 'extern'");
-    }
+    this.expect("kw_fn", "Expected 'fn' after 'extern'");
     const origName = this.expect("ident", "Expected extern function name").lexeme;
     this.expect("lparen", "Expected '(' after extern function name");
 
@@ -515,7 +511,7 @@ class Parser {
   }
 
   private parseFuncDecl(): FuncDecl {
-    const kw = this.check("kw_fn") ? this.advance() : this.expect("kw_function", "Expected 'fn'");
+    const kw = this.expect("kw_fn", "Expected 'fn'");
     const name = this.expect("ident", "Expected function name").lexeme;
     const { params: typeParams, bounds: typeBounds } = this.parseTypeParamsWithBounds();
     this.expect("lparen", "Expected '(' after function name");
@@ -1482,7 +1478,7 @@ class Parser {
       return { kind: "var", name: tok.lexeme, typeArgs, span: tok.span };
     }
 
-    if (tok.kind === "kw_fn" || tok.kind === "kw_function") {
+    if (tok.kind === "kw_fn") {
       return this.parseLambdaExpr();
     }
 
@@ -1595,9 +1591,7 @@ class Parser {
     const methods: TraitMethodSig[] = [];
     const selfPlaceholder: ValueType = { kind: "named", name: "Self" };
     while (!this.check("rbrace") && !this.check("eof")) {
-      const fnKw = this.check("kw_fn")
-        ? this.advance()
-        : this.expect("kw_function", "Expected 'fn' inside 'trait' declaration");
+      const fnKw = this.expect("kw_fn", "Expected 'fn' inside 'trait' declaration");
       const mName = this.expect("ident", "Expected trait method name").lexeme;
       this.expect("lparen", "Expected '(' after trait method name");
       const params: ParamDecl[] = [];
@@ -1648,9 +1642,7 @@ class Parser {
     const methods: FuncDecl[] = [];
     while (!this.check("rbrace") && !this.check("eof")) {
       const exported = Boolean(this.match("kw_pub"));
-      const fnKw = this.check("kw_fn")
-        ? this.advance()
-        : this.expect("kw_function", "Expected 'fn' inside 'impl' block");
+      const fnKw = this.expect("kw_fn", "Expected 'fn' inside 'impl' block");
       const mName = this.expect("ident", "Expected method name").lexeme;
       const { params: mTypeParams, bounds: mTypeBounds } = this.parseTypeParamsWithBounds();
       const typeParams =

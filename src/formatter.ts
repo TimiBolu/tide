@@ -266,9 +266,6 @@ function stripControlFlowParens(code: string): string {
  */
 function normalizeCodeSpacing(segments: Segment[]): string {
   return withPlaceholders(segments, (combined, placeholders) => {
-    // Canonicalize `function` declaration keyword to `fn`
-    combined = combined.replace(/\bfunction\b/g, "fn");
-
     // Strip redundant outer parens on `if (...) {`, `while (...) {`, `for (...) {`, `match (...) {`
     combined = stripControlFlowParens(combined);
 
@@ -300,8 +297,8 @@ function normalizeCodeSpacing(segments: Segment[]): string {
     // Space after `:` in type annotations and object fields (not `::`)
     combined = combined.replace(/([^:]): *([^:\s])/g, "$1: $2");
 
-    // Ensure single space before `{` when preceded by `)`, identifier, or `]`
-    combined = combined.replace(/([a-zA-Z0-9_)\]])\{/g, "$1 {");
+    // Ensure single space before `{` when preceded by `)`, identifier, `]`, or protected literal placeholder
+    combined = combined.replace(/([a-zA-Z0-9_)\]\uE001])\{/g, "$1 {");
 
     // Prettier-style interior spaces for non-empty single-line `{ ... }`
     combined = combined.replace(/\{([^\s}])/g, "{ $1");

@@ -44,35 +44,43 @@ union EvalResult {
 }
 
 // Pure C function-pointer binary operations
-function op_add(a: i32, b: i32): i32 { return a + b; }
-function op_sub(a: i32, b: i32): i32 { return a - b; }
-function op_mul(a: i32, b: i32): i32 { return a * b; }
+fn op_add(a: i32, b: i32): i32 {
+    return a + b;
+}
 
-function apply_op(a: i32, b: i32, op: fn(i32, i32): i32): i32 {
+fn op_sub(a: i32, b: i32): i32 {
+    return a - b;
+}
+
+fn op_mul(a: i32, b: i32): i32 {
+    return a * b;
+}
+
+fn apply_op(a: i32, b: i32, op: fn(i32, i32): i32): i32 {
     return op(a, b);
 }
 
-function is_digit(ch: u8): bool {
+fn is_digit(ch: u8): bool {
     return ch >= '0' && ch <= '9';
 }
 
 // Byte-level tokenizer writing into caller's bounds-checked slice
-function tokenize(src: string, out: &mut Token[]): i32 {
+fn tokenize(src: string, out: &mut Token[]): i32 {
     var i: Pos = 0;
     var n: i32 = 0;
 
-    while (i < src.len && n < out.len - 1) {
+    while i < src.len && n < out.len - 1 {
         let ch: u8 = src[i];
 
-        if (ch == ' ' || ch == '\t' || ch == '\n') {
+        if ch == ' ' || ch == '\t' || ch == '\n' {
             i += 1;
             continue;
         }
 
-        if (is_digit(ch)) {
+        if is_digit(ch) {
             let start: Pos = i;
             var val: i32 = 0;
-            while (i < src.len && is_digit(src[i])) {
+            while i < src.len && is_digit(src[i]) {
                 let d: i32 = (src[i] - '0') as i32;
                 val = val * 10 + d;
                 i += 1;
@@ -84,7 +92,7 @@ function tokenize(src: string, out: &mut Token[]): i32 {
 
         let start: Pos = i;
         i += 1;
-        match (ch) {
+        match ch {
             case '+' {
                 out[n] = Token { kind: TokKind.Plus, int_val: 0, lexeme: src[start..i] };
                 n += 1;
@@ -120,9 +128,9 @@ function tokenize(src: string, out: &mut Token[]): i32 {
 }
 
 // Recursive-descent parser: expr -> term (('+' | '-') term)*
-function parse_primary(tokens: &Token[], st: &mut ParserState): EvalResult {
+fn parse_primary(tokens: &Token[], st: &mut ParserState): EvalResult {
     let tok: Token = tokens[st.pos];
-    match (tok.kind) {
+    match tok.kind {
         case Int {
             st.pos += 1;
             return EvalResult.Ok(tok.int_val);
@@ -130,18 +138,24 @@ function parse_primary(tokens: &Token[], st: &mut ParserState): EvalResult {
         case Minus {
             st.pos += 1;
             let inner: EvalResult = parse_primary(&tokens, &mut st);
-            match (inner) {
-                case Ok(v) { return EvalResult.Ok(-v); }
-                case Err(msg) { return EvalResult.Err(msg); }
+            match inner {
+                case Ok(v) {
+                    return EvalResult.Ok(-v);
+                }
+                case Err(msg) {
+                    return EvalResult.Err(msg);
+                }
             }
         }
         case LParen {
             st.pos += 1;
             let inner: EvalResult = parse_expr(&tokens, &mut st);
-            match (inner) {
-                case Err(msg) { return EvalResult.Err(msg); }
+            match inner {
+                case Err(msg) {
+                    return EvalResult.Err(msg);
+                }
                 case Ok(v) {
-                    if (tokens[st.pos].kind != TokKind.RParen) {
+                    if tokens[st.pos].kind != TokKind.RParen {
                         return EvalResult.Err("expected ')'");
                     }
                     st.pos += 1;
@@ -155,27 +169,35 @@ function parse_primary(tokens: &Token[], st: &mut ParserState): EvalResult {
     }
 }
 
-function parse_term(tokens: &Token[], st: &mut ParserState): EvalResult {
+fn parse_term(tokens: &Token[], st: &mut ParserState): EvalResult {
     let first: EvalResult = parse_primary(&tokens, &mut st);
     var acc: i32 = 0;
-    match (first) {
-        case Ok(v) { acc = v; }
-        case Err(msg) { return EvalResult.Err(msg); }
+    match first {
+        case Ok(v) {
+            acc = v;
+        }
+        case Err(msg) {
+            return EvalResult.Err(msg);
+        }
     }
 
-    while (tokens[st.pos].kind == TokKind.Star || tokens[st.pos].kind == TokKind.Slash) {
+    while tokens[st.pos].kind == TokKind.Star || tokens[st.pos].kind == TokKind.Slash {
         let op_kind: TokKind = tokens[st.pos].kind;
         st.pos += 1;
         let rhs_res: EvalResult = parse_primary(&tokens, &mut st);
         var rhs: i32 = 0;
-        match (rhs_res) {
-            case Ok(v) { rhs = v; }
-            case Err(msg) { return EvalResult.Err(msg); }
+        match rhs_res {
+            case Ok(v) {
+                rhs = v;
+            }
+            case Err(msg) {
+                return EvalResult.Err(msg);
+            }
         }
-        if (op_kind == TokKind.Star) {
+        if op_kind == TokKind.Star {
             acc = apply_op(acc, rhs, op_mul);
         } else {
-            if (rhs == 0) {
+            if rhs == 0 {
                 return EvalResult.Err("division by zero");
             }
             acc /= rhs;
@@ -184,24 +206,32 @@ function parse_term(tokens: &Token[], st: &mut ParserState): EvalResult {
     return EvalResult.Ok(acc);
 }
 
-function parse_expr(tokens: &Token[], st: &mut ParserState): EvalResult {
+fn parse_expr(tokens: &Token[], st: &mut ParserState): EvalResult {
     let first: EvalResult = parse_term(&tokens, &mut st);
     var acc: i32 = 0;
-    match (first) {
-        case Ok(v) { acc = v; }
-        case Err(msg) { return EvalResult.Err(msg); }
+    match first {
+        case Ok(v) {
+            acc = v;
+        }
+        case Err(msg) {
+            return EvalResult.Err(msg);
+        }
     }
 
-    while (tokens[st.pos].kind == TokKind.Plus || tokens[st.pos].kind == TokKind.Minus) {
+    while tokens[st.pos].kind == TokKind.Plus || tokens[st.pos].kind == TokKind.Minus {
         let op_kind: TokKind = tokens[st.pos].kind;
         st.pos += 1;
         let rhs_res: EvalResult = parse_term(&tokens, &mut st);
         var rhs: i32 = 0;
-        match (rhs_res) {
-            case Ok(v) { rhs = v; }
-            case Err(msg) { return EvalResult.Err(msg); }
+        match rhs_res {
+            case Ok(v) {
+                rhs = v;
+            }
+            case Err(msg) {
+                return EvalResult.Err(msg);
+            }
         }
-        if (op_kind == TokKind.Plus) {
+        if op_kind == TokKind.Plus {
             acc = apply_op(acc, rhs, op_add);
         } else {
             acc = apply_op(acc, rhs, op_sub);
@@ -211,16 +241,16 @@ function parse_expr(tokens: &Token[], st: &mut ParserState): EvalResult {
 }
 
 // Helper allocating its token slice from caller's &mut Arena
-function eval_line(a: &mut Arena, expr_str: string): EvalResult {
+fn eval_line(a: &mut Arena, expr_str: string): EvalResult {
     var tokens: Token[] = alloc(a, Token, MAX_TOKENS);
     let count: i32 = tokenize(expr_str, &mut tokens);
     var st: ParserState = ParserState { pos: 0, count: count };
     return parse_expr(&tokens, &mut st);
 }
 
-function run_case(a: &mut Arena, expr_str: string): void {
+fn run_case(a: &mut Arena, expr_str: string): void {
     let res: EvalResult = eval_line(&mut a, expr_str);
-    match (res) {
+    match res {
         case Ok(val) {
             println(expr_str, "=", val, "(sqrt_abs:", math_floor(math_sqrt(math_abs_i32(val) as f64)), ")");
         }
@@ -230,7 +260,7 @@ function run_case(a: &mut Arena, expr_str: string): void {
     }
 }
 
-function main(): i32 {
+fn main(): i32 {
     defer println("[done] arena memory reclaimed in O(1)");
 
     arena scratch(16384) {

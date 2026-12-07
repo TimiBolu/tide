@@ -1,35 +1,35 @@
 // Tide Standard Library — HTTP/1.1 Server & Router (backed by `runtime/tidehttp`)
 
 // Server lifecycle
-extern "tide:tidehttp" function serve(host: string, port: i32, shards: i32, handler: fn(i32): void): void as http_serve;
-extern "tide:tidehttp" function listen(host: string, port: i32): i32 as http_listen;
-extern "tide:tidehttp" function close_server(server: i32): void as http_close;
-extern "tide:tidehttp" function next_request(server: i32): i32 as http_next;
-extern "tide:tidehttp" function finish_request(req: i32): void as http_finish;
-extern "tide:tidehttp" function uptime_ms(): i32 as http_uptime_ms;
-extern "tide:tidehttp" function total_requests(): i32 as http_total_requests;
+extern "tide:tidehttp" fn serve(host: string, port: i32, shards: i32, handler: fn(i32): void): void as http_serve;
+extern "tide:tidehttp" fn listen(host: string, port: i32): i32 as http_listen;
+extern "tide:tidehttp" fn close_server(server: i32): void as http_close;
+extern "tide:tidehttp" fn next_request(server: i32): i32 as http_next;
+extern "tide:tidehttp" fn finish_request(req: i32): void as http_finish;
+extern "tide:tidehttp" fn uptime_ms(): i32 as http_uptime_ms;
+extern "tide:tidehttp" fn total_requests(): i32 as http_total_requests;
 
 // Routing & request inspection
-extern "tide:tidehttp" function match_route(req: i32, method: string, pattern: string): bool as req_match;
-extern "tide:tidehttp" function req_method(req: i32): string as req_method;
-extern "tide:tidehttp" function req_path(req: i32): string as req_path;
-extern "tide:tidehttp" function req_body(req: i32): string as req_body;
-extern "tide:tidehttp" function req_param(req: i32, key: string): string as req_param;
-extern "tide:tidehttp" function req_param_i32(req: i32, key: string): i32 as req_param_i32;
-extern "tide:tidehttp" function req_query(req: i32, key: string): string as req_query;
-extern "tide:tidehttp" function req_header(req: i32, key: string): string as req_header;
-extern "tide:tidehttp" function req_cookie(req: i32, name: string): string as req_cookie;
-extern "tide:tidehttp" function req_json_has(req: i32, key: string): bool as req_json_has;
+extern "tide:tidehttp" fn match_route(req: i32, method: string, pattern: string): bool as req_match;
+extern "tide:tidehttp" fn req_method(req: i32): string as req_method;
+extern "tide:tidehttp" fn req_path(req: i32): string as req_path;
+extern "tide:tidehttp" fn req_body(req: i32): string as req_body;
+extern "tide:tidehttp" fn req_param(req: i32, key: string): string as req_param;
+extern "tide:tidehttp" fn req_param_i32(req: i32, key: string): i32 as req_param_i32;
+extern "tide:tidehttp" fn req_query(req: i32, key: string): string as req_query;
+extern "tide:tidehttp" fn req_header(req: i32, key: string): string as req_header;
+extern "tide:tidehttp" fn req_cookie(req: i32, name: string): string as req_cookie;
+extern "tide:tidehttp" fn req_json_has(req: i32, key: string): bool as req_json_has;
 
 // Non-blocking outbound HTTP inside http_serve handlers (Tina reactor)
-extern "tide:tidehttp" function fetch(
+extern "tide:tidehttp" fn fetch(
     req: i32,
     host: string,
     port: i32,
     path: string,
     cb: fn(i32, i32, string): void
 ): void as http_fetch;
-extern "tide:tidehttp" function fetch_post(
+extern "tide:tidehttp" fn fetch_post(
     req: i32,
     host: string,
     port: i32,
@@ -39,11 +39,11 @@ extern "tide:tidehttp" function fetch_post(
 ): void as http_fetch_post;
 
 // Response writers
-extern "tide:tidehttp" function res_set_header(req: i32, name: string, value: string): void as res_set_header;
-extern "tide:tidehttp" function res_json(req: i32, status: i32, body: string): void as res_json;
-extern "tide:tidehttp" function res_text(req: i32, status: i32, body: string): void as res_text;
-extern "tide:tidehttp" function res_error(req: i32, status: i32, msg: string): void as res_error;
-extern "tide:tidehttp" function res_no_content(req: i32): void as res_no_content;
-extern "tide:tidehttp" function res_static_dir(req: i32, root_dir: string): bool as res_static_dir;
-extern "tide:tidehttp" function res_sse_subscribe(req: i32, topic: string): void as res_sse_subscribe;
-extern "tide:tidehttp" function sse_publish(topic: string, event: string, data: string): i32 as sse_publish;
+extern "tide:tidehttp" fn res_set_header(req: i32, name: string, value: string): void as res_set_header;
+extern "tide:tidehttp" fn res_json(req: i32, status: i32, body: string): void as res_json;
+extern "tide:tidehttp" fn res_text(req: i32, status: i32, body: string): void as res_text;
+extern "tide:tidehttp" fn res_error(req: i32, status: i32, msg: string): void as res_error;
+extern "tide:tidehttp" fn res_no_content(req: i32): void as res_no_content;
+extern "tide:tidehttp" fn res_static_dir(req: i32, root_dir: string): bool as res_static_dir;
+extern "tide:tidehttp" fn res_sse_subscribe(req: i32, topic: string): void as res_sse_subscribe;
+extern "tide:tidehttp" fn sse_publish(topic: string, event: string, data: string): i32 as sse_publish;

@@ -1,13 +1,13 @@
 // Tide Standard Library — Dynamic JSON Inspection & Array Helpers
 
-extern "tide:tidejson" function is_valid(raw: string): bool as json_is_valid;
-extern "tide:tidejson" function array_len(raw: string): i32 as json_array_len;
-extern "tide:tidejson" function array_get(raw: string, idx: i32): string as json_array_get;
-extern "tide:tidejson" function has_key(raw: string, key: string): bool as json_has_key;
-extern "tide:tidejson" function get_str(raw: string, key: string, fallback: string): string as json_get_str;
-extern "tide:tidejson" function get_i64(raw: string, key: string, fallback: i64): i64 as json_get_i64;
-extern "tide:tidejson" function get_bool(raw: string, key: string, fallback: bool): bool as json_get_bool;
-extern "tide:tidejson" function get_raw(raw: string, key: string): string as json_get_raw;
-extern "tide:tidejson" function quote_str(s: string): string as json_quote_str;
-extern "tide:tidejson" function array_push_raw(arr_json: string, item_json: string): string as json_array_push_raw;
-extern "tide:tidejson" function obj_len(raw: string): i32 as json_obj_len;
+extern "tide:tidejson" fn is_valid(raw: string): bool as json_is_valid;
+extern "tide:tidejson" fn array_len(raw: string): i32 as json_array_len;
+extern "tide:tidejson" fn array_get(raw: string, idx: i32): string as json_array_get;
+extern "tide:tidejson" fn has_key(raw: string, key: string): bool as json_has_key;
+extern "tide:tidejson" fn get_str(raw: string, key: string, fallback: string): string as json_get_str;
+extern "tide:tidejson" fn get_i64(raw: string, key: string, fallback: i64): i64 as json_get_i64;
+extern "tide:tidejson" fn get_bool(raw: string, key: string, fallback: bool): bool as json_get_bool;
+extern "tide:tidejson" fn get_raw(raw: string, key: string): string as json_get_raw;
+extern "tide:tidejson" fn quote_str(s: string): string as json_quote_str;
+extern "tide:tidejson" fn array_push_raw(arr_json: string, item_json: string): string as json_array_push_raw;
+extern "tide:tidejson" fn obj_len(raw: string): i32 as json_obj_len;

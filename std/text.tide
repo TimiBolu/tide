@@ -1,6 +1,6 @@
 // Tide Standard Library — Fixed-Capacity Value Strings (zero heap/GC, safe inside structs)
 
-extern "tide:tidehttp" function bytes_to_arena_str(buf: &u8[], n: i32): string as _text_bytes_str;
+extern "tide:tidehttp" fn bytes_to_arena_str(buf: &u8[], n: i32): string as _text_bytes_str;
 
 const STR16_CAP: i32 = 16;
 const STR64_CAP: i32 = 64;
@@ -15,38 +15,42 @@ struct Str64 {
     data: [STR64_CAP]u8;
 }
 
-function str16_set(dst: &mut Str16, src: string): void {
+fn str16_set(dst: &mut Str16, src: string): void {
     var n: i32 = src.len;
-    if (n > STR16_CAP) { n = STR16_CAP; }
+    if n > STR16_CAP {
+        n = STR16_CAP;
+    }
     dst.len = n;
-    for (var i: i32 = 0; i < n; i += 1) {
+    for var i: i32 = 0; i < n; i += 1 {
         dst.data[i] = src[i];
     }
 }
 
-function str16_str(s: &Str16): string {
+fn str16_str(s: &Str16): string {
     arena tmp(64) {
         var buf: u8[] = alloc(tmp, u8, s.len);
-        for (var i: i32 = 0; i < s.len; i += 1) {
+        for var i: i32 = 0; i < s.len; i += 1 {
             buf[i] = s.data[i];
         }
         return _text_bytes_str(&buf, s.len);
     }
 }
 
-function str64_set(dst: &mut Str64, src: string): void {
+fn str64_set(dst: &mut Str64, src: string): void {
     var n: i32 = src.len;
-    if (n > STR64_CAP) { n = STR64_CAP; }
+    if n > STR64_CAP {
+        n = STR64_CAP;
+    }
     dst.len = n;
-    for (var i: i32 = 0; i < n; i += 1) {
+    for var i: i32 = 0; i < n; i += 1 {
         dst.data[i] = src[i];
     }
 }
 
-function str64_str(s: &Str64): string {
+fn str64_str(s: &Str64): string {
     arena tmp(256) {
         var buf: u8[] = alloc(tmp, u8, s.len);
-        for (var i: i32 = 0; i < s.len; i += 1) {
+        for var i: i32 = 0; i < s.len; i += 1 {
             buf[i] = s.data[i];
         }
         return _text_bytes_str(&buf, s.len);

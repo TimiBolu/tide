@@ -11,8 +11,8 @@ union CalcResult {
     Err: string;
 }
 
-function safe_div(a: i32, b: i32): CalcResult {
-    if (b == 0) {
+fn safe_div(a: i32, b: i32): CalcResult {
+    if b == 0 {
         return CalcResult.Err("division by zero");
     }
     return CalcResult.Ok(a / b);
@@ -29,21 +29,21 @@ test "std/math arithmetic helpers" {
 test "for..of over arrays, slices, and strings" {
     let arr: [4]i32 = [10, 20, 30, 40];
     var sum = 0;
-    for (let item of arr) {
+    for let item of arr {
         sum += item;
     }
     assert(sum == 100, "array sum should be 100");
 
     var weighted = 0;
-    for (let idx, val of arr) {
+    for let idx, val of arr {
         weighted += idx * val;
     }
     assert(weighted == 200, "indexed for..of sum should be 200");
 
     let word = "tide";
     var byte_count = 0;
-    for (let ch of word) {
-        if (ch >= 'a' && ch <= 'z') {
+    for let ch of word {
+        if ch >= 'a' && ch <= 'z' {
             byte_count += 1;
         }
     }
@@ -64,7 +64,7 @@ test "arena allocation and LIFO defer" {
         buf[1] = 10;
         buf[2] = 15;
         var total = 0;
-        for (let x of buf) {
+        for let x of buf {
             total += x;
         }
         assert(total == 30, "arena slice total should be 30");
@@ -87,17 +87,25 @@ test "native json encode and json_parse round-trip" {
 test "tagged union exhaustive match" {
     let ok = safe_div(84, 2);
     var out = 0;
-    match (ok) {
-        case Ok(v) { out = v; }
-        case Err(msg) { out = -1; }
+    match ok {
+        case Ok(v) {
+            out = v;
+        }
+        case Err(msg) {
+            out = -1;
+        }
     }
     assert(out == 42, "84 / 2 == 42");
 
     let bad = safe_div(10, 0);
     var failed = false;
-    match (bad) {
-        case Ok(v) { failed = false; }
-        case Err(msg) { failed = true; }
+    match bad {
+        case Ok(v) {
+            failed = false;
+        }
+        case Err(msg) {
+            failed = true;
+        }
     }
     assert(failed, "division by zero should return Err");
 }

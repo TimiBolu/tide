@@ -1,7 +1,7 @@
 // Tide Standard Library — OS (backed directly by Odin's `core:os`)
 
-extern "core:os" function exit(code: int): void as os_exit;
-extern "core:os" function exists(path: string): bool as os_exists;
-extern "core:os" function is_file(path: string): bool as os_is_file;
-extern "core:os" function is_dir(path: string): bool as os_is_dir;
-extern "core:os" function write_entire_file(name: string, data: u8[]): bool as os_write_file;
+extern "core:os" fn exit(code: int): void as os_exit;
+extern "core:os" fn exists(path: string): bool as os_exists;
+extern "core:os" fn is_file(path: string): bool as os_is_file;
+extern "core:os" fn is_dir(path: string): bool as os_is_dir;
+extern "core:os" fn write_entire_file(name: string, data: u8[]): bool as os_write_file;

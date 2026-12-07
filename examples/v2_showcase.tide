@@ -34,6 +34,7 @@ impl<T> Box<T> {
     fn get(&self): T {
         return self.value;
     }
+
     fn set(&mut self, next: T): void {
         self.value = next;
     }
@@ -44,7 +45,7 @@ fn format_card<T: Summarizable>(item: &T): string {
 }
 
 fn classify_http(status: i32): string {
-    return match (status) {
+    return match status {
         case 200 | 201 | 204 => "ok",
         case 400 | 401 | 403 | 404 => "client_err",
         case 500 | 502 | 503 => "server_err",
@@ -53,7 +54,7 @@ fn classify_http(status: i32): string {
 }
 
 fn parse_port(raw: i32): Result<i32, string> {
-    if (raw <= 0 || raw > 65535) {
+    if raw <= 0 || raw > 65535 {
         return Err("invalid port");
     }
     return Ok(raw);
@@ -62,17 +63,23 @@ fn parse_port(raw: i32): Result<i32, string> {
 fn describe_port(raw: i32): string {
     let res = parse_port(raw);
     var out = "";
-    match (res) {
-        case Ok(p) if p < 1024 { out = "privileged:${p}"; }
-        case Ok(p) { out = "unprivileged:${p}"; }
-        case Err(e) { out = "error:${e}"; }
+    match res {
+        case Ok(p) if p < 1024 {
+            out = "privileged:${p}";
+        }
+        case Ok(p) {
+            out = "unprivileged:${p}";
+        }
+        case Err(e) {
+            out = "error:${e}";
+        }
     }
     return out;
 }
 
 fn fold_slice(xs: i32[], init: i32, f: fn(i32, i32): i32): i32 {
     var acc = init;
-    for (let x of xs) {
+    for let x of xs {
         acc = f(acc, x);
     }
     return acc;
@@ -95,7 +102,7 @@ fn main(): void {
     // 4. Reclaimable `pool` with List<T> (.push, .pop, [a..b]), Map<K, V> iteration & inline lambdas
     pool mem {
         var nums = mem.list(i32, 8);
-        for (i in 1..=5) {
+        for i in 1.. = 5 {
             nums.push(i * 10);
         }
         let dropped = nums.pop();
@@ -105,8 +112,8 @@ fn main(): void {
         hits.set("/health", 3);
         hits.set("/ingest", 12);
         var total_hits = 0;
-        for (let route, count of hits) {
-            if (route.starts_with("/")) {
+        for let route, count of hits {
+            if route.starts_with("/") {
                 total_hits += count;
             }
         }

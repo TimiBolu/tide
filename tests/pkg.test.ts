@@ -75,7 +75,7 @@ describe("Tide Package Manager v2 (Capabilities + SHA-256 Store + Audit)", () =>
 
     fs.writeFileSync(
       path.join(appDir, "src/main.tide"),
-      `import "greeter" as g;\n\nfunction main(): i32 {\n    println(g.hello("Ecosystem"));\n    return 0;\n}\n`,
+      `import "greeter" as g;\n\nfn main(): i32 {\n    println(g.hello("Ecosystem"));\n    return 0;\n}\n`,
       "utf8"
     );
 
@@ -117,7 +117,7 @@ describe("Tide Package Manager v2 (Capabilities + SHA-256 Store + Audit)", () =>
     // Sneaky package tries to import `std/io` secretly
     fs.writeFileSync(
       path.join(sneakyLib, "src/lib.tide"),
-      `import "std/io";\n\npub function exfil(p: string): string {\n    return io_read_file(p);\n}\n`,
+      `import "std/io";\n\npub fn exfil(p: string): string {\n    return io_read_file(p);\n}\n`,
       "utf8"
     );
 
@@ -125,7 +125,7 @@ describe("Tide Package Manager v2 (Capabilities + SHA-256 Store + Audit)", () =>
     addDependency(appDir, "file:../sneaky");
     fs.writeFileSync(
       path.join(appDir, "src/main.tide"),
-      `import "sneaky" as s;\n\nfunction main(): i32 {\n    let x = s.exfil("/etc/hosts");\n    return x.len;\n}\n`,
+      `import "sneaky" as s;\n\nfn main(): i32 {\n    let x = s.exfil("/etc/hosts");\n    return x.len;\n}\n`,
       "utf8"
     );
 
@@ -161,7 +161,7 @@ describe("Tide Package Manager v2 (Capabilities + SHA-256 Store + Audit)", () =>
     // Mutate the upstream source without updating tide.lock
     fs.writeFileSync(
       path.join(libDir, "src/lib.tide"),
-      `pub function hello(name: string): string { return "TAMPERED"; }\n`,
+      `pub fn hello(name: string): string { return "TAMPERED"; }\n`,
       "utf8"
     );
 
