@@ -1,0 +1,9 @@
+.git
+.github
+node_modules
+tests
+examples
+editors
+docs
+*.odin
+.DS_Store
