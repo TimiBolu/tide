@@ -173,7 +173,8 @@ function StdlibPage() {
   return (
     <>
       <section className="flex flex-col gap-y-4">
-        <h1 className="ps-h1">Standard Library Reference</h1>
+        <div className="tide-eyebrow">// STANDARD LIBRARY</div>
+        <h1 className="tide-h1">Standard Library Reference</h1>
         <p>
           Every standard library module maps directly to auditable Odin packages with explicit capability tags for
           Tide's compile-time supply-chain sandbox.
@@ -222,30 +223,30 @@ function StdlibPage() {
           <article
             key={mod.name}
             className="p-5 flex flex-col gap-y-3"
-            style={{ border: "1px solid var(--border-primary)" }}
+            style={{ border: "1px solid var(--border-strong)", backgroundColor: "var(--bg-secondary)" }}
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="ps-h2 m-0">{mod.name}</h2>
+              <h2 className="text-base font-bold m-0" style={{ color: "var(--text-contrast)" }}>{mod.name}</h2>
               <span
                 className="px-2 py-0.5 text-xs font-bold uppercase"
                 style={{
-                  backgroundColor: mod.capability === "pure" ? "var(--text-green)" : "var(--color-orange-500)",
-                  color: "#fff",
+                  backgroundColor: mod.capability === "pure" ? "var(--signal-ok)" : "var(--accent)",
+                  color: "#061018",
                 }}
               >
                 cap: {mod.capability}
               </span>
             </div>
-            <p className="m-0">{mod.summary}</p>
+            <p className="m-0 text-sm">{mod.summary}</p>
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-1">
-              <ul className="ps-list text-sm m-0">
+              <ul className="tide-list text-sm m-0">
                 {mod.exports.map((sym) => (
                   <li key={sym}>
                     <code style={{ color: "var(--text-contrast)" }}>{sym}</code>
                   </li>
                 ))}
               </ul>
-              <pre className="ps-pre">{mod.example}</pre>
+              <pre className="tide-pre" style={{ backgroundColor: "var(--bg-primary)" }}>{mod.example}</pre>
             </div>
           </article>
         ))}

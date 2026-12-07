@@ -1,19 +1,25 @@
 import * as React from "react";
 import { Link } from "@tanstack/react-router";
 
-function TideMark() {
+function TideLogo({ size = 28 }: { size?: number }) {
   return (
-    <svg width="28" height="28" viewBox="0 0 64 64" fill="none" aria-label="Tide logo">
-      <circle cx="32" cy="32" r="30" fill="var(--text-contrast)" />
+    <svg width={size} height={size} viewBox="0 0 64 64" fill="none" aria-label="Tide logo">
+      <defs>
+        <linearGradient id="tide-ocean-mark" x1="8" y1="12" x2="56" y2="54" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#38BDF8" />
+          <stop offset="100%" stopColor="#0284C7" />
+        </linearGradient>
+      </defs>
+      <rect x="2" y="2" width="60" height="60" stroke="var(--border-strong)" strokeWidth="2" fill="var(--bg-secondary)" />
       <path
-        d="M14 24 C20 16, 27 16, 32 22 C37 28, 44 28, 50 20"
-        stroke="var(--bg-primary)"
+        d="M12 22 C19 13, 26 13, 32 20 C38 27, 45 27, 52 18"
+        stroke="url(#tide-ocean-mark)"
         strokeWidth="6"
         strokeLinecap="square"
       />
       <path
-        d="M32 24 L32 49"
-        stroke="var(--bg-primary)"
+        d="M32 23 L32 51"
+        stroke="url(#tide-ocean-mark)"
         strokeWidth="6"
         strokeLinecap="square"
       />
@@ -33,172 +39,170 @@ export function SiteShell({ children }: { children: React.ReactNode }) {
   };
 
   return (
-    <div className="min-h-screen flex flex-col" style={{ backgroundColor: "var(--bg-primary)", color: "var(--text-primary)" }}>
-      {/* Full-bleed yellow announcement bar (#fbca00, matching PlanetScale top bar) */}
+    <div
+      className="min-h-screen flex flex-col"
+      style={{ backgroundColor: "var(--bg-primary)", color: "var(--text-primary)" }}
+    >
+      {/* Top release telemetry bar (distinctly Tide: dark slate + seafoam live dot) */}
       <div
-        className="w-full px-3 py-2 text-center font-semibold text-sm sm:text-base"
-        style={{ backgroundColor: "var(--color-yellow-banner)", color: "#111" }}
+        className="w-full px-4 py-2 text-xs sm:text-sm"
+        style={{
+          backgroundColor: "var(--bg-secondary)",
+          borderBottom: "1px solid var(--border-primary)",
+          color: "var(--text-secondary)",
+        }}
       >
-        <span>Tide v2.0 is here: traits, reclaimable pools, and multi-arch Docker builds. </span>
-        <Link
-          to="/docs"
-          className="inline-block px-1.5 font-semibold whitespace-nowrap no-underline"
-          style={{ backgroundColor: "#111", color: "#fff" }}
-        >
-          Read docs
-        </Link>
+        <div className="mx-auto max-w-[1220px] flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+            <span className="inline-flex items-center gap-1.5 font-bold" style={{ color: "var(--text-contrast)" }}>
+              <span style={{ color: "var(--signal-ok)" }}>●</span>
+              Tide v2.0
+            </span>
+            <span>Odin/LLVM native backend</span>
+            <span className="hidden sm:inline">87/87 differential tests passing</span>
+            <span className="hidden md:inline">ghcr.io/timibolu/tide:latest</span>
+          </div>
+          <Link to="/docs" className="tide-link font-semibold">
+            Release guide -&gt;
+          </Link>
+        </div>
       </div>
 
-      {/* Main container matching PlanetScale max-w-7xl px-3 sm:px-5 lg:px-12 */}
-      <div className="mx-auto w-full max-w-[1280px] px-4 sm:px-6 lg:px-24 flex-1 flex flex-col">
-        {/* Header navbar */}
-        <header className="mt-8 mb-12 flex flex-wrap items-center justify-between gap-4">
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-            <Link to="/" className="mr-2 flex items-center gap-2 no-underline" style={{ color: "var(--text-contrast)" }}>
-              <TideMark />
-              <span className="font-bold tracking-tight">tide</span>
+      {/* Main container */}
+      <div className="mx-auto w-full max-w-[1220px] px-4 sm:px-6 lg:px-10 flex-1 flex flex-col">
+        {/* Header */}
+        <header
+          className="py-5 mb-10 flex flex-wrap items-center justify-between gap-4"
+          style={{ borderBottom: "1px solid var(--border-primary)" }}
+        >
+          <div className="flex flex-wrap items-center gap-x-8 gap-y-3">
+            <Link to="/" className="flex items-center gap-2.5 no-underline" style={{ color: "var(--text-contrast)" }}>
+              <TideLogo size={30} />
+              <div className="flex flex-col leading-none">
+                <span className="font-bold text-base tracking-tight">tide</span>
+                <span className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                  tidelang.org
+                </span>
+              </div>
             </Link>
-            <nav className="flex flex-wrap items-center gap-x-2 text-base font-semibold">
-              <Link
-                to="/"
-                className="no-underline transition-colors"
-                style={{ color: "var(--text-primary)" }}
-                activeProps={{ style: { color: "var(--text-contrast)" } }}
-              >
-                Overview
-              </Link>
-              <span style={{ color: "var(--text-disabled)" }}>|</span>
-              <Link
-                to="/docs"
-                className="no-underline transition-colors"
-                style={{ color: "var(--text-primary)" }}
-                activeProps={{ style: { color: "var(--text-contrast)" } }}
-              >
-                Documentation
-              </Link>
-              <span style={{ color: "var(--text-disabled)" }}>|</span>
-              <Link
-                to="/stdlib"
-                className="no-underline transition-colors"
-                style={{ color: "var(--text-primary)" }}
-                activeProps={{ style: { color: "var(--text-contrast)" } }}
-              >
-                Stdlib
-              </Link>
-              <span style={{ color: "var(--text-disabled)" }}>|</span>
-              <Link
-                to="/playground"
-                className="no-underline transition-colors"
-                style={{ color: "var(--text-primary)" }}
-                activeProps={{ style: { color: "var(--text-contrast)" } }}
-              >
-                Playground
-              </Link>
-              <span style={{ color: "var(--text-disabled)" }}>|</span>
+
+            <nav className="flex flex-wrap items-center gap-x-5 gap-y-2 text-sm font-semibold">
+              {[
+                { to: "/", label: "Overview" },
+                { to: "/docs", label: "Docs" },
+                { to: "/stdlib", label: "Stdlib" },
+                { to: "/playground", label: "Playground" },
+              ].map((item) => (
+                <Link
+                  key={item.to}
+                  to={item.to}
+                  className="py-1 no-underline transition-colors"
+                  style={{ color: "var(--text-secondary)" }}
+                  activeProps={{
+                    style: {
+                      color: "var(--text-contrast)",
+                      borderBottom: "2px solid var(--accent)",
+                    },
+                  }}
+                >
+                  {item.label}
+                </Link>
+              ))}
               <a
                 href="https://github.com/TimiBolu/tide"
                 target="_blank"
                 rel="noreferrer"
-                className="no-underline transition-colors"
-                style={{ color: "var(--text-primary)" }}
+                className="py-1 no-underline transition-colors"
+                style={{ color: "var(--text-secondary)" }}
               >
                 GitHub
               </a>
             </nav>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2.5">
             <button
               type="button"
               onClick={toggleTheme}
-              className="font-semibold text-sm cursor-pointer bg-transparent border-0 p-0"
-              style={{ color: "var(--text-secondary)" }}
-              title="Toggle dark / light theme"
+              className="tide-btn-outline h-[36px] px-2.5 text-xs"
+              title="Toggle dark / light mode"
             >
-              [{light ? "dark" : "light"}]
+              {light ? "DARK" : "LIGHT"}
             </button>
-            <Link to="/playground" className="ps-btn-outline">
-              Try playground
+            <Link to="/playground" className="tide-btn-outline">
+              Playground
             </Link>
-            <Link to="/docs" hash="install" className="ps-btn">
+            <Link to="/docs" hash="install" className="tide-btn">
               Install Tide
             </Link>
           </div>
         </header>
 
-        {/* Page body */}
-        <main className="flex-1 flex flex-col gap-y-6 mb-12">{children}</main>
+        {/* Page content */}
+        <main className="flex-1 flex flex-col gap-y-8 mb-16">{children}</main>
 
-        {/* 5-column dashed-box footer matching PlanetScale */}
-        <footer className="mt-10 pb-10">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5">
-            <div className="dashed-box p-6 flex flex-col gap-3">
-              <h2 className="ps-h2 font-semibold">Language</h2>
-              <div className="flex flex-col gap-1.5 text-sm">
-                <Link to="/" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>Overview</Link>
-                <Link to="/docs" hash="invariants" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>Safety Invariants</Link>
-                <Link to="/docs" hash="memory" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>Arenas & Pools</Link>
-                <Link to="/docs" hash="traits" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>Traits & Generics</Link>
-                <Link to="/docs" hash="isolates" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>Isolates</Link>
+        {/* Original Tide architectural footer (2px cyan top bar + 4-column hairline grid) */}
+        <footer className="mt-8 pb-12">
+          <div
+            className="grid grid-cols-1 md:grid-cols-4"
+            style={{
+              borderTop: "2px solid var(--accent)",
+              borderLeft: "1px solid var(--border-primary)",
+              borderRight: "1px solid var(--border-primary)",
+              borderBottom: "1px solid var(--border-primary)",
+              backgroundColor: "var(--bg-secondary)",
+            }}
+          >
+            {/* Brand column */}
+            <div
+              className="p-6 flex flex-col justify-between gap-4"
+              style={{ borderRight: "1px solid var(--border-primary)" }}
+            >
+              <div className="flex flex-col gap-3">
+                <div className="flex items-center gap-2.5">
+                  <TideLogo size={26} />
+                  <span className="font-bold text-base" style={{ color: "var(--text-contrast)" }}>
+                    Tide
+                  </span>
+                </div>
+                <p className="text-xs m-0" style={{ color: "var(--text-secondary)" }}>
+                  Zero-GC, compile-time memory-safe systems language targeting Odin and LLVM.
+                </p>
+              </div>
+              <div className="text-xs" style={{ color: "var(--text-muted)" }}>
+                &copy; 2026 Tide Language
               </div>
             </div>
 
-            <div className="dashed-box p-6 flex flex-col gap-3">
-              <h2 className="ps-h2 font-semibold">Toolchain</h2>
+            <div className="p-6 flex flex-col gap-3" style={{ borderRight: "1px solid var(--border-primary)" }}>
+              <div className="tide-eyebrow">Language</div>
               <div className="flex flex-col gap-1.5 text-sm">
-                <Link to="/docs" hash="install" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>Install CLI</Link>
-                <Link to="/docs" hash="docker" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>Docker Builder</Link>
-                <Link to="/docs" hash="packages" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>Package Sandbox</Link>
-                <Link to="/docs" hash="editor" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>tide-lsp & Zed</Link>
+                <Link to="/docs" hash="invariants" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>INV-1..5 Safety</Link>
+                <Link to="/docs" hash="memory" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>Arenas & Pools</Link>
+                <Link to="/docs" hash="traits" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>Traits & Generics</Link>
                 <Link to="/playground" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>Odin Lowering</Link>
               </div>
             </div>
 
-            <div className="dashed-box p-6 flex flex-col gap-3">
-              <h2 className="ps-h2 font-semibold">Stdlib</h2>
+            <div className="p-6 flex flex-col gap-3" style={{ borderRight: "1px solid var(--border-primary)" }}>
+              <div className="tide-eyebrow">Toolchain</div>
               <div className="flex flex-col gap-1.5 text-sm">
-                <Link to="/stdlib" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>std/fs & std/bytes</Link>
-                <Link to="/stdlib" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>std/crypto</Link>
-                <Link to="/stdlib" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>std/http & client</Link>
-                <Link to="/stdlib" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>std/json_dyn</Link>
-                <Link to="/stdlib" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>std/tina</Link>
+                <Link to="/docs" hash="install" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>Install CLI</Link>
+                <Link to="/docs" hash="docker" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>Docker Builder</Link>
+                <Link to="/docs" hash="packages" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>Package Sandbox</Link>
+                <Link to="/stdlib" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>Standard Library</Link>
               </div>
             </div>
 
-            <div className="dashed-box p-6 flex flex-col gap-3">
-              <h2 className="ps-h2 font-semibold">Examples</h2>
+            <div className="p-6 flex flex-col gap-3">
+              <div className="tide-eyebrow">Resources</div>
               <div className="flex flex-col gap-1.5 text-sm">
-                <a href="https://github.com/TimiBolu/tide/blob/main/examples/v2_showcase.tide" target="_blank" rel="noreferrer" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>v2_showcase.tide</a>
-                <a href="https://github.com/TimiBolu/tide/blob/main/examples/mini_wal.tide" target="_blank" rel="noreferrer" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>mini_wal.tide</a>
-                <a href="https://github.com/TimiBolu/tide/blob/main/examples/isolates.tide" target="_blank" rel="noreferrer" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>isolates.tide</a>
-                <a href="https://github.com/TimiBolu/tide/blob/main/examples/calc_engine.tide" target="_blank" rel="noreferrer" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>calc_engine.tide</a>
-                <a href="https://github.com/TimiBolu/tide/blob/main/examples/server/main.tide" target="_blank" rel="noreferrer" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>server/main.tide</a>
-              </div>
-            </div>
-
-            <div className="dashed-box p-6 flex flex-col gap-3">
-              <h2 className="ps-h2 font-semibold">Open Source</h2>
-              <div className="flex flex-col gap-1.5 text-sm">
-                <a href="https://github.com/TimiBolu/tide" target="_blank" rel="noreferrer" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>GitHub</a>
-                <a href="https://github.com/TimiBolu/tide/blob/main/SPEC.md" target="_blank" rel="noreferrer" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>Language Spec</a>
-                <a href="https://github.com/TimiBolu/tide/pkgs/container/tide" target="_blank" rel="noreferrer" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>GHCR Docker</a>
+                <a href="https://github.com/TimiBolu/tide" target="_blank" rel="noreferrer" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>GitHub Repo</a>
+                <a href="https://github.com/TimiBolu/tide/blob/main/SPEC.md" target="_blank" rel="noreferrer" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>SPEC.md</a>
+                <a href="https://github.com/TimiBolu/tide/pkgs/container/tide" target="_blank" rel="noreferrer" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>GHCR Container</a>
                 <a href="/install.sh" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>install.sh</a>
-                <a href="https://odin-lang.org" target="_blank" rel="noreferrer" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>Odin Backend</a>
               </div>
             </div>
-          </div>
-
-          <div className="mt-6 flex flex-col gap-1 text-sm" style={{ color: "var(--text-secondary)" }}>
-            <div className="flex flex-wrap items-center gap-x-2">
-              <a href="https://github.com/TimiBolu/tide" target="_blank" rel="noreferrer" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>MIT License</a>
-              <span>|</span>
-              <a href="https://github.com/TimiBolu/tide/blob/main/SPEC.md" target="_blank" rel="noreferrer" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>SPEC.md</a>
-              <span>|</span>
-              <a href="https://github.com/TimiBolu/tide/actions" target="_blank" rel="noreferrer" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>CI Status</a>
-              <span>|</span>
-              <a href="/install.sh" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>Installer</a>
-            </div>
-            <div>&copy; 2026 Tide Language (tidelang.org). Built with TanStack Start.</div>
           </div>
         </footer>
       </div>

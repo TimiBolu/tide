@@ -182,11 +182,12 @@ function PlaygroundPage() {
   return (
     <>
       <section className="flex flex-col gap-y-4">
-        <h1 className="ps-h1">Tide Playground & Odin Lowering Inspector</h1>
+        <div className="tide-eyebrow">// PLAYGROUND & TCB INSPECTOR</div>
+        <h1 className="tide-h1">Tide Playground & Odin Lowering Inspector</h1>
         <p>
           Inspect how Tide source lowers 1:1 into clean, zero-GC Odin code, and see how the static verifier catches
-          dangling arena escapes (<code className="ps-code">INV-4</code>) and aliasing bugs (
-          <code className="ps-code">INV-3</code>) at compile time.
+          dangling arena escapes (<code className="tide-code">INV-4</code>) and aliasing bugs (
+          <code className="tide-code">INV-3</code>) at compile time.
         </p>
 
         {/* Sample selector tab strip */}
@@ -234,7 +235,7 @@ function PlaygroundPage() {
               <span style={{ color: "var(--text-secondary)" }}>*.tide</span>
             </div>
             <pre
-              className="ps-pre flex-1"
+              className="tide-pre flex-1 whitespace-pre-wrap break-words"
               style={{ borderColor: "var(--border-primary)" }}
             >
               {sample.tide}
@@ -248,17 +249,17 @@ function PlaygroundPage() {
                 borderTop: "1px solid var(--border-primary)",
                 borderLeft: "1px solid var(--border-primary)",
                 borderRight: "1px solid var(--border-primary)",
-                color: sample.kind === "rejected" ? "var(--text-red)" : "var(--text-green)",
+                color: sample.kind === "rejected" ? "var(--signal-err)" : "var(--signal-ok)",
               }}
             >
               <span>{sample.outputLabel}</span>
               <span>{sample.kind === "rejected" ? "FAIL" : "PASS"}</span>
             </div>
             <pre
-              className="ps-pre flex-1 whitespace-pre-wrap break-words"
+              className="tide-pre flex-1 whitespace-pre-wrap break-words"
               style={{
-                borderColor: sample.kind === "rejected" ? "var(--text-red)" : "var(--border-primary)",
-                color: sample.kind === "rejected" ? "var(--text-red)" : "var(--text-contrast)",
+                borderColor: sample.kind === "rejected" ? "var(--signal-err)" : "var(--border-primary)",
+                color: sample.kind === "rejected" ? "var(--signal-err)" : "var(--text-contrast)",
               }}
             >
               {sample.output}

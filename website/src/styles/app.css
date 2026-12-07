@@ -1,91 +1,70 @@
 @import "tailwindcss";
 
 /*
- * Exact PlanetScale-inspired terminal-editorial design tokens
- * Pure system monospace, sharp 0px corners, hairline borders,
- * #111 dark / #fafafa light surfaces, #f35815 orange accent, #fbca00 banner, #47b7f8 links.
+ * Tide Language (tidelang.org) Original Design System
+ * Principles: pure monospace craft, 0px sharp geometry, hairline grids, high-contrast honesty.
+ * Identity: Deep Abyssal Slate (#0a0f14) + Tide Cyan (#38bdf8) + Seafoam (#34d399) + Wave dividers.
  */
 
 :root {
   --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
-  --font-sans: ui-sans-serif, system-ui, sans-serif, "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";
 
-  --color-white: #fff;
-  --color-black: #000;
-  --color-gray-50: #fafafa;
-  --color-gray-100: #ebebeb;
-  --color-gray-200: #e1e1e1;
-  --color-gray-300: #c1c1c1;
-  --color-gray-400: #a1a1a1;
-  --color-gray-500: #818181;
-  --color-gray-550: #737373;
-  --color-gray-600: #616161;
-  --color-gray-700: #414141;
-  --color-gray-800: #2b2b2b;
-  --color-gray-850: #1a1a1a;
-  --color-gray-900: #111;
+  /* Abyssal Slate Dark Theme (Default) */
+  --bg-primary: #0a0f14;
+  --bg-secondary: #0f1720;
+  --bg-surface: #131e2a;
+  --bg-inverted: #38bdf8;
+  --bg-code: #122030;
 
-  --color-orange-500: #f35815;
-  --color-orange-600: #b83a05;
-  --color-blue-400: #47b7f8;
-  --color-blue-600: #0b6ec5;
-  --color-green-500: #27b648;
-  --color-green-600: #13862e;
-  --color-red-400: #ff7082;
-  --color-yellow-banner: #fbca00;
+  --text-contrast: #f0f7ff;
+  --text-primary: #c7d6e6;
+  --text-secondary: #7b93ab;
+  --text-inverted: #061018;
+  --text-muted: #4b637a;
 
-  /* Default dark theme (matching PlanetScale desktop dark capture) */
-  --bg-primary: var(--color-gray-900);
-  --bg-secondary: var(--color-gray-850);
-  --bg-inverted: var(--color-white);
-  --bg-code: color-mix(in oklab, var(--color-gray-700) 45%, transparent);
+  --accent: #38bdf8;
+  --accent-strong: #0ea5e9;
+  --accent-hover: #7dd3fc;
+  --signal-ok: #34d399;
+  --signal-warn: #fbbf24;
+  --signal-err: #fb7185;
 
-  --text-contrast: var(--color-white);
-  --text-primary: var(--color-gray-200);
-  --text-secondary: var(--color-gray-400);
-  --text-inverted: var(--color-gray-900);
-  --text-decoration: var(--color-gray-700);
-  --text-disabled: var(--color-gray-600);
-
-  --text-orange: var(--color-orange-500);
-  --text-blue: var(--color-blue-400);
-  --text-green: var(--color-green-500);
-  --text-red: var(--color-red-400);
-
-  --border-primary: var(--color-gray-300);
-  --border-subtle: var(--color-gray-700);
-  --quote-border: var(--color-gray-600);
+  --border-primary: #223244;
+  --border-strong: #354e68;
+  --border-accent: #38bdf8;
 }
 
 html.light {
-  --bg-primary: var(--color-gray-50);
-  --bg-secondary: var(--color-gray-100);
-  --bg-inverted: var(--color-gray-900);
-  --bg-code: var(--color-gray-100);
+  --bg-primary: #f5f8fb;
+  --bg-secondary: #eaf0f6;
+  --bg-surface: #ffffff;
+  --bg-inverted: #0284c7;
+  --bg-code: #e2ecf5;
 
-  --text-contrast: var(--color-black);
-  --text-primary: var(--color-gray-700);
-  --text-secondary: var(--color-gray-550);
-  --text-inverted: var(--color-white);
-  --text-decoration: var(--color-gray-300);
-  --text-disabled: var(--color-gray-400);
+  --text-contrast: #09131d;
+  --text-primary: #263b4f;
+  --text-secondary: #567089;
+  --text-inverted: #ffffff;
+  --text-muted: #8aa0b5;
 
-  --text-orange: var(--color-orange-500);
-  --text-blue: var(--color-blue-600);
-  --text-green: var(--color-green-600);
-  --text-red: #d92038;
+  --accent: #0284c7;
+  --accent-strong: #0369a1;
+  --accent-hover: #0ea5e9;
+  --signal-ok: #059669;
+  --signal-warn: #d97706;
+  --signal-err: #e11d48;
 
-  --border-primary: var(--color-gray-700);
-  --border-subtle: var(--color-gray-300);
-  --quote-border: var(--color-gray-300);
+  --border-primary: #cbd8e6;
+  --border-strong: #9bb3cb;
+  --border-accent: #0284c7;
 }
 
 html {
   background-color: var(--bg-primary);
   color: var(--text-primary);
   font-family: var(--font-mono);
-  font-size: 16px;
-  line-height: 1.5;
+  font-size: 15px;
+  line-height: 1.6;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
@@ -95,174 +74,188 @@ body {
   background-color: var(--bg-primary);
   color: var(--text-primary);
   font-family: var(--font-mono);
-  font-size: 16px;
-  line-height: 1.5;
   text-wrap: pretty;
 }
 
-/* Signature H1 with 2px orange vertical left bar pulled into left gutter */
-.ps-h1 {
-  font-size: 16px;
-  line-height: 24px;
+/* Numbered engineering spec section header: `01 // ARCHITECTURE ─────────` */
+.tide-section-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 14px;
   font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
   color: var(--text-contrast);
-  margin-left: -16px;
-  border-left: 2px solid var(--color-orange-500);
-  padding-left: 16px;
-  text-indent: -2px;
 }
 
-/* Signature H2: 16px bold underlined with 1px gray-500 underline offset 4px */
-.ps-h2 {
-  font-size: 16px;
-  line-height: 24px;
-  font-weight: 700;
-  color: var(--text-contrast);
-  text-decoration: underline;
-  text-underline-offset: 4px;
-  text-decoration-thickness: 1px;
-  text-decoration-color: var(--color-gray-500);
+.tide-section-head .tide-idx {
+  color: var(--accent);
 }
 
-.ps-h3 {
-  font-size: 16px;
-  line-height: 24px;
+.tide-section-head::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background-color: var(--border-primary);
+}
+
+/* Page H1 with clean Tide cyan eyebrow + crisp display monospace */
+.tide-eyebrow {
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+
+.tide-h1 {
+  font-size: clamp(1.5rem, 2.5vw, 2.15rem);
+  line-height: 1.2;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  color: var(--text-contrast);
+  margin: 0;
+}
+
+.tide-h3 {
+  font-size: 15px;
   font-weight: 700;
   color: var(--text-contrast);
-  margin-bottom: 8px;
+  margin: 0 0 6px 0;
 }
 
 /* Inline links */
-.ps-link {
-  color: var(--text-blue);
+.tide-link {
+  color: var(--accent);
   text-decoration: none;
+  border-bottom: 1px solid color-mix(in oklab, var(--accent) 35%, transparent);
+  transition: border-color 120ms ease, color 120ms ease;
 }
 
-.ps-link:hover {
-  text-decoration: underline;
-  text-underline-offset: 4px;
+.tide-link:hover {
+  color: var(--accent-hover);
+  border-bottom-color: var(--accent-hover);
 }
 
-/* Sharp zero-radius buttons */
-.ps-btn {
+/* Sharp 0px buttons in Tide Cyan */
+.tide-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 32px;
-  padding-inline: 10px;
-  background-color: var(--color-orange-500);
-  color: #fff;
-  font-weight: 600;
-  font-size: 16px;
+  height: 36px;
+  padding-inline: 14px;
+  background-color: var(--accent);
+  color: var(--text-inverted);
+  font-weight: 700;
+  font-size: 14px;
   line-height: 1;
   border-radius: 0;
-  border: 2px solid var(--color-orange-500);
+  border: 1px solid var(--accent);
   text-decoration: none;
   cursor: pointer;
   white-space: nowrap;
   transition: background-color 120ms ease, border-color 120ms ease;
 }
 
-.ps-btn:hover {
-  background-color: var(--color-orange-600);
-  border-color: var(--color-orange-600);
+.tide-btn:hover {
+  background-color: var(--accent-hover);
+  border-color: var(--accent-hover);
 }
 
-.ps-btn-outline {
+.tide-btn-outline {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 32px;
-  padding-inline: 10px;
+  height: 36px;
+  padding-inline: 14px;
   background-color: transparent;
-  color: var(--text-primary);
+  color: var(--text-contrast);
   font-weight: 600;
-  font-size: 16px;
+  font-size: 14px;
   line-height: 1;
   border-radius: 0;
-  border: 2px solid var(--color-orange-500);
+  border: 1px solid var(--border-strong);
   text-decoration: none;
   cursor: pointer;
   white-space: nowrap;
-  transition: color 120ms ease, background-color 120ms ease;
+  transition: border-color 120ms ease, color 120ms ease, background-color 120ms ease;
 }
 
-.ps-btn-outline:hover {
-  color: var(--text-contrast);
-  background-color: color-mix(in oklab, var(--color-orange-500) 14%, transparent);
+.tide-btn-outline:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background-color: color-mix(in oklab, var(--accent) 8%, transparent);
 }
 
-/* Hairline collapsed grid (exact .logo-wall pattern) */
-.ps-grid-cell {
+/* Collapsed hairline grid cell */
+.tide-cell {
   border: 1px solid var(--border-primary);
   margin: -0.5px;
+  transition: background-color 120ms ease, border-color 120ms ease;
 }
 
-/* Dotted monospace divider (<hr class="dot-fill">) */
-.dot-fill {
+.tide-cell:hover {
+  background-color: var(--bg-secondary);
+}
+
+/* Signature Tide wave divider (`~~~~~~...`) */
+.tide-wave {
   border: 0;
-  height: 16px;
-  line-height: 1rem;
+  height: 18px;
+  line-height: 18px;
   overflow: hidden;
-  color: var(--text-disabled);
+  color: var(--border-strong);
   user-select: none;
-  margin-block: 24px;
+  margin-block: 20px;
 }
 
-.dot-fill::before {
-  content: "................................................................................................................................................................................................................................................";
+.tide-wave::before {
+  content: "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~";
   white-space: nowrap;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.14em;
+  font-size: 12px;
 }
 
-/* Asterisk unordered lists */
-.ps-list {
-  list-style-type: "*  ";
-  padding-inline-start: 1.5em;
+/* Custom prompt-arrow list */
+.tide-list {
+  list-style-type: "> ";
+  padding-inline-start: 1.4em;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
 }
 
-.ps-list li::marker {
-  color: var(--text-secondary);
+.tide-list li::marker {
+  color: var(--accent);
+  font-weight: 700;
 }
 
-/* Left-bordered blockquote */
-.ps-quote {
-  border-left: 2px solid var(--quote-border);
-  padding-left: 12px;
+/* Callout quote */
+.tide-callout {
+  border-left: 2px solid var(--accent);
+  background-color: var(--bg-secondary);
+  padding: 12px 16px;
   color: var(--text-primary);
   margin: 0;
 }
 
-/* Code blocks & inline code */
-.ps-code {
+/* Inline code & preformatted code blocks */
+.tide-code {
   background-color: var(--bg-code);
   color: var(--text-contrast);
   padding: 2px 6px;
-  font-size: 14px;
+  font-size: 13px;
+  border: 1px solid var(--border-primary);
 }
 
-.ps-pre {
+.tide-pre {
   background-color: var(--bg-secondary);
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--border-primary);
   color: var(--text-contrast);
-  padding: 16px 20px;
+  padding: 16px 18px;
   overflow-x: auto;
-  font-size: 14px;
-  line-height: 1.5;
+  font-size: 13.5px;
+  line-height: 1.55;
   margin: 0;
-}
-
-/* 5-column dashed-border footer box (exact PlanetScale .dashed-box repeating-linear-gradient) */
-.dashed-box {
-  background-image:
-    repeating-linear-gradient(90deg, var(--text-primary) 0, var(--text-primary) 12px, transparent 12px, transparent 16px),
-    repeating-linear-gradient(90deg, var(--text-primary) 0, var(--text-primary) 12px, transparent 12px, transparent 16px),
-    repeating-linear-gradient(0deg, var(--text-primary) 0, var(--text-primary) 12px, transparent 12px, transparent 16px),
-    repeating-linear-gradient(0deg, var(--text-primary) 0, var(--text-primary) 12px, transparent 12px, transparent 16px);
-  background-size: 100% 1px, 100% 1px, 1px 100%, 1px 100%;
-  background-position: 0 0, 0 100%, 0 0, 100% 0;
-  background-repeat: no-repeat;
 }
