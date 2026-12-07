@@ -54,4 +54,23 @@ test "parse JetStream stream info and error responses" {
             assert(e == "stream not found", "error description mismatch");
         }
     }
+
+    match (parse_js_stream_info("{not valid json")) {
+        case Ok(_) {
+            assert(false, "expected error for invalid JSON");
+        }
+        case Err(e) {
+            assert(e == "invalid JSON", "invalid JSON error mismatch");
+        }
+    }
+}
+
+test "single-pass chained Json property access" {
+    let doc: Json = `{"config":{"name":"ZIRRO_CONNECT"},"state":{"messages":42,"active":true}}` as Json;
+    assert((doc.config.name ?? "") == "ZIRRO_CONNECT", "chained str mismatch");
+    assert((doc.state.messages ?? 0) == 42, "chained i64 mismatch");
+    assert((doc.state.active ?? false) == true, "chained bool mismatch");
+    assert((doc.missing.deep.key ?? "fallback") == "fallback", "missing path fallback mismatch");
+    assert(doc.config.has("name"), "chained has() mismatch");
+    assert(!doc.config.has("nope"), "chained !has() mismatch");
 }

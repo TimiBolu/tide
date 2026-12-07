@@ -32,6 +32,8 @@ interface GlobalCtx {
   funcParams: Map<string, ParamType[]>;
   odinExternCalls: Map<string, string>; // Tide local name -> "_odin_pkg.sym"
   testMode?: boolean;
+  extraJsonHelpers: string[];
+  emittedJsonDecoders: Set<string>;
 }
 
 interface EmitCtx {
@@ -546,6 +548,8 @@ export function emitOdin(rawProg: Program, opts?: EmitOdinOptions): string {
     ]),
     odinExternCalls,
     testMode,
+    extraJsonHelpers: [],
+    emittedJsonDecoders: new Set(),
   };
 
   // Top-level constants
@@ -675,6 +679,10 @@ export function emitOdin(rawProg: Program, opts?: EmitOdinOptions): string {
     lines.push("main :: proc() {");
     lines.push("    _ = tide_main()");
     lines.push("}", "");
+  }
+
+  if (global.extraJsonHelpers.length > 0) {
+    lines.push(...global.extraJsonHelpers, "");
   }
 
   return lines.join("\n");
@@ -1524,7 +1532,7 @@ function guessExprType(expr: Expr, ctx: EmitCtx): TideType | undefined {
     case "map_new":
       return { kind: "map", key: expr.keyType, value: expr.valType };
     case "json_parse":
-      return expr.targetType;
+      return expr.fallible && expr.resultType ? expr.resultType : expr.targetType;
     case "call": {
       if (expr.func === "clamp") return guessExprType(expr.args[0]!, ctx);
       if (expr.func === "json_from") return { kind: "prim", name: "Json" };
@@ -1787,6 +1795,216 @@ function emitLValue(lv: LValue, ctx: EmitCtx, isTopLevel: boolean): string {
   }
 }
 
+function extractJsonFieldChain(
+  expr: Expr,
+  ctx: EmitCtx
+): { root: Expr; keys: string[] } | undefined {
+  const keys: string[] = [];
+  let cur: Expr = expr;
+  while (cur.kind === "field" && cur.field !== "len") {
+    const t = guessExprType(cur.target, ctx);
+    if (t?.kind === "prim" && t.name === "Json") {
+      keys.push(cur.field);
+      cur = cur.target;
+    } else {
+      break;
+    }
+  }
+  if (keys.length === 0) return undefined;
+  keys.reverse();
+  return { root: cur, keys };
+}
+
+function getOptionUnion(
+  t: TideType,
+  global: GlobalCtx
+): { unionName: string; innerType: TideType } | undefined {
+  if (t.kind !== "named") return undefined;
+  const u = global.unions.get(t.name);
+  if (!u || u.variants.length !== 2) return undefined;
+  const someV = u.variants.find((v) => v.name === "Some" && v.payload);
+  const noneV = u.variants.find((v) => v.name === "None" && !v.payload);
+  if (!someV || !noneV || !someV.payload) return undefined;
+  return { unionName: u.name, innerType: someV.payload };
+}
+
+function structHasOptionField(
+  structName: string,
+  global: GlobalCtx,
+  visited = new Set<string>()
+): boolean {
+  if (visited.has(structName)) return false;
+  visited.add(structName);
+  const s = global.structs.get(structName);
+  if (!s) return false;
+  for (const f of s.fields) {
+    if (getOptionUnion(f.type, global)) return true;
+    if (f.type.kind === "named" && structHasOptionField(f.type.name, global, visited)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function emitStructDefaultLiteral(structName: string, ctx: EmitCtx): string {
+  const sDecl = ctx.global.structs.get(structName);
+  if (!sDecl) return `${structName}{}`;
+  const parts: string[] = [];
+  for (const f of sDecl.fields) {
+    const opt = getOptionUnion(f.type, ctx.global);
+    if (opt) {
+      parts.push(`${f.name} = ${opt.unionName}_None{}`);
+    } else if (f.defaultValue) {
+      parts.push(`${f.name} = ${emitExpr(f.defaultValue, ctx, f.type)}`);
+    } else if (f.type.kind === "named" && ctx.global.structs.has(f.type.name)) {
+      parts.push(`${f.name} = ${emitStructDefaultLiteral(f.type.name, ctx)}`);
+    }
+  }
+  return `${structName}{${parts.join(", ")}}`;
+}
+
+function emitDecodeJsonValueLines(
+  valVar: string,
+  targetLhs: string,
+  targetType: TideType,
+  indent: string,
+  ctx: EmitCtx,
+  out: string[]
+): void {
+  if (targetType.kind === "prim") {
+    if (targetType.name === "string" || targetType.name === "Json") {
+      out.push(`${indent}if _sv, _sok := ${valVar}.(_tide_json.String); _sok { ${targetLhs} = _sv }`);
+      return;
+    }
+    if (targetType.name === "bool") {
+      out.push(`${indent}if _bv, _bok := ${valVar}.(_tide_json.Boolean); _bok { ${targetLhs} = _bv }`);
+      return;
+    }
+    const odinT = emitTideType(targetType);
+    out.push(
+      `${indent}if _iv, _iok := ${valVar}.(_tide_json.Integer); _iok { ${targetLhs} = ${odinT}(_iv) } else if _fv, _fok := ${valVar}.(_tide_json.Float); _fok { ${targetLhs} = ${odinT}(_fv) }`
+    );
+    return;
+  }
+  if (targetType.kind === "named" && ctx.global.structs.has(targetType.name)) {
+    const subName = targetType.name;
+    out.push(`${indent}if _mb, _merr := _tide_json.marshal(${valVar}, {}, context.temp_allocator); _merr == nil {`);
+    if (structHasOptionField(subName, ctx.global)) {
+      const subDec = ensureJsonStructDecoder(subName, ctx);
+      out.push(`${indent}    if _sub, _sub_ok := ${subDec}(string(_mb)); _sub_ok { ${targetLhs} = _sub }`);
+    } else {
+      const defLit = emitStructDefaultLiteral(subName, ctx);
+      out.push(`${indent}    _sub := ${defLit}`);
+      out.push(`${indent}    if _uerr := _tide_json.unmarshal(_mb, &_sub, .JSON, context.temp_allocator); _uerr == nil { ${targetLhs} = _sub }`);
+    }
+    out.push(`${indent}}`);
+    return;
+  }
+  const odinT = emitTideType(targetType);
+  out.push(`${indent}if _mb, _merr := _tide_json.marshal(${valVar}, {}, context.temp_allocator); _merr == nil {`);
+  out.push(`${indent}    _sub: ${odinT}`);
+  out.push(`${indent}    if _uerr := _tide_json.unmarshal(_mb, &_sub, .JSON, context.temp_allocator); _uerr == nil { ${targetLhs} = _sub }`);
+  out.push(`${indent}}`);
+}
+
+function ensureJsonStructDecoder(structName: string, ctx: EmitCtx): string {
+  const fnName = `_tide_decode_json_${structName}`;
+  if (ctx.global.emittedJsonDecoders.has(fnName)) return fnName;
+  ctx.global.emittedJsonDecoders.add(fnName);
+
+  const sDecl = ctx.global.structs.get(structName);
+  const defLit = emitStructDefaultLiteral(structName, ctx);
+  const h: string[] = [
+    `${fnName} :: proc(raw: string) -> (out: ${structName}, ok: bool) {`,
+    `    out = ${defLit}`,
+    `    v, err := _tide_json.parse(transmute([]u8)raw, _tide_json.DEFAULT_SPECIFICATION, true, context.temp_allocator)`,
+    `    if err != .None { return out, false }`,
+    `    obj, is_obj := v.(_tide_json.Object)`,
+    `    if !is_obj { return out, false }`,
+  ];
+  for (const f of sDecl?.fields ?? []) {
+    const keyLit = JSON.stringify(f.name);
+    const opt = getOptionUnion(f.type, ctx.global);
+    h.push(`    if fv, exists := obj[${keyLit}]; exists && fv != nil {`);
+    if (opt) {
+      const innerT = emitTideType(opt.innerType);
+      const innerDef =
+        opt.innerType.kind === "named" && ctx.global.structs.has(opt.innerType.name)
+          ? emitStructDefaultLiteral(opt.innerType.name, ctx)
+          : `${innerT}{}`;
+      const initLine =
+        opt.innerType.kind === "prim"
+          ? `        _opt_v: ${innerT}`
+          : `        _opt_v := ${innerDef}`;
+      h.push(initLine);
+      emitDecodeJsonValueLines("fv", "_opt_v", opt.innerType, "        ", ctx, h);
+      h.push(`        out.${f.name} = ${opt.unionName}_Some{value = _opt_v}`);
+    } else {
+      emitDecodeJsonValueLines("fv", `out.${f.name}`, f.type, "        ", ctx, h);
+    }
+    h.push(`    }`);
+  }
+  h.push(`    return out, true`, `}`, "");
+  ctx.global.extraJsonHelpers.push(...h);
+  return fnName;
+}
+
+function ensureJsonOptParser(structName: string, ctx: EmitCtx): string {
+  const fnName = `_tide_from_json_opt_${structName}`;
+  if (ctx.global.emittedJsonDecoders.has(fnName)) return fnName;
+  ctx.global.emittedJsonDecoders.add(fnName);
+  const dec = ensureJsonStructDecoder(structName, ctx);
+  ctx.global.extraJsonHelpers.push(
+    `${fnName} :: proc(raw: string) -> ${structName} {`,
+    `    out, _ := ${dec}(raw)`,
+    `    return out`,
+    `}`,
+    ""
+  );
+  return fnName;
+}
+
+function ensureJsonTryParser(
+  targetType: ValueType,
+  resultUnionName: string,
+  ctx: EmitCtx
+): string {
+  const fnName = `_tide_try_json_${resultUnionName}`;
+  if (ctx.global.emittedJsonDecoders.has(fnName)) return fnName;
+  ctx.global.emittedJsonDecoders.add(fnName);
+
+  const h: string[] = [`${fnName} :: proc(raw: string) -> ${resultUnionName} {`];
+  if (targetType.kind === "named" && structHasOptionField(targetType.name, ctx.global)) {
+    const dec = ensureJsonStructDecoder(targetType.name, ctx);
+    h.push(
+      `    out, ok := ${dec}(raw)`,
+      `    if !ok { return ${resultUnionName}_Err{value = "invalid JSON"} }`,
+      `    return ${resultUnionName}_Ok{value = out}`
+    );
+  } else if (targetType.kind === "named" && ctx.global.structs.has(targetType.name)) {
+    const defLit = emitStructDefaultLiteral(targetType.name, ctx);
+    h.push(
+      `    out := ${defLit}`,
+      `    if err := _tide_json.unmarshal(transmute([]u8)raw, &out, .JSON, context.temp_allocator); err != nil {`,
+      `        return ${resultUnionName}_Err{value = "invalid JSON"}`,
+      `    }`,
+      `    return ${resultUnionName}_Ok{value = out}`
+    );
+  } else {
+    const odinT = emitValueType(targetType);
+    h.push(
+      `    out: ${odinT}`,
+      `    if err := _tide_json.unmarshal(transmute([]u8)raw, &out, .JSON, context.temp_allocator); err != nil {`,
+      `        return ${resultUnionName}_Err{value = "invalid JSON"}`,
+      `    }`,
+      `    return ${resultUnionName}_Ok{value = out}`
+    );
+  }
+  h.push(`}`, "");
+  ctx.global.extraJsonHelpers.push(...h);
+  return fnName;
+}
+
 function emitExpr(expr: Expr, ctx: EmitCtx, expected?: TideType): string {
   switch (expr.kind) {
     case "int":
@@ -1859,10 +2077,17 @@ function emitExpr(expr: Expr, ctx: EmitCtx, expected?: TideType): string {
       }
       const targetType = guessExprType(expr.target, ctx);
       if (targetType?.kind === "prim" && targetType.name === "Json") {
-        const tStr = emitExpr(expr.target, ctx);
         if (expr.field === "len") {
+          const tStr = emitExpr(expr.target, ctx);
           return `_tide_erg_json.array_len(${tStr})`;
         }
+        const chain = extractJsonFieldChain(expr, ctx);
+        if (chain && chain.keys.length > 1) {
+          const rootStr = emitExpr(chain.root, ctx);
+          const keysLit = `[]string{${chain.keys.map((k) => JSON.stringify(k)).join(", ")}}`;
+          return `_tide_erg_json.get_path_raw(${rootStr}, ${keysLit})`;
+        }
+        const tStr = emitExpr(expr.target, ctx);
         return `_tide_erg_json.get_raw(${tStr}, ${JSON.stringify(expr.field)})`;
       }
       // .len on slice, array, or string
@@ -1893,6 +2118,18 @@ function emitExpr(expr: Expr, ctx: EmitCtx, expected?: TideType): string {
       const tStr = emitExpr(expr.target, ctx);
       const m = expr.member;
       if (targetType?.kind === "prim" && targetType.name === "Json") {
+        const chain = extractJsonFieldChain(expr.target, ctx);
+        if (chain && chain.keys.length >= 1) {
+          const rootStr = emitExpr(chain.root, ctx);
+          const keysLit = `[]string{${chain.keys.map((k) => JSON.stringify(k)).join(", ")}}`;
+          if (m === "str") return `_tide_erg_json.get_path_str(${rootStr}, ${keysLit}, "")`;
+          if (m === "i64") return `_tide_erg_json.get_path_i64(${rootStr}, ${keysLit}, 0)`;
+          if (m === "bool") return `_tide_erg_json.get_path_bool(${rootStr}, ${keysLit}, false)`;
+          if (m === "has") {
+            const fullKeys = `[]string{${[...chain.keys.map((k) => JSON.stringify(k)), emitExpr(expr.args[0]!, ctx)].join(", ")}}`;
+            return `_tide_erg_json.has_path(${rootStr}, ${fullKeys})`;
+          }
+        }
         if (m === "str") return `_tide_erg_json.as_str(${tStr}, "")`;
         if (m === "raw") return tStr;
         if (m === "compact") return `_tide_erg_json.compact(${tStr})`;
@@ -2065,21 +2302,42 @@ function emitExpr(expr: Expr, ctx: EmitCtx, expected?: TideType): string {
       return `_tide_to_json(${emitExpr(expr.value, ctx)}${isRef ? "^" : ""})`;
     }
     case "json_parse": {
+      const srcCode = emitExpr(expr.source, ctx);
+      if (expr.fallible && expr.resultType?.kind === "named") {
+        const helper = ensureJsonTryParser(expr.targetType, expr.resultType.name, ctx);
+        return `${helper}(${srcCode})`;
+      }
       if (expr.targetType.kind === "named") {
+        if (structHasOptionField(expr.targetType.name, ctx.global)) {
+          const helper = ensureJsonOptParser(expr.targetType.name, ctx);
+          return `${helper}(${srcCode})`;
+        }
         const sDecl = ctx.global.structs.get(expr.targetType.name);
         if (sDecl && sDecl.fields.some((f) => f.defaultValue)) {
           const defParts = sDecl.fields
             .filter((f) => f.defaultValue)
             .map((f) => `${f.name} = ${emitExpr(f.defaultValue!, ctx, f.type)}`);
-          return `_tide_from_json_def(${expr.targetType.name}{${defParts.join(", ")}}, ${emitExpr(expr.source, ctx)})`;
+          return `_tide_from_json_def(${expr.targetType.name}{${defParts.join(", ")}}, ${srcCode})`;
         }
       }
-      return `_tide_from_json(${emitValueType(expr.targetType)}, ${emitExpr(expr.source, ctx)})`;
+      return `_tide_from_json(${emitValueType(expr.targetType)}, ${srcCode})`;
     }
     case "coalesce": {
       const rt = guessExprType(expr.right, ctx);
-      const lStr = emitExpr(expr.left, ctx);
       const rStr = emitExpr(expr.right, ctx);
+      const chain = extractJsonFieldChain(expr.left, ctx);
+      if (chain && chain.keys.length >= 1) {
+        const rootStr = emitExpr(chain.root, ctx);
+        const keysLit = `[]string{${chain.keys.map((k) => JSON.stringify(k)).join(", ")}}`;
+        if (rt?.kind === "prim" && rt.name === "bool") {
+          return `_tide_erg_json.get_path_bool(${rootStr}, ${keysLit}, ${rStr})`;
+        }
+        if (rt?.kind === "prim" && rt.name !== "string" && rt.name !== "Json") {
+          return `${emitValueType(rt)}(_tide_erg_json.get_path_i64(${rootStr}, ${keysLit}, i64(${rStr})))`;
+        }
+        return `_tide_erg_json.get_path_str(${rootStr}, ${keysLit}, ${rStr})`;
+      }
+      const lStr = emitExpr(expr.left, ctx);
       if (rt?.kind === "prim" && rt.name === "bool") {
         return `_tide_erg_json.as_bool(${lStr}, ${rStr})`;
       }

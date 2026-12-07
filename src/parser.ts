@@ -1363,23 +1363,41 @@ class Parser {
       return { kind: "json_encode", value, span: tok.span };
     }
 
-    // Native JSON parse: json_parse<StructType>(src) or json_parse(StructType, src)
-    if (tok.kind === "kw_json_parse") {
+    // Native JSON parse: json_parse<StructType>(src) / json_try_parse<StructType>(src)
+    if (tok.kind === "kw_json_parse" || tok.kind === "kw_json_try_parse") {
+      const fallible = tok.kind === "kw_json_try_parse";
+      const kwName = fallible ? "json_try_parse" : "json_parse";
       this.advance();
+      const makeResultType = (t: ValueType): ValueType | undefined =>
+        fallible
+          ? { kind: "named", name: "Result", typeArgs: [t, { kind: "prim", name: "string" }] }
+          : undefined;
       if (this.match("lt")) {
         const targetType = this.parseValueType();
-        this.expect("gt", "Expected '>' after type in 'json_parse<T>'");
-        this.expect("lparen", "Expected '(' after 'json_parse<T>'");
+        this.expect("gt", `Expected '>' after type in '${kwName}<T>'`);
+        this.expect("lparen", `Expected '(' after '${kwName}<T>'`);
         const source = this.parseExpr();
-        this.expect("rparen", "Expected ')' after 'json_parse<T>' argument");
-        return { kind: "json_parse", targetType, source, span: tok.span };
+        this.expect("rparen", `Expected ')' after '${kwName}<T>' argument`);
+        return {
+          kind: "json_parse",
+          targetType,
+          source,
+          ...(fallible ? { fallible: true, resultType: makeResultType(targetType) } : {}),
+          span: tok.span,
+        };
       }
-      this.expect("lparen", "Expected '(' or '<' after 'json_parse'");
+      this.expect("lparen", `Expected '(' or '<' after '${kwName}'`);
       const targetType = this.parseValueType();
-      this.expect("comma", "Expected ',' after target type in 'json_parse'");
+      this.expect("comma", `Expected ',' after target type in '${kwName}'`);
       const source = this.parseExpr();
-      this.expect("rparen", "Expected ')' after 'json_parse' arguments");
-      return { kind: "json_parse", targetType, source, span: tok.span };
+      this.expect("rparen", `Expected ')' after '${kwName}' arguments`);
+      return {
+        kind: "json_parse",
+        targetType,
+        source,
+        ...(fallible ? { fallible: true, resultType: makeResultType(targetType) } : {}),
+        span: tok.span,
+      };
     }
 
     // Arena allocation: alloc(arenaIdent, ValueType, countExpr)

@@ -32,6 +32,7 @@ export type TokenKind =
   | "kw_fn"
   | "kw_json"
   | "kw_json_parse"
+  | "kw_json_try_parse"
   | "kw_test"
   | "kw_isolate"
   | "kw_parallel"
@@ -134,6 +135,7 @@ const KEYWORDS: Record<string, TokenKind> = {
   fn: "kw_fn",
   json: "kw_json",
   json_parse: "kw_json_parse",
+  json_try_parse: "kw_json_try_parse",
   test: "kw_test",
   isolate: "kw_isolate",
   parallel: "kw_parallel",

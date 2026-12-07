@@ -36,6 +36,39 @@ struct NatsMsg {
     data: string;
 }
 
+struct JsErrorBody {
+    code: i32 = 0;
+    description: string = "jetstream error";
+}
+
+struct JsStreamConfig {
+    name: string = "";
+}
+
+struct JsStreamState {
+    messages: i64 = 0;
+    bytes: i64 = 0;
+    first_seq: i64 = 0;
+    last_seq: i64 = 0;
+}
+
+struct JsStreamResp {
+    error: Option<JsErrorBody>;
+    config: Option<JsStreamConfig>;
+    state: Option<JsStreamState>;
+}
+
+struct JsPubAckResp {
+    error: Option<JsErrorBody>;
+    stream: string = "";
+    seq: i64 = 0;
+    duplicate: bool = false;
+}
+
+struct JsErrorResp {
+    error: Option<JsErrorBody>;
+}
+
 struct JsStreamInfo {
     name: string;
     messages: i64 = 0;
@@ -127,18 +160,19 @@ fn build_connect_json(opts: NatsOptions): string {
 }
 
 fn parse_js_stream_info(raw: string): Result<JsStreamInfo, string> {
-    if (json_has_key(raw, "error")) {
-        let err_obj = json_get_raw(raw, "error");
-        return Err(json_get_str(err_obj, "description", "jetstream error"));
+    let resp = json_try_parse<JsStreamResp>(raw)?;
+    match (resp.error) {
+        case Some(err) { return Err(err.description); }
+        case None {}
     }
-    let cfg = json_get_raw(raw, "config");
-    let state = json_get_raw(raw, "state");
+    let cfg = unwrap_or<JsStreamConfig>(resp.config, JsStreamConfig {});
+    let st = unwrap_or<JsStreamState>(resp.state, JsStreamState {});
     return Ok(JsStreamInfo {
-        name: json_get_str(cfg, "name", ""),
-        messages: json_get_i64(state, "messages", 0),
-        bytes: json_get_i64(state, "bytes", 0),
-        first_seq: json_get_i64(state, "first_seq", 0),
-        last_seq: json_get_i64(state, "last_seq", 0),
+        name: cfg.name,
+        messages: st.messages,
+        bytes: st.bytes,
+        first_seq: st.first_seq,
+        last_seq: st.last_seq,
         raw_json: raw
     });
 }
@@ -378,19 +412,25 @@ impl NatsClient {
 
     fn js_publish(&mut self, subject: string, payload: string): Result<JsPubAck, string> {
         let reply = self.request(subject, payload)?;
-        if (json_has_key(reply.data, "error")) {
-            let err_obj = json_get_raw(reply.data, "error");
-            return Err(json_get_str(err_obj, "description", "jetstream publish error"));
+        let resp = json_try_parse<JsPubAckResp>(reply.data)?;
+        match (resp.error) {
+            case Some(err) { return Err(err.description); }
+            case None {}
         }
-        return Ok(json_parse<JsPubAck>(reply.data));
+        return Ok(JsPubAck {
+            stream: resp.stream,
+            seq: resp.seq,
+            duplicate: resp.duplicate
+        });
     }
 
     fn js_create_pull_consumer(&mut self, stream: string, durable: string, filter_subject: string): Result<bool, string> {
         let req_json = `{"stream_name":${json_quote_str(stream)},"config":{"durable_name":${json_quote_str(durable)},"ack_policy":"explicit","filter_subject":${json_quote_str(filter_subject)}}}`;
         let reply = self.request("$JS.API.CONSUMER.CREATE.${stream}.${durable}", req_json)?;
-        if (json_has_key(reply.data, "error")) {
-            let err_obj = json_get_raw(reply.data, "error");
-            return Err(json_get_str(err_obj, "description", "consumer create failed"));
+        let resp = json_try_parse<JsErrorResp>(reply.data)?;
+        match (resp.error) {
+            case Some(err) { return Err(err.description); }
+            case None {}
         }
         return Ok(true);
     }

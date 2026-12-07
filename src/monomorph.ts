@@ -518,7 +518,7 @@ export function monomorphizeProgram(rawProg: Program): Program {
       case "map_new":
         return { kind: "map", key: expr.keyType, value: expr.valType };
       case "json_parse":
-        return expr.targetType;
+        return expr.fallible && expr.resultType ? expr.resultType : expr.targetType;
       case "try": {
         const inner = inferConcreteType(expr.expr, varTypes);
         if (inner?.kind === "named") {
@@ -841,6 +841,9 @@ export function monomorphizeProgram(rawProg: Program): Program {
         return {
           ...expr,
           targetType: substValueType(expr.targetType, subst, expr.span),
+          ...(expr.resultType
+            ? { resultType: substValueType(expr.resultType, subst, expr.span) }
+            : {}),
           source: substExpr(expr.source, subst, varTypes),
         };
       case "try":

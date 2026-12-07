@@ -2765,16 +2765,19 @@ function inferExpr(
 
     case "json_parse": {
       validateValueType(expr.targetType, ctx, expr.span);
+      if (expr.fallible && expr.resultType) {
+        validateValueType(expr.resultType, ctx, expr.span);
+      }
       const srcInfo = inferExpr(expr.source, env, ctx, { kind: "prim", name: "string" });
       if (srcInfo.isRef || !typesEqual(srcInfo.type, { kind: "prim", name: "string" })) {
         throw new VerificationError(
           "TYPE",
-          `'json_parse' expects a 'string' argument, got '${formatType(srcInfo.type)}'`,
+          `'${expr.fallible ? "json_try_parse" : "json_parse"}' expects a 'string' argument, got '${formatType(srcInfo.type)}'`,
           expr.span
         );
       }
       return {
-        type: ctx.resolveValueType(expr.targetType),
+        type: ctx.resolveValueType(expr.fallible && expr.resultType ? expr.resultType : expr.targetType),
         provenanceDepth: 0,
         isRef: false,
       };

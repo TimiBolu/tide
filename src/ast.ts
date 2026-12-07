@@ -421,6 +421,8 @@ export type Expr =
       kind: "json_parse";
       targetType: ValueType;
       source: Expr;
+      fallible?: boolean;
+      resultType?: ValueType;
       span?: Span;
     }
   | {

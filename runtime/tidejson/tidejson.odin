@@ -270,3 +270,66 @@ compact :: proc(raw: string) -> string {
 	}
 	return strings.to_string(b)
 }
+
+// ============================================================================
+// Single-Pass Chained Path Traversal (walks cached json.Object without re-marshaling)
+// ============================================================================
+
+@(private = "file")
+_walk_path :: proc(raw: string, keys: []string) -> (json.Value, bool) {
+	if len(keys) == 0 do return nil, false
+	obj, ok := _parse_obj_cached(raw)
+	if !ok do return nil, false
+	cur: json.Value = obj
+	for k in keys {
+		cur_obj, is_obj := cur.(json.Object)
+		if !is_obj do return nil, false
+		next, exists := cur_obj[k]
+		if !exists do return nil, false
+		cur = next
+	}
+	return cur, true
+}
+
+has_path :: proc(raw: string, keys: []string) -> bool {
+	_, ok := _walk_path(raw, keys)
+	return ok
+}
+
+get_path_raw :: proc(raw: string, keys: []string) -> string {
+	val, ok := _walk_path(raw, keys)
+	if !ok do return ""
+	data, err := json.marshal(val, {}, context.temp_allocator)
+	if err != nil do return ""
+	return string(data)
+}
+
+get_path_str :: proc(raw: string, keys: []string, fallback: string) -> string {
+	val, ok := _walk_path(raw, keys)
+	if !ok do return fallback
+	if s, sok := val.(json.String); sok {
+		return strings.clone(s, context.temp_allocator)
+	}
+	return fallback
+}
+
+get_path_i64 :: proc(raw: string, keys: []string, fallback: i64) -> i64 {
+	val, ok := _walk_path(raw, keys)
+	if !ok do return fallback
+	if iv, iok := val.(json.Integer); iok {
+		return i64(iv)
+	}
+	if fv, fok := val.(json.Float); fok {
+		return i64(fv)
+	}
+	return fallback
+}
+
+get_path_bool :: proc(raw: string, keys: []string, fallback: bool) -> bool {
+	val, ok := _walk_path(raw, keys)
+	if !ok do return fallback
+	if b, bok := val.(json.Boolean); bok {
+		return bool(b)
+	}
+	return fallback
+}
