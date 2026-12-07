@@ -11,6 +11,7 @@
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as DocsRouteImport } from './routes/docs'
+import { Route as HealthCheckRouteImport } from './routes/health-check'
 import { Route as PlaygroundRouteImport } from './routes/playground'
 import { Route as StdlibRouteImport } from './routes/stdlib'
 
@@ -22,6 +23,11 @@ const IndexRoute = IndexRouteImport.update({
 const DocsRoute = DocsRouteImport.update({
   id: '/docs',
   path: '/docs',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const HealthCheckRoute = HealthCheckRouteImport.update({
+  id: '/health-check',
+  path: '/health-check',
   getParentRoute: () => rootRouteImport,
 } as any)
 const PlaygroundRoute = PlaygroundRouteImport.update({
@@ -38,12 +44,14 @@ const StdlibRoute = StdlibRouteImport.update({
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/docs': typeof DocsRoute
+  '/health-check': typeof HealthCheckRoute
   '/playground': typeof PlaygroundRoute
   '/stdlib': typeof StdlibRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/docs': typeof DocsRoute
+  '/health-check': typeof HealthCheckRoute
   '/playground': typeof PlaygroundRoute
   '/stdlib': typeof StdlibRoute
 }
@@ -51,20 +59,22 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/docs': typeof DocsRoute
+  '/health-check': typeof HealthCheckRoute
   '/playground': typeof PlaygroundRoute
   '/stdlib': typeof StdlibRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/' | '/docs' | '/playground' | '/stdlib'
+  fullPaths: '/' | '/docs' | '/health-check' | '/playground' | '/stdlib'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/docs' | '/playground' | '/stdlib'
-  id: '__root__' | '/' | '/docs' | '/playground' | '/stdlib'
+  to: '/' | '/docs' | '/health-check' | '/playground' | '/stdlib'
+  id: '__root__' | '/' | '/docs' | '/health-check' | '/playground' | '/stdlib'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   DocsRoute: typeof DocsRoute
+  HealthCheckRoute: typeof HealthCheckRoute
   PlaygroundRoute: typeof PlaygroundRoute
   StdlibRoute: typeof StdlibRoute
 }
@@ -83,6 +93,13 @@ declare module '@tanstack/react-router' {
       path: '/docs'
       fullPath: '/docs'
       preLoaderRoute: typeof DocsRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/health-check': {
+      id: '/health-check'
+      path: '/health-check'
+      fullPath: '/health-check'
+      preLoaderRoute: typeof HealthCheckRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/playground': {
@@ -105,6 +122,7 @@ declare module '@tanstack/react-router' {
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   DocsRoute: DocsRoute,
+  HealthCheckRoute: HealthCheckRoute,
   PlaygroundRoute: PlaygroundRoute,
   StdlibRoute: StdlibRoute,
 }

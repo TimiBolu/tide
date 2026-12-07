@@ -2,7 +2,6 @@ node_modules/
 .DS_Store
 *.odin
 !runtime/**/*.odin
-tide_notes_*.txt
 editors/zed/target/
 editors/zed/Cargo.lock
 editors/zed/extension.wasm

@@ -1,0 +1,9 @@
+.git
+node_modules
+dist
+.output
+.nitro
+.tanstack
+.cache
+.DS_Store
+*.log
