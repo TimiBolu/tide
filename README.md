@@ -17,6 +17,9 @@
   <a href="https://github.com/TimiBolu/tide/actions/workflows/docker.yml">
     <img src="https://github.com/TimiBolu/tide/actions/workflows/docker.yml/badge.svg" alt="Docker" />
   </a>
+  <a href="https://github.com/sponsors/TimiBolu">
+    <img src="https://img.shields.io/badge/Sponsor-Tide-ea4aaa?logo=githubsponsors" alt="Sponsor Tide" />
+  </a>
 </p>
 
 ---
@@ -162,3 +165,9 @@ Explore more in [examples/v2_showcase.tide](examples/v2_showcase.tide), [example
 - `editors/`: Zed extension (`editors/zed/`) and VS Code TextMate grammar (`editors/vscode/`)
 - `examples/`: Showcase and benchmark programs (`v2_showcase.tide`, `mini_wal.tide`, `game.tide`, `systems.tide`, `calc_engine.tide`, `isolates.tide`, `parallel_compute.tide`, `server/`)
 - `tests/`: Invariant tests, 400-case property-based fuzzer, live `odin check` oracle, native binary differential tests, LSP protocol tests, and package manager sandbox tests
+
+---
+
+## Sponsor
+
+Tide is independent and open source, and no part of it is kept behind a paywall. [Sponsorship](https://github.com/sponsors/TimiBolu), monthly or once, pays for the time and the machines that building and testing a language takes.

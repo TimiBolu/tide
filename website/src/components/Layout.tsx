@@ -117,6 +117,15 @@ export function SiteShell({ children }: { children: React.ReactNode }) {
               >
                 GitHub
               </a>
+              <a
+                href="https://github.com/sponsors/TimiBolu"
+                target="_blank"
+                rel="noreferrer"
+                className="py-1 no-underline transition-colors"
+                style={{ color: "var(--text-secondary)" }}
+              >
+                ♡ Sponsor
+              </a>
             </nav>
           </div>
 
@@ -201,6 +210,7 @@ export function SiteShell({ children }: { children: React.ReactNode }) {
                 <a href="https://github.com/TimiBolu/tide/blob/main/SPEC.md" target="_blank" rel="noreferrer" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>SPEC.md</a>
                 <a href="https://github.com/TimiBolu/tide/pkgs/container/tide" target="_blank" rel="noreferrer" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>GHCR Container</a>
                 <a href="/install.sh" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>install.sh</a>
+                <a href="https://github.com/sponsors/TimiBolu" target="_blank" rel="noreferrer" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>Sponsor Tide</a>
               </div>
             </div>
           </div>
