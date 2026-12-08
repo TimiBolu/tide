@@ -1,4 +1,4 @@
-// Tide v0.2 Systems Showcase:
+// Tide Systems Showcase:
 // consts, enums, tagged unions, exhaustive match, fixed arrays,
 // sub-slicing, casts, bitwise ops, for/break/continue, arenas, FFI, and I/O.
 

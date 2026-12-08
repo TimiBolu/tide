@@ -33,13 +33,13 @@ function DocsPage() {
 
 # Verify installation
 tide --help
-tide build examples/v2_showcase.tide -o /tmp/v2_showcase && /tmp/v2_showcase`}</pre>
+tide build examples/showcase.tide -o /tmp/showcase && /tmp/showcase`}</pre>
 
         <h3 className="tide-h3 mt-2">Core CLI Commands</h3>
         <pre className="tide-pre">{`tide build src/main.tide -o bin/app                     # Fast dev build (-o:none, parallel modules)
 tide build --release src/main.tide -o bin/app           # Release build (-o:speed -no-bounds-check)
 tide build --release --target linux/amd64 src/main.tide # Cross-compile target
-tide run src/main.tide                                  # Run in reference AST interpreter
+tide run src/main.tide                                  # Run in the reference interpreter (a test oracle; build what you ship)
 tide test . -t wal                                      # Run native test "..." blocks with filter
 tide check src/main.tide                                # Verify INV-1..5 + live odin check
 tide emit src/main.tide                                 # Print lowered Odin source

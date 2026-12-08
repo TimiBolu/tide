@@ -17,7 +17,7 @@ import {
 } from "../src/index";
 import { parseDepSpec } from "../src/pkg";
 
-describe("Tide Package Manager v2 (Capabilities + SHA-256 Store + Audit)", () => {
+describe("Tide Package Manager (Capabilities + SHA-256 Store + Audit)", () => {
   test("parses file:, github:, and git URL dependency specs", () => {
     expect(parseDepSpec("file:../my-lib")).toMatchObject({
       kind: "file",

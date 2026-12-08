@@ -1,7 +1,7 @@
 import { parseSource } from "./parser";
 
 // ============================================================================
-// Tide v2.0 Source Formatter (Prettier/rustfmt-style, Multiline-String Safe)
+// Tide Source Formatter (Prettier/rustfmt-style, Multiline-String Safe)
 // ============================================================================
 
 const MAX_LINE_LEN = 100;

@@ -1,4 +1,4 @@
-; Tide v2.0 syntax highlighting for Zed (using bundled TypeScript Tree-sitter grammar)
+; Tide syntax highlighting for Zed (using bundled TypeScript Tree-sitter grammar)
 ; Note: more specific rules come AFTER generic fallbacks so they take precedence.
 
 ; Strings & Template Strings first so child captures (${...}, \n escapes) take precedence

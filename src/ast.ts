@@ -1,5 +1,5 @@
 // ============================================================================
-// Tide v0.2 — Abstract Syntax Tree (Strictly Typed IR)
+// Tide — Abstract Syntax Tree (Strictly Typed IR)
 // ============================================================================
 
 export interface Span {

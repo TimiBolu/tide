@@ -25,7 +25,7 @@ import {
 } from "./index";
 import { startLspServer } from "./lsp";
 
-const VERSION = "1.3.0";
+const VERSION = "0.1.0";
 const TIDE_RUNTIME_DIR = path.resolve(import.meta.dir, "../runtime");
 const ODIN_COLLECTION_FLAG = `-collection:tide="${TIDE_RUNTIME_DIR}"`;
 

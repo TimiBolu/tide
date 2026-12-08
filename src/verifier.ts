@@ -807,7 +807,8 @@ function verifyStmt(
           throw new VerificationError(
             "TYPE",
             `Variable '${stmt.name}' declared as '${formatType(stmt.type)}' but initialized with '${formatType(initInfo.type)}'`,
-            stmt.span
+            // Point at the value: that is what has the wrong type.
+            (stmt.init as { span?: typeof stmt.span }).span ?? stmt.span
           );
         }
       } else {

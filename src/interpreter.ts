@@ -12,7 +12,7 @@ import {
 } from "./ast";
 
 // ============================================================================
-// Tide v1.0 — Reference AST Interpreter (for --run & Differential Testing)
+// Tide — Reference AST Interpreter (for --run & Differential Testing)
 // ============================================================================
 
 export class RuntimeError extends Error {

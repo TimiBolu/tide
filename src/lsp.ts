@@ -21,7 +21,7 @@ import { resolvePackageImport } from "./pkg";
 import { VerificationError, verifyProgramCollect } from "./verifier";
 
 // ============================================================================
-// Tide Language Server v1.3 (LSP over JSON-RPC 2.0 / stdio)
+// Tide Language Server (LSP over JSON-RPC 2.0 / stdio)
 // Features:
 //   - Live multi-error diagnostics (INV-1..INV-5, TYPE, SCOPE, PARSE, LEX, LOAD)
 //   - Rich Hover: local vars (with inferred types!), params, match bindings,
@@ -473,7 +473,7 @@ export class TideLanguageServer {
           },
           serverInfo: {
             name: "tide-lsp",
-            version: "1.3.0",
+            version: "0.1.0",
           },
         },
       });

@@ -1,7 +1,7 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { Expr, LValue, Program, Stmt } from "./ast";
+import type { Expr, ExternFuncDecl, LValue, Program, Stmt } from "./ast";
 import { parseSource } from "./parser";
 import {
   CapabilityError,
@@ -534,10 +534,32 @@ function mangleModuleSymbols(prog: Program, prefix: string): void {
     renamedConsts.add(c.name);
     c.name = `${prefix}${c.name}`;
   }
+  // An extern declared `fn sleep_ms(...) as time_sleep_ms` carries its
+  // module's name in the alias, because a plain import puts it in the one
+  // global scope. Under a namespace that is said twice, so the extern also
+  // answers to the name it was declared with: `time.sleep_ms`.
+  const taken = new Set<string>([
+    ...(prog.consts ?? []).map((c) => c.name),
+    ...(prog.externs ?? []).map((ex) => ex.name),
+    ...prog.functions.map((fn) => fn.name),
+  ]);
+  const declared: ExternFuncDecl[] = [];
+  // A module that marks anything `pub` keeps the rest private, under
+  // either name.
+  const hasPub =
+    (prog.consts ?? []).some((c) => c.exported) ||
+    (prog.externs ?? []).some((ex) => ex.exported) ||
+    prog.functions.some((fn) => fn.exported);
   for (const ex of prog.externs ?? []) {
+    const open = ex.exported || !hasPub;
+    if (open && ex.odinName && ex.odinName !== ex.name && !taken.has(ex.odinName)) {
+      taken.add(ex.odinName);
+      declared.push({ ...ex, name: `${prefix}${ex.odinName}` });
+    }
     renamedFuncs.add(ex.name);
     ex.name = `${prefix}${ex.name}`;
   }
+  prog.externs?.push(...declared);
   for (const fn of prog.functions) {
     if (fn.name !== "main") {
       renamedFuncs.add(fn.name);

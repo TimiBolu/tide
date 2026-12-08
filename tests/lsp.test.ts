@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { TideLanguageServer } from "../src/lsp";
 
-describe("Tide Language Server v1.3 (tide-lsp)", () => {
+describe("Tide Language Server (tide-lsp)", () => {
   test("publishes live diagnostics, inferred-var hover, doc comments, field hover, signature help, dot-completion, local go-to-def, and semantic tokens", () => {
     const out: any[] = [];
     const lsp = new TideLanguageServer((msg) => out.push(msg));
@@ -223,10 +223,10 @@ describe("Tide Language Server v1.3 (tide-lsp)", () => {
     proc.kill();
     expect(response.id).toBe(99);
     expect(response.result.serverInfo.name).toBe("tide-lsp");
-    expect(response.result.serverInfo.version).toBe("1.3.0");
+    expect(response.result.serverInfo.version).toBe("0.1.0");
   });
 
-  test("v2.0 semantic tokens highlight multiline backtick strings and ${...} interpolations, and formatter preserves raw strings", () => {
+  test("semantic tokens highlight multiline backtick strings and ${...} interpolations, and formatter preserves raw strings", () => {
     const out: any[] = [];
     const lsp = new TideLanguageServer((msg) => out.push(msg));
     const uri = "file:///tmp/tide_lsp_v2_strings.tide";

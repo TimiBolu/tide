@@ -6,7 +6,7 @@ import type { Program } from "./ast";
 import { parseSource } from "./parser";
 
 // ============================================================================
-// Tide Package Manager v2 (Capability-Safe + Content-Addressed Global Store)
+// Tide Package Manager (Capability-Safe + Content-Addressed Global Store)
 //   - Per-package compile-time capabilities: pure by default, explicit `allow`
 //   - Global SHA-256 store (`~/.tide/store/<hash>`) with tamper verification
 //   - `tide audit` supply-chain transparency report

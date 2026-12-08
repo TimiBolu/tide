@@ -2,6 +2,7 @@
   "name": "tide",
   "version": "0.1.0",
   "description": "Zero-GC, compile-time memory-safe systems language targeting Odin.",
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "tide": "bun run src/cli.ts",

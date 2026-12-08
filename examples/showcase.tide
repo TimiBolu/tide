@@ -1,4 +1,4 @@
-// Tide v2.0 Language Showcase
+// Tide Language Showcase
 // Exercises: traits + bounded generics, generic impl<T>, struct embedding (`use`),
 // inline zero-GC lambdas, guarded & multi-pattern match, reclaimable `pool` with
 // List<T> & Map<K, V> iteration, `?` error propagation, and `json { ... }`.
