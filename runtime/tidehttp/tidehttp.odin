@@ -1,7 +1,10 @@
 package tidehttp
 
+import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
+import "core:mem"
+import "core:mem/virtual"
 import "core:net"
 import "core:strconv"
 import "core:strings"
@@ -48,12 +51,48 @@ Request_State :: struct {
 g_server: Server_State
 @(private, thread_local)
 g_req: Request_State
+// Everything g_req points to lives here, never in scratch: the request line,
+// headers, params, parsed JSON, the response body and the extra headers.
+// One arena per thread, emptied when that thread starts its next request.
+@(private, thread_local)
+g_req_arena: virtual.Arena
+// The JSON builder is kept between calls, so it is heap-backed and reused.
 @(private, thread_local)
 g_jb: strings.Builder
+@(private, thread_local)
+g_jb_inited: bool
 @(private, thread_local)
 g_jb_needs_comma: [16]bool
 @(private, thread_local)
 g_jb_depth: int
+
+@(private)
+req_allocator :: proc() -> mem.Allocator {
+	return virtual.arena_allocator(&g_req_arena)
+}
+
+// Drop the previous request's state on this thread.
+@(private)
+req_arena_reset :: proc() {
+	g_req = {}
+	g_sse_pending = false
+	g_sse_topic = ""
+	free_all(req_allocator())
+}
+
+// Copy a string the runtime owns into the caller's scratch before handing it to Tide.
+@(private)
+to_scratch :: proc(s: string) -> string {
+	if len(s) == 0 do return ""
+	return strings.clone(s, context.temp_allocator)
+}
+
+// Copy a string Tide passed in into the request arena, so it outlives the call.
+@(private)
+to_req :: proc(s: string) -> string {
+	if len(s) == 0 do return ""
+	return strings.clone(s, req_allocator())
+}
 
 // ============================================================================
 // Server Lifecycle
@@ -102,9 +141,10 @@ next_request :: proc(server_id: i32) -> i32 {
 	client, _, err := net.accept_tcp(g_server.listener)
 	if err != nil do return -1
 
-	// Reset per-request temporary allocator in O(1)
-	free_all(context.temp_allocator)
-	ta := context.temp_allocator
+	// The caller's scratch is not ours to free: Tide may hold strings there.
+	// The request lives in its own arena, emptied here.
+	req_arena_reset()
+	ta := req_allocator()
 
 	buf := make([]u8, 16384, ta)
 	n, rerr := net.recv_tcp(client, buf)
@@ -251,30 +291,38 @@ match_route :: proc(req_id: i32, method: string, pattern: string) -> bool {
 	clear(&g_req.params)
 	for i in 0 ..< len(pat_segs) {
 		ps := pat_segs[i]
-		vs := path_segs[i]
-		if len(ps) > 0 && ps[0] == ':' {
-			g_req.params[ps[1:]] = vs
-		} else if ps != vs {
+		if (len(ps) == 0 || ps[0] != ':') && ps != path_segs[i] {
 			return false
+		}
+	}
+	// The route matched. The names come from the caller's pattern, so copy them
+	// into the request arena; the values already point into the request.
+	if g_req.params.allocator.procedure == nil {
+		g_req.params = make(map[string]string, 8, req_allocator())
+	}
+	for i in 0 ..< len(pat_segs) {
+		ps := pat_segs[i]
+		if len(ps) > 0 && ps[0] == ':' {
+			g_req.params[strings.clone(ps[1:], req_allocator())] = path_segs[i]
 		}
 	}
 	return true
 }
 
 req_method :: proc(req_id: i32) -> string {
-	return g_req.method
+	return to_scratch(g_req.method)
 }
 
 req_path :: proc(req_id: i32) -> string {
-	return g_req.path
+	return to_scratch(g_req.path)
 }
 
 req_body :: proc(req_id: i32) -> string {
-	return g_req.body
+	return to_scratch(g_req.body)
 }
 
 req_param :: proc(req_id: i32, key: string) -> string {
-	return g_req.params[key] or_else ""
+	return to_scratch(g_req.params[key] or_else "")
 }
 
 req_param_i32 :: proc(req_id: i32, key: string) -> i32 {
@@ -286,12 +334,12 @@ req_param_i32 :: proc(req_id: i32, key: string) -> i32 {
 }
 
 req_query :: proc(req_id: i32, key: string) -> string {
-	return g_req.query_map[key] or_else ""
+	return to_scratch(g_req.query_map[key] or_else "")
 }
 
 req_header :: proc(req_id: i32, key: string) -> string {
 	k := strings.to_lower(key, context.temp_allocator)
-	return g_req.headers[k] or_else ""
+	return to_scratch(g_req.headers[k] or_else "")
 }
 
 req_cookie :: proc(req_id: i32, name: string) -> string {
@@ -303,7 +351,7 @@ req_cookie :: proc(req_id: i32, name: string) -> string {
 		trimmed := strings.trim_space(p)
 		eq := strings.index_byte(trimmed, '=')
 		if eq > 0 && trimmed[:eq] == name {
-			return trimmed[eq + 1:]
+			return to_scratch(trimmed[eq + 1:])
 		}
 	}
 	return ""
@@ -311,12 +359,8 @@ req_cookie :: proc(req_id: i32, name: string) -> string {
 
 res_set_header :: proc(req_id: i32, name: string, value: string) {
 	if len(name) == 0 do return
-	line := fmt.aprintf("%s: %s\r\n", name, value, allocator = context.temp_allocator)
-	if len(g_req.extra_headers) == 0 {
-		g_req.extra_headers = line
-	} else {
-		g_req.extra_headers = strings.concatenate({g_req.extra_headers, line}, context.temp_allocator)
-	}
+	// Kept until the response is sent, so it goes in the request arena.
+	g_req.extra_headers = fmt.aprintf("%s%s: %s\r\n", g_req.extra_headers, name, value, allocator = req_allocator())
 }
 
 req_json_str :: proc(req_id: i32, key: string) -> string {
@@ -327,7 +371,7 @@ req_json_str :: proc(req_id: i32, key: string) -> string {
 	if !exists do return ""
 	s, sok := val.(json.String)
 	if !sok do return ""
-	return s
+	return to_scratch(s)
 }
 
 req_json_bool :: proc(req_id: i32, key: string, fallback: bool) -> bool {
@@ -355,21 +399,21 @@ req_json_has :: proc(req_id: i32, key: string) -> bool {
 
 res_json :: proc(req_id: i32, status: i32, body: string) {
 	g_req.status = status
-	g_req.resp_body = body
+	g_req.resp_body = to_req(body)
 	g_req.resp_ctype = "application/json"
 	g_req.sent = true
 }
 
 res_text :: proc(req_id: i32, status: i32, body: string) {
 	g_req.status = status
-	g_req.resp_body = body
+	g_req.resp_body = to_req(body)
 	g_req.resp_ctype = "text/plain"
 	g_req.sent = true
 }
 
 res_error :: proc(req_id: i32, status: i32, message: string) {
 	g_req.status = status
-	g_req.resp_body = fmt.aprintf(`{{"error":%q}}`, message, allocator = context.temp_allocator)
+	g_req.resp_body = fmt.aprintf(`{{"error":%q}}`, message, allocator = req_allocator())
 	g_req.resp_ctype = "application/json"
 	g_req.sent = true
 }
@@ -382,11 +426,22 @@ res_no_content :: proc(req_id: i32) {
 }
 
 // ============================================================================
-// Per-Request JSON Builder (Zero-GC, Arena-Backed)
+// Per-Thread JSON Builder (heap-backed and reused; jb_done copies into scratch)
 // ============================================================================
+
+// The builder outlives the call, so it must not sit in scratch or in whatever
+// context.allocator happens to be (a per-request arena on worker threads).
+@(private)
+jb_ensure :: proc() {
+	if !g_jb_inited {
+		g_jb = strings.builder_make(runtime.default_allocator())
+		g_jb_inited = true
+	}
+}
 
 @(private)
 jb_comma :: proc() {
+	jb_ensure()
 	if g_jb_depth > 0 && g_jb_needs_comma[g_jb_depth - 1] {
 		strings.write_byte(&g_jb, ',')
 	}
@@ -396,7 +451,8 @@ jb_comma :: proc() {
 }
 
 jb_reset :: proc() {
-	g_jb = strings.builder_make(context.temp_allocator)
+	jb_ensure()
+	strings.builder_reset(&g_jb)
 	g_jb_depth = 0
 }
 
@@ -408,6 +464,7 @@ jb_begin_obj :: proc() {
 }
 
 jb_end_obj :: proc() {
+	jb_ensure()
 	g_jb_depth -= 1
 	strings.write_byte(&g_jb, '}')
 }
@@ -420,6 +477,7 @@ jb_begin_arr :: proc(key: string) {
 }
 
 jb_end_arr :: proc() {
+	jb_ensure()
 	g_jb_depth -= 1
 	strings.write_byte(&g_jb, ']')
 }
@@ -440,7 +498,7 @@ jb_bool :: proc(key: string, val: bool) {
 }
 
 jb_done :: proc() -> string {
-	return strings.to_string(g_jb)
+	return to_scratch(strings.to_string(g_jb))
 }
 
 // Safe byte-slice to arena string copy helper

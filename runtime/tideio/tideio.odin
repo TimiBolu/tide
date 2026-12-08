@@ -66,7 +66,8 @@ kv_get :: proc(key: string, fallback: string) -> string {
 	defer sync.rw_mutex_shared_unlock(&g_kv_mu)
 	for i in 0 ..< g_kv_len {
 		if g_kv_keys[i] == key {
-			return g_kv_vals[i]
+			// kv_set frees the stored value when it replaces it. Return a copy in scratch.
+			return strings.clone(g_kv_vals[i], context.temp_allocator)
 		}
 	}
 	return fallback
@@ -75,9 +76,13 @@ kv_get :: proc(key: string, fallback: string) -> string {
 kv_clear_prefix :: proc(prefix: string) {
 	sync.rw_mutex_lock(&g_kv_mu)
 	defer sync.rw_mutex_unlock(&g_kv_mu)
+	heap := runtime.default_allocator()
 	w := 0
 	for i in 0 ..< g_kv_len {
 		if strings.has_prefix(g_kv_keys[i], prefix) {
+			// The cache owns these copies, so free them when the entry goes.
+			delete(g_kv_keys[i], heap)
+			delete(g_kv_vals[i], heap)
 			continue
 		}
 		if w != i {
@@ -99,7 +104,7 @@ args_len :: proc() -> i32 {
 
 arg_at :: proc(i: i32) -> string {
 	if i < 0 || int(i) >= len(os.args) do return ""
-	return os.args[int(i)]
+	return strings.clone(os.args[int(i)], context.temp_allocator)
 }
 
 @(private = "file")
@@ -206,14 +211,16 @@ str_buf_push :: proc(s: string) {
 
 str_buf_finish :: proc() -> string {
 	if !g_sb_inited do return ""
-	return strings.to_string(g_sb)
+	// The builder is reused by the next str_buf_reset. Return a copy in scratch.
+	return strings.clone(strings.to_string(g_sb), context.temp_allocator)
 }
 
 @(private = "file", thread_local)
 g_exec_stdout: string
 
+// The next exec_capture frees this, so callers get a copy in scratch.
 exec_last_stdout :: proc() -> string {
-	return g_exec_stdout
+	return strings.clone(g_exec_stdout, context.temp_allocator)
 }
 
 // Run an external command with newline-separated argv (no shell), capturing stdout.

@@ -13,9 +13,10 @@ import type {
   UnionDecl,
   ValueType,
 } from "./ast";
+import { holds, scanLoop, type Shapes } from "./scratch";
 
 // ============================================================================
-// Tide v0.2 — Deterministic Odin Code Emitter
+// Tide — Deterministic Odin Code Emitter
 // ============================================================================
 
 export interface EmitOdinOptions {
@@ -34,6 +35,29 @@ interface GlobalCtx {
   testMode?: boolean;
   extraJsonHelpers: string[];
   emittedJsonDecoders: Set<string>;
+  // Scratch release in loops (see src/scratch.ts and runtime/tidestr).
+  shapes: Shapes;
+  loopCounter: { n: number };
+  // Types that need a procedure walking their strings.
+  walkers: Set<string>;
+  // Functions that may send a message to an isolate. Unset when the
+  // program has no isolates.
+  maySend?: Set<string>;
+  usesScratch: boolean;
+}
+
+interface ScopeVar {
+  type?: TideType;
+  mutable: boolean;
+  // A `&mut` parameter: the Odin name is already a pointer.
+  ref: boolean;
+}
+
+interface LoopPlan {
+  id: number;
+  roots: { name: string; type: TideType; ref: boolean }[];
+  label: boolean;
+  flag: boolean;
 }
 
 interface EmitCtx {
@@ -44,6 +68,11 @@ interface EmitCtx {
   localArenas: Set<string>;
   currentReturnType?: ReturnType;
   tryCounter?: { n: number };
+  // The mutable variables in scope, innermost block last. Unset where
+  // loops must not release scratch (the body of a `parallel for`).
+  scopes?: Map<string, ScopeVar>[];
+  // The loops around the statement being emitted, innermost last.
+  loops?: (LoopPlan | undefined)[];
 }
 
 interface ProgramUsage {
@@ -497,7 +526,9 @@ export function emitOdin(rawProg: Program, opts?: EmitOdinOptions): string {
       '_tide_test_assert :: proc(cond: bool, msg: string = "assertion failed") {',
       "    if !cond && !_tide_test_failed {",
       "        _tide_test_failed = true",
-      "        _tide_test_err = msg",
+      // The message may be in scratch that a loop gives back before the
+      // runner prints it.
+      '        _tide_test_err = _tide_test_fmt.aprintf("%s", msg)',
       "    }",
       "}",
       ""
@@ -550,6 +581,19 @@ export function emitOdin(rawProg: Program, opts?: EmitOdinOptions): string {
     testMode,
     extraJsonHelpers: [],
     emittedJsonDecoders: new Set(),
+    shapes: {
+      structs: new Map<string, { fields: { name: string; type: ValueType }[]; embeds?: { name: string }[] }>([
+        ...prog.structs.map((s) => [s.name, s] as const),
+        ...(prog.isolates ?? []).map((iso) => [iso.name, { fields: iso.fields }] as const),
+      ]),
+      unions: new Map((prog.unions ?? []).map((u) => [u.name, u])),
+      enums: new Map((prog.enums ?? []).map((e) => [e.name, e])),
+      aliases: new Map((prog.typeAliases ?? []).map((a) => [a.name, a.target])),
+    },
+    loopCounter: { n: 0 },
+    walkers: new Set(),
+    maySend: computeMaySend(prog),
+    usesScratch: false,
   };
 
   // Top-level constants
@@ -683,6 +727,12 @@ export function emitOdin(rawProg: Program, opts?: EmitOdinOptions): string {
 
   if (global.extraJsonHelpers.length > 0) {
     lines.push(...global.extraJsonHelpers, "");
+  }
+
+  if (global.usesScratch) {
+    emitWalkers(global, lines);
+    // Whether any loop releases scratch is known only now.
+    lines.splice(2, 0, 'import _tide_str "tide:tidestr"');
   }
 
   return lines.join("\n");
@@ -1060,6 +1110,12 @@ function emitFunction(
     }
   }
 
+  const paramScope = new Map<string, ScopeVar>();
+  for (const p of fn.params) {
+    const isRef = p.type.kind === "ref";
+    paramScope.set(p.name, { type: p.type.type, mutable: isRef && p.type.mut, ref: isRef });
+  }
+
   const ctx: EmitCtx = {
     global,
     refParams,
@@ -1068,6 +1124,8 @@ function emitFunction(
     localArenas,
     currentReturnType: fn.returnType,
     tryCounter: { n: 0 },
+    scopes: [paramScope],
+    loops: [],
   };
   const params = fn.params
     .map((p) => `${p.name}: ${emitParamType(p.type)}`)
@@ -1090,9 +1148,225 @@ function emitBlock(
   indent: string,
   lines: string[]
 ): void {
+  ctx.scopes?.push(new Map());
   for (const stmt of stmts) {
     emitStmt(stmt, ctx, indent, lines);
   }
+  ctx.scopes?.pop();
+}
+
+function declareVar(ctx: EmitCtx, name: string, type: TideType | undefined, mutable: boolean): void {
+  ctx.scopes?.[ctx.scopes.length - 1]?.set(name, { type, mutable, ref: false });
+}
+
+// The functions that may send a message to an isolate, themselves or
+// through what they call. A message carries its strings by pointer, so a
+// loop that may send one must not release the scratch they are in.
+function computeMaySend(prog: Program): Set<string> | undefined {
+  if ((prog.isolates ?? []).length === 0) return undefined;
+  const uses = prog.functions.map((f) => {
+    const use = scanLoop(f.body);
+    const locals = new Set(f.params.map((p) => p.name));
+    walkStmts(f.body, (s) => {
+      if (s.kind === "var") locals.add(s.name);
+      return false;
+    });
+    return { name: f.name, calls: use.calls, locals };
+  });
+  const out = new Set<string>();
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (const u of uses) {
+      if (out.has(u.name)) continue;
+      for (const c of u.calls) {
+        // A call through a local is a function value: it could be anything.
+        if (c === "send" || u.locals.has(c) || callsInto(out, c)) {
+          out.add(u.name);
+          changed = true;
+          break;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+// Whether a call by this name could reach one of `fns`. A method call
+// knows only the method's name, so it matches any function ending in it.
+function callsInto(fns: Set<string>, call: string): boolean {
+  if (fns.has(call)) return true;
+  for (const f of fns) {
+    if (f.endsWith(`_${call}`) || f.endsWith(`.${call}`)) return true;
+  }
+  return false;
+}
+
+// Decides whether a loop may release the scratch of each pass, and which
+// outer variables' strings it must keep when it does.
+function planLoop(
+  ctx: EmitCtx,
+  body: Stmt[],
+  header: { exprs?: Expr[]; stmts?: Stmt[] } = {}
+): LoopPlan | undefined {
+  if (!ctx.scopes) return undefined;
+  const use = scanLoop(body, header);
+  const builds =
+    use.builds ||
+    use.sums.some((e) => {
+      const t = guessExprType(e, ctx);
+      return !t || (t.kind === "prim" && (t.name === "string" || t.name === "Json"));
+    });
+  if (!builds) return undefined;
+
+  const visible = new Map<string, ScopeVar>();
+  for (let i = ctx.scopes.length - 1; i >= 0; i--) {
+    for (const [name, v] of ctx.scopes[i]!) {
+      if (!visible.has(name)) visible.set(name, v);
+    }
+  }
+
+  const roots: LoopPlan["roots"] = [];
+  for (const [name, v] of visible) {
+    const u = use.names.get(name);
+    if (!u || !v.mutable) continue;
+    const h = holds(v.type, ctx.global.shapes);
+    if (h === "none") continue;
+    if (h === "walk") {
+      roots.push({ name, type: v.type!, ref: v.ref });
+    } else if (u.total !== u.reading) {
+      // The body may put strings where they cannot be found again.
+      return undefined;
+    }
+  }
+
+  if (ctx.global.maySend) {
+    for (const c of use.calls) {
+      if (c === "send" || visible.has(c) || ctx.varTypes.has(c) || callsInto(ctx.global.maySend, c)) {
+        return undefined;
+      }
+    }
+  }
+
+  ctx.global.usesScratch = true;
+  return {
+    id: ++ctx.global.loopCounter.n,
+    roots,
+    label: use.hasBreak || use.hasContinue,
+    flag: use.hasBreak,
+  };
+}
+
+// Statements that hand every string reachable from `addr` (a pointer to a
+// value of type `t`) to the release under way.
+function emitKeep(
+  t: TideType,
+  addr: string,
+  mark: string,
+  global: GlobalCtx,
+  indent: string,
+  lines: string[],
+  depth = 0
+): void {
+  switch (t.kind) {
+    case "prim":
+      if (t.name === "string" || t.name === "Json") {
+        lines.push(`${indent}_tide_str.keep(${mark}, ${addr})`);
+      }
+      return;
+    case "array":
+      if (holds(t.elem, global.shapes) !== "walk") return;
+      lines.push(`${indent}for &_tide_e${depth} in (${addr})^ {`);
+      emitKeep(t.elem, `&_tide_e${depth}`, mark, global, indent + "    ", lines, depth + 1);
+      lines.push(`${indent}}`);
+      return;
+    case "named": {
+      if (holds(t, global.shapes) !== "walk") return;
+      const alias = global.shapes.aliases.get(t.name);
+      if (alias) {
+        emitKeep(alias, addr, mark, global, indent, lines, depth);
+        return;
+      }
+      global.walkers.add(t.name);
+      lines.push(`${indent}_tide_strs_${t.name}(${mark}, ${addr})`);
+      return;
+    }
+    default:
+      return;
+  }
+}
+
+// One procedure per type that holds strings, walking them field by field.
+function emitWalkers(global: GlobalCtx, lines: string[]): void {
+  const done = new Set<string>();
+  for (let again = true; again; ) {
+    again = false;
+    for (const name of [...global.walkers]) {
+      if (done.has(name)) continue;
+      done.add(name);
+      again = true;
+      lines.push(`_tide_strs_${name} :: proc(m: ^_tide_str.Mark, v: ^${name}) {`);
+      const s = global.shapes.structs.get(name);
+      const u = global.shapes.unions.get(name);
+      if (s) {
+        for (const e of s.embeds ?? []) {
+          emitKeep({ kind: "named", name: e.name }, `&v._use_${e.name}`, "m", global, "    ", lines);
+        }
+        for (const f of s.fields) {
+          emitKeep(f.type, `&v.${f.name}`, "m", global, "    ", lines);
+        }
+      } else if (u) {
+        lines.push("    #partial switch &x in v {");
+        for (const variant of u.variants) {
+          if (!variant.payload || holds(variant.payload, global.shapes) !== "walk") continue;
+          lines.push(`    case ${name}_${variant.name}:`);
+          emitKeep(variant.payload, "&x.value", "m", global, "        ", lines);
+        }
+        lines.push("    }");
+      }
+      lines.push("}", "");
+    }
+  }
+}
+
+// The body of a loop, and after it the release of what the pass allocated.
+// `continue` and `break` in the body leave through the labelled block so
+// that the release runs first; a `return` skips it, which keeps the value
+// being returned.
+function emitLoopBody(
+  plan: LoopPlan | undefined,
+  body: Stmt[],
+  ctx: EmitCtx,
+  inner: string,
+  lines: string[]
+): void {
+  ctx.loops?.push(plan);
+  if (!plan) {
+    emitBlock(body, ctx, inner, lines);
+    ctx.loops?.pop();
+    return;
+  }
+  const mark = `&_tide_m${plan.id}`;
+  if (plan.flag) lines.push(`${inner}_tide_x${plan.id} := false`);
+  lines.push(`${inner}${plan.label ? `_tide_b${plan.id}: ` : ""}{`);
+  emitBlock(body, ctx, inner + "    ", lines);
+  lines.push(`${inner}}`);
+  ctx.loops?.pop();
+  lines.push(`${inner}if _tide_str.grew(${mark}) {`);
+  for (const r of plan.roots) {
+    emitKeep(r.type, r.ref ? r.name : `&${r.name}`, mark, ctx.global, inner + "    ", lines);
+  }
+  lines.push(`${inner}    _tide_str.release(${mark})`);
+  lines.push(`${inner}}`);
+  if (plan.flag) lines.push(`${inner}if _tide_x${plan.id} { break }`);
+}
+
+function emitMark(plan: LoopPlan | undefined, indent: string, lines: string[]): void {
+  if (plan) lines.push(`${indent}_tide_m${plan.id} := _tide_str.mark()`);
+}
+
+// Whether evaluating an expression can allocate: only a plain place cannot.
+function isPlace(e: Expr): boolean {
+  return e.kind === "var" || (e.kind === "field" && isPlace(e.target));
 }
 
 function hoistTryExpr(
@@ -1312,6 +1586,7 @@ function emitStmt(
       } else {
         lines.push(`${indent}${stmt.name} := ${emitExpr(initExpr, ctx)}`);
       }
+      declareVar(ctx, stmt.name, inferredType, stmt.mutable);
       if (stmt.name.startsWith("_")) {
         lines.push(`${indent}_ = ${stmt.name}`);
       }
@@ -1340,8 +1615,10 @@ function emitStmt(
     }
 
     case "while": {
+      const plan = planLoop(ctx, stmt.body, { exprs: [stmt.cond] });
+      emitMark(plan, indent, lines);
       lines.push(`${indent}for ${emitExpr(stmt.cond, ctx)} {`);
-      emitBlock(stmt.body, ctx, indent + "    ", lines);
+      emitLoopBody(plan, stmt.body, ctx, indent + "    ", lines);
       lines.push(`${indent}}`);
       break;
     }
@@ -1349,14 +1626,20 @@ function emitStmt(
     case "for": {
       const initType = stmt.init.type ?? guessExprType(stmt.init.init, ctx);
       if (initType) ctx.varTypes.set(stmt.init.name, initType);
+      // The loop variable is declared outside the body and may hold a string.
+      ctx.scopes?.push(new Map());
+      declareVar(ctx, stmt.init.name, initType, stmt.init.mutable);
+      const plan = planLoop(ctx, stmt.body, { exprs: [stmt.cond], stmts: [stmt.step] });
       const initStr = initType
         ? `${stmt.init.name}: ${emitTideType(initType)} = ${emitExpr(stmt.init.init, ctx, initType)}`
         : `${stmt.init.name} := ${emitExpr(stmt.init.init, ctx)}`;
       const condStr = emitExpr(stmt.cond, ctx);
       const stepStr = `${emitLValue(stmt.step.target, ctx, true)} ${stmt.step.op ?? "="} ${emitExpr(stmt.step.value, ctx)}`;
+      emitMark(plan, indent, lines);
       lines.push(`${indent}for ${initStr}; ${condStr}; ${stepStr} {`);
-      emitBlock(stmt.body, ctx, indent + "    ", lines);
+      emitLoopBody(plan, stmt.body, ctx, indent + "    ", lines);
       lines.push(`${indent}}`);
+      ctx.scopes?.pop();
       break;
     }
 
@@ -1364,11 +1647,15 @@ function emitStmt(
       const iterType = guessExprType(stmt.iterable, ctx);
       const isRef = stmt.iterable.kind === "var" && ctx.refParams.has(stmt.iterable.name);
       const rawIter = `${emitExpr(stmt.iterable, ctx)}${isRef ? "^" : ""}`;
+      // What is iterated is evaluated once. If that allocates, the first
+      // release would free it under the loop.
+      const plan = !stmt.parallel && isPlace(stmt.iterable) ? planLoop(ctx, stmt.body) : undefined;
 
       if (iterType?.kind === "map") {
         if (stmt.indexVar) {
           ctx.varTypes.set(stmt.indexVar, iterType.key);
           ctx.varTypes.set(stmt.itemVar, iterType.value);
+          emitMark(plan, indent, lines);
           lines.push(`${indent}for _tide_k, _tide_v in ${rawIter} {`);
           lines.push(`${indent}    ${stmt.indexVar} := _tide_k`);
           lines.push(`${indent}    ${stmt.itemVar} := _tide_v`);
@@ -1376,11 +1663,12 @@ function emitStmt(
           lines.push(`${indent}    _ = ${stmt.itemVar}`);
         } else {
           ctx.varTypes.set(stmt.itemVar, iterType.key);
+          emitMark(plan, indent, lines);
           lines.push(`${indent}for _tide_k in ${rawIter} {`);
           lines.push(`${indent}    ${stmt.itemVar} := _tide_k`);
           lines.push(`${indent}    _ = ${stmt.itemVar}`);
         }
-        emitBlock(stmt.body, ctx, indent + "    ", lines);
+        emitLoopBody(plan, stmt.body, ctx, indent + "    ", lines);
         lines.push(`${indent}}`);
         break;
       }
@@ -1401,19 +1689,20 @@ function emitStmt(
         break;
       }
 
+      emitMark(plan, indent, lines);
       if (stmt.indexVar) {
         lines.push(`${indent}for _tide_item, _tide_idx in ${iterExpr} {`);
         lines.push(`${indent}    ${stmt.indexVar}: i32 = i32(_tide_idx)`);
         lines.push(`${indent}    ${stmt.itemVar} := _tide_item`);
         lines.push(`${indent}    _ = ${stmt.indexVar}`);
         lines.push(`${indent}    _ = ${stmt.itemVar}`);
-        emitBlock(stmt.body, ctx, indent + "    ", lines);
+        emitLoopBody(plan, stmt.body, ctx, indent + "    ", lines);
         lines.push(`${indent}}`);
       } else {
         lines.push(`${indent}for _tide_item in ${iterExpr} {`);
         lines.push(`${indent}    ${stmt.itemVar} := _tide_item`);
         lines.push(`${indent}    _ = ${stmt.itemVar}`);
-        emitBlock(stmt.body, ctx, indent + "    ", lines);
+        emitLoopBody(plan, stmt.body, ctx, indent + "    ", lines);
         lines.push(`${indent}}`);
       }
       break;
@@ -1460,12 +1749,19 @@ function emitStmt(
     }
 
     case "break": {
-      lines.push(`${indent}break`);
+      const loop = ctx.loops?.[ctx.loops.length - 1];
+      if (loop) {
+        lines.push(`${indent}_tide_x${loop.id} = true`);
+        lines.push(`${indent}break _tide_b${loop.id}`);
+      } else {
+        lines.push(`${indent}break`);
+      }
       break;
     }
 
     case "continue": {
-      lines.push(`${indent}continue`);
+      const loop = ctx.loops?.[ctx.loops.length - 1];
+      lines.push(loop ? `${indent}break _tide_b${loop.id}` : `${indent}continue`);
       break;
     }
 

@@ -9,41 +9,42 @@ import "core:strings"
 // Tide Dynamic JSON Inspection Helpers (O(1) cached object & array traversal)
 // ============================================================================
 
+// The caches keep their own heap copy of the text they parsed and match on its
+// bytes. Matching on the caller's pointer is not safe: scratch is released and
+// reused, so a different string can turn up at the same address and length.
 @(private = "file", thread_local)
-_tl_obj_ptr: rawptr
-@(private = "file", thread_local)
-_tl_obj_len: int
+_tl_obj_src: string
 @(private = "file", thread_local)
 _tl_obj_val: json.Value
 @(private = "file", thread_local)
 _tl_obj_valid: bool
 
 @(private = "file", thread_local)
-_tl_arr_ptr: rawptr
+_tl_arr_src: string
 @(private = "file", thread_local)
-_tl_arr_len: int
+_tl_arr_valid: bool
 @(private = "file", thread_local)
 _tl_arr_items: []string
 
 @(private = "file")
 _parse_obj_cached :: proc(raw: string) -> (json.Object, bool) {
 	if len(raw) == 0 do return nil, false
-	p := rawptr(raw_data(raw))
-	if _tl_obj_valid && _tl_obj_ptr == p && _tl_obj_len == len(raw) {
+	if _tl_obj_valid && _tl_obj_src == raw {
 		obj, ok := _tl_obj_val.(json.Object)
 		return obj, ok
 	}
 	heap := runtime.default_allocator()
 	if _tl_obj_valid {
 		json.destroy_value(_tl_obj_val, heap)
+		delete(_tl_obj_src, heap)
+		_tl_obj_src = ""
 		_tl_obj_valid = false
 	}
 	trimmed := strings.trim_space(raw)
 	if len(trimmed) == 0 do return nil, false
 	v, err := json.parse(transmute([]u8)trimmed, json.DEFAULT_SPECIFICATION, true, heap)
 	if err != .None do return nil, false
-	_tl_obj_ptr = p
-	_tl_obj_len = len(raw)
+	_tl_obj_src = strings.clone(raw, heap)
 	_tl_obj_val = v
 	_tl_obj_valid = true
 	obj, ok := v.(json.Object)
@@ -53,20 +54,20 @@ _parse_obj_cached :: proc(raw: string) -> (json.Object, bool) {
 @(private = "file")
 _ensure_arr_cached :: proc(raw: string) -> []string {
 	if len(raw) == 0 do return nil
-	p := rawptr(raw_data(raw))
-	if _tl_arr_ptr == p && _tl_arr_len == len(raw) {
+	if _tl_arr_valid && _tl_arr_src == raw {
 		return _tl_arr_items
 	}
 	heap := runtime.default_allocator()
-	if len(_tl_arr_items) > 0 {
+	if _tl_arr_valid {
 		for s in _tl_arr_items {
 			delete(s, heap)
 		}
 		delete(_tl_arr_items, heap)
 		_tl_arr_items = nil
+		delete(_tl_arr_src, heap)
+		_tl_arr_src = ""
+		_tl_arr_valid = false
 	}
-	_tl_arr_ptr = nil
-	_tl_arr_len = 0
 
 	trimmed := strings.trim_space(raw)
 	if len(trimmed) == 0 || trimmed[0] != '[' do return nil
@@ -83,8 +84,8 @@ _ensure_arr_cached :: proc(raw: string) -> []string {
 			items[i] = string(data)
 		}
 	}
-	_tl_arr_ptr = p
-	_tl_arr_len = len(raw)
+	_tl_arr_src = strings.clone(raw, heap)
+	_tl_arr_valid = true
 	_tl_arr_items = items
 	return _tl_arr_items
 }
@@ -118,7 +119,8 @@ array_len :: proc(raw: string) -> i32 {
 array_get :: proc(raw: string, idx: i32) -> string {
 	items := _ensure_arr_cached(raw)
 	if idx < 0 || int(idx) >= len(items) do return ""
-	return items[int(idx)]
+	// The cached items are freed when another array is parsed. Return a copy in scratch.
+	return strings.clone(items[int(idx)], context.temp_allocator)
 }
 
 // Returns true if JSON object `raw` contains `key`.

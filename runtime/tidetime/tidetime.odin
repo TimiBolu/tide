@@ -1,5 +1,6 @@
 package tidetime
 
+import "base:runtime"
 import "core:fmt"
 import "core:strconv"
 import "core:thread"
@@ -81,7 +82,7 @@ _interval_worker :: proc(t: ^thread.Thread) {
 	task := (^Interval_Task)(t.data)
 	ms := task.interval_ms
 	cb := task.cb
-	free(task)
+	free(task, runtime.default_allocator())
 	if ms <= 0 do ms = 1000
 	for {
 		time.sleep(time.Duration(ms) * time.Millisecond)
@@ -92,6 +93,9 @@ _interval_worker :: proc(t: ^thread.Thread) {
 
 // Spawn a background OS thread that invokes `cb` every `interval_ms` milliseconds.
 spawn_interval :: proc(interval_ms: i32, cb: proc()) {
+	// The task and the thread outlive this call and cross threads, so they go on
+	// the heap whatever the caller's allocator is (an HTTP worker's is a per-request arena).
+	context.allocator = runtime.default_allocator()
 	task := new(Interval_Task)
 	task.interval_ms = interval_ms
 	task.cb = cb

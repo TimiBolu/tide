@@ -29,15 +29,14 @@ rand_hex :: proc(n_bytes: i32) -> string {
 	if n > 256 do n = 256
 	buf: [256]u8
 	crypto.rand_bytes(buf[:n])
-	encoded := hex.encode(buf[:n])
+	encoded := hex.encode(buf[:n], context.temp_allocator)
 	return string(encoded)
 }
 
 // Compute SHA-256 digest of `data` as a 64-character lowercase hex string.
 sha256_hex :: proc(data: string) -> string {
-	digest := hash.hash_string(.SHA256, data)
-	defer delete(digest)
-	encoded := hex.encode(digest)
+	digest := hash.hash_string(.SHA256, data, context.temp_allocator)
+	encoded := hex.encode(digest, context.temp_allocator)
 	return string(encoded)
 }
 
@@ -45,7 +44,7 @@ sha256_hex :: proc(data: string) -> string {
 hmac_sha256_hex :: proc(key: string, msg: string) -> string {
 	buf: [32]u8
 	hmac.sum(.SHA256, buf[:], transmute([]u8)msg, transmute([]u8)key)
-	encoded := hex.encode(buf[:])
+	encoded := hex.encode(buf[:], context.temp_allocator)
 	return string(encoded)
 }
 

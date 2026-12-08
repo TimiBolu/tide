@@ -1,5 +1,6 @@
 package tidenet
 
+import "base:runtime"
 import "core:fmt"
 import "core:mem"
 import "core:net"
@@ -38,7 +39,9 @@ alloc_handle :: proc(s: net.TCP_Socket) -> i32 {
 		if !slots[i].used {
 			slots[i].used = true
 			slots[i].sock = s
-			clear(&slots[i].buf)
+			// The read buffer lives as long as the socket. Give it the heap by name,
+			// or it would take whatever allocator the first reader's context has.
+			slots[i].buf = make([dynamic]u8, 0, 0, runtime.default_allocator())
 			slots[i].pos = 0
 			return i32(i)
 		}
@@ -171,7 +174,7 @@ recv_line :: proc(client: i32) -> string {
 				if end > slot.pos && slot.buf[end - 1] == '\r' {
 					end -= 1
 				}
-				line := strings.clone(string(slot.buf[slot.pos:end]))
+				line := strings.clone(string(slot.buf[slot.pos:end]), context.temp_allocator)
 				slot.pos = i + 1
 				if slot.pos == len(slot.buf) {
 					clear(&slot.buf)
@@ -207,7 +210,7 @@ recv_exact :: proc(client: i32, n: i32) -> string {
 			return ""
 		}
 	}
-	out := strings.clone(string(slot.buf[slot.pos:slot.pos + want]))
+	out := strings.clone(string(slot.buf[slot.pos:slot.pos + want]), context.temp_allocator)
 	slot.pos += want
 	if slot.pos == len(slot.buf) {
 		clear(&slot.buf)
@@ -235,7 +238,8 @@ bytes_as_str :: proc(buf: ^[]u8, n: i32) -> string {
 		return ""
 	}
 	limit := min(int(n), len(buf^))
-	return string(buf^[:limit])
+	// The next recv overwrites the buffer. Return a copy in scratch, not a view of it.
+	return strings.clone_from_bytes(buf^[:limit], context.temp_allocator)
 }
 
 str_cat :: proc(a: mem.Allocator, s1: string, s2: string) -> string {

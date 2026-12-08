@@ -72,7 +72,8 @@ g_in_worker: bool
 res_sse_subscribe :: proc(req_id: i32, topic: string) {
 	if req_id <= 0 || (g_active_conn == nil && !g_in_worker) do return
 	g_sse_pending = true
-	g_sse_topic = topic
+	// Read after the handler returns, so keep a copy in the request arena.
+	g_sse_topic = to_req(topic)
 }
 
 @(private)

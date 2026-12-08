@@ -66,10 +66,10 @@ function checkOdinOracle(odinCode: string, tag: string): void {
 }
 
 // ============================================================================
-// 1. End-to-End Valid Programs (v0.1 & v0.2)
+// 1. End-to-End Valid Programs
 // ============================================================================
 
-describe("Tide v0.2 — Valid Programs & Odin Lowering", () => {
+describe("Valid Programs & Odin Lowering", () => {
   test("compiles examples/game.tide cleanly", () => {
     const gameSrc = fs.readFileSync(
       path.resolve(import.meta.dir, "../examples/game.tide"),
@@ -223,7 +223,7 @@ describe("Tide v0.2 — Valid Programs & Odin Lowering", () => {
 // 2. Static Safety Invariant Rejection Tests (INV-1 through INV-5)
 // ============================================================================
 
-describe("Tide v0.2 — Static Safety Invariants", () => {
+describe("Static Safety Invariants", () => {
   test("INV-1: rejects slices inside struct fields", () => {
     expectInvariant(
       `
@@ -528,7 +528,7 @@ describe("Tide v0.2 — Static Safety Invariants", () => {
 // 3. Property-Based Fuzzer (Deterministic PRNG)
 // ============================================================================
 
-describe("Tide v0.2 — Property-Based Fuzzing", () => {
+describe("Property-Based Fuzzing", () => {
   function makeRng(seed: number) {
     let s = seed >>> 0;
     return () => {
@@ -769,10 +769,10 @@ describe("Tide v0.2 — Property-Based Fuzzing", () => {
 });
 
 // ============================================================================
-// 4. Tide v1.0 — Type Aliases, Defer, Multi-File Modules & Reference Interpreter
+// 4. Type Aliases, Defer, Multi-File Modules & Reference Interpreter
 // ============================================================================
 
-describe("Tide v1.0 — Type Aliases, Defer & Modules", () => {
+describe("Type Aliases, Defer & Modules", () => {
   test("supports type aliases and lowers them to Odin", () => {
     const src = `
       type EntityId = u64;
@@ -886,7 +886,7 @@ describe("Tide v1.0 — Type Aliases, Defer & Modules", () => {
   });
 });
 
-describe("Tide v1.0 — Reference Interpreter & Differential Verification", () => {
+describe("Reference Interpreter & Differential Verification", () => {
   test("executes examples/game.tide and examples/systems.tide cleanly", () => {
     const gameRes = runTideFile(path.resolve(import.meta.dir, "../examples/game.tide"));
     expect(gameRes.exitValue).toBe(0);
@@ -947,7 +947,7 @@ describe("Tide v1.0 — Reference Interpreter & Differential Verification", () =
       const outOdin = "/tmp/tide_diff_fib.odin";
       const outBin = "/tmp/tide_diff_fib_bin";
       fs.writeFileSync(outOdin, odin, "utf8");
-      execSync(`"${ODIN_BIN}" build "${outOdin}" -file -out:"${outBin}"`, { stdio: "pipe" });
+      execSync(`"${ODIN_BIN}" build "${outOdin}" -file ${ODIN_COLLECTION_FLAG} -out:"${outBin}"`, { stdio: "pipe" });
       const odinStdout = execSync(`"${outBin}"`, { encoding: "utf8" });
       expect(odinStdout).toBe(interp.stdout);
     }
@@ -971,7 +971,7 @@ describe("Tide v1.0 — Reference Interpreter & Differential Verification", () =
       const outOdin = "/tmp/tide_diff_stdlib.odin";
       const outBin = "/tmp/tide_diff_stdlib_bin";
       fs.writeFileSync(outOdin, odin, "utf8");
-      execSync(`"${ODIN_BIN}" build "${outOdin}" -file -out:"${outBin}"`, { stdio: "pipe" });
+      execSync(`"${ODIN_BIN}" build "${outOdin}" -file ${ODIN_COLLECTION_FLAG} -out:"${outBin}"`, { stdio: "pipe" });
       const odinStdout = execSync(`"${outBin}"`, { encoding: "utf8" });
       expect(odinStdout).toBe(interp.stdout);
     }
@@ -1017,7 +1017,7 @@ describe("Tide v1.0 — Reference Interpreter & Differential Verification", () =
       const outOdin = "/tmp/tide_diff_ns.odin";
       const outBin = "/tmp/tide_diff_ns_bin";
       fs.writeFileSync(outOdin, odin, "utf8");
-      execSync(`"${ODIN_BIN}" build "${outOdin}" -file -out:"${outBin}"`, { stdio: "pipe" });
+      execSync(`"${ODIN_BIN}" build "${outOdin}" -file ${ODIN_COLLECTION_FLAG} -out:"${outBin}"`, { stdio: "pipe" });
       const odinStdout = execSync(`"${outBin}"`, { encoding: "utf8" });
       expect(odinStdout).toBe(interp.stdout);
     }
@@ -1059,7 +1059,7 @@ describe("Tide v1.0 — Reference Interpreter & Differential Verification", () =
         const outOdin = `/tmp/tide_fuzz_diff_${i}.odin`;
         const outBin = `/tmp/tide_fuzz_diff_${i}_bin`;
         fs.writeFileSync(outOdin, odin, "utf8");
-        execSync(`"${ODIN_BIN}" build "${outOdin}" -file -out:"${outBin}"`, { stdio: "pipe" });
+        execSync(`"${ODIN_BIN}" build "${outOdin}" -file ${ODIN_COLLECTION_FLAG} -out:"${outBin}"`, { stdio: "pipe" });
         const odinStdout = execSync(`"${outBin}"`, { encoding: "utf8" });
         expect(odinStdout).toBe(interp.stdout);
       }
@@ -1068,11 +1068,11 @@ describe("Tide v1.0 — Reference Interpreter & Differential Verification", () =
 });
 
 // ============================================================================
-// 5. Tide v1.1 — Language-Complete Core (Chars, String Views, Primitive Match,
+// 5. Language-Complete Core (Chars, String Views, Primitive Match,
 //    Function Pointers, Arena Parameters, Full Bitwise Compound Ops)
 // ============================================================================
 
-describe("Tide v1.1 — Language-Complete Core", () => {
+describe("Language-Complete Core", () => {
   test("char literals, string indexing, string slicing, and primitive match work natively", () => {
     const src = `
       fn count_words(s: string): i32 {
@@ -1113,7 +1113,7 @@ describe("Tide v1.1 — Language-Complete Core", () => {
       const outOdin = "/tmp/tide_v11_strings.odin";
       const outBin = "/tmp/tide_v11_strings_bin";
       fs.writeFileSync(outOdin, odin, "utf8");
-      execSync(`"${ODIN_BIN}" build "${outOdin}" -file -out:"${outBin}"`, { stdio: "pipe" });
+      execSync(`"${ODIN_BIN}" build "${outOdin}" -file ${ODIN_COLLECTION_FLAG} -out:"${outBin}"`, { stdio: "pipe" });
       const odinStdout = execSync(`"${outBin}"`, { encoding: "utf8" });
       expect(odinStdout).toBe(interp.stdout);
     }
@@ -1158,7 +1158,7 @@ describe("Tide v1.1 — Language-Complete Core", () => {
       const outOdin = "/tmp/tide_v11_fnptr.odin";
       const outBin = "/tmp/tide_v11_fnptr_bin";
       fs.writeFileSync(outOdin, odin, "utf8");
-      execSync(`"${ODIN_BIN}" build "${outOdin}" -file -out:"${outBin}"`, { stdio: "pipe" });
+      execSync(`"${ODIN_BIN}" build "${outOdin}" -file ${ODIN_COLLECTION_FLAG} -out:"${outBin}"`, { stdio: "pipe" });
       const odinStdout = execSync(`"${outBin}"`, { encoding: "utf8" });
       expect(odinStdout).toBe(interp.stdout);
     }
@@ -1193,7 +1193,7 @@ describe("Tide v1.1 — Language-Complete Core", () => {
       const outOdin = "/tmp/tide_v11_arena.odin";
       const outBin = "/tmp/tide_v11_arena_bin";
       fs.writeFileSync(outOdin, odin, "utf8");
-      execSync(`"${ODIN_BIN}" build "${outOdin}" -file -out:"${outBin}"`, { stdio: "pipe" });
+      execSync(`"${ODIN_BIN}" build "${outOdin}" -file ${ODIN_COLLECTION_FLAG} -out:"${outBin}"`, { stdio: "pipe" });
       const odinStdout = execSync(`"${outBin}"`, { encoding: "utf8" });
       expect(odinStdout).toBe(interp.stdout);
     }
@@ -1233,7 +1233,7 @@ describe("Tide v1.1 — Language-Complete Core", () => {
       const outOdin = "/tmp/tide_v11_bitops.odin";
       const outBin = "/tmp/tide_v11_bitops_bin";
       fs.writeFileSync(outOdin, odin, "utf8");
-      execSync(`"${ODIN_BIN}" build "${outOdin}" -file -out:"${outBin}"`, { stdio: "pipe" });
+      execSync(`"${ODIN_BIN}" build "${outOdin}" -file ${ODIN_COLLECTION_FLAG} -out:"${outBin}"`, { stdio: "pipe" });
       const odinStdout = execSync(`"${outBin}"`, { encoding: "utf8" });
       expect(odinStdout).toBe(interp.stdout);
     }
@@ -1251,7 +1251,7 @@ describe("Tide v1.1 — Language-Complete Core", () => {
       const outOdin = "/tmp/tide_v11_calc.odin";
       const outBin = "/tmp/tide_v11_calc_bin";
       fs.writeFileSync(outOdin, odin, "utf8");
-      execSync(`"${ODIN_BIN}" build "${outOdin}" -file -out:"${outBin}"`, { stdio: "pipe" });
+      execSync(`"${ODIN_BIN}" build "${outOdin}" -file ${ODIN_COLLECTION_FLAG} -out:"${outBin}"`, { stdio: "pipe" });
       const odinStdout = execSync(`"${outBin}"`, { encoding: "utf8" });
       expect(odinStdout).toBe(interp.stdout);
     }
@@ -1262,7 +1262,7 @@ describe("Tide v1.1 — Language-Complete Core", () => {
 // 6. Ergonomics — pub Visibility & Multi-Error Diagnostics
 // ============================================================================
 
-describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
+describe("pub Visibility & Multi-Error Diagnostics", () => {
   test("pub visibility allows exported symbols and rejects private symbols across modules", () => {
     const tmpDir = "/tmp/tide_pub_test";
     fs.mkdirSync(tmpDir, { recursive: true });
@@ -1361,7 +1361,7 @@ describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
       const outOdin = "/tmp/tide_native_json.odin";
       const outBin = "/tmp/tide_native_json_bin";
       fs.writeFileSync(outOdin, odin, "utf8");
-      execSync(`"${ODIN_BIN}" build "${outOdin}" -file -out:"${outBin}"`, { stdio: "pipe" });
+      execSync(`"${ODIN_BIN}" build "${outOdin}" -file ${ODIN_COLLECTION_FLAG} -out:"${outBin}"`, { stdio: "pipe" });
       const odinStdout = execSync(`"${outBin}"`, { encoding: "utf8" });
       expect(odinStdout).toBe(interp.stdout);
     }
@@ -1397,7 +1397,7 @@ describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
       const outOdin = "/tmp/tide_infer_borrow.odin";
       const outBin = "/tmp/tide_infer_borrow_bin";
       fs.writeFileSync(outOdin, odin, "utf8");
-      execSync(`"${ODIN_BIN}" build "${outOdin}" -file -out:"${outBin}"`, { stdio: "pipe" });
+      execSync(`"${ODIN_BIN}" build "${outOdin}" -file ${ODIN_COLLECTION_FLAG} -out:"${outBin}"`, { stdio: "pipe" });
       const odinStdout = execSync(`"${outBin}"`, { encoding: "utf8" });
       expect(odinStdout).toBe(interp.stdout);
     }
@@ -1439,7 +1439,7 @@ describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
       const outOdin = "/tmp/tide_for_of_interp.odin";
       const outBin = "/tmp/tide_for_of_interp_bin";
       fs.writeFileSync(outOdin, odin, "utf8");
-      execSync(`"${ODIN_BIN}" build "${outOdin}" -file -out:"${outBin}"`, { stdio: "pipe" });
+      execSync(`"${ODIN_BIN}" build "${outOdin}" -file ${ODIN_COLLECTION_FLAG} -out:"${outBin}"`, { stdio: "pipe" });
       const odinStdout = execSync(`"${outBin}"`, { encoding: "utf8" });
       expect(odinStdout).toBe(interp.stdout);
     }
@@ -1630,7 +1630,7 @@ describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
       const outOdin = "/tmp/tide_generics_diff.odin";
       const outBin = "/tmp/tide_generics_diff_bin";
       fs.writeFileSync(outOdin, odin, "utf8");
-      execSync(`"${ODIN_BIN}" build "${outOdin}" -file -out:"${outBin}"`, { stdio: "pipe" });
+      execSync(`"${ODIN_BIN}" build "${outOdin}" -file ${ODIN_COLLECTION_FLAG} -out:"${outBin}"`, { stdio: "pipe" });
       const odinOut = execSync(`"${outBin}"`, { encoding: "utf8" });
       expect(odinOut).toBe(interp.stdout);
     }
@@ -1734,14 +1734,14 @@ describe("Tide Ergonomics — pub Visibility & Multi-Error Diagnostics", () => {
       const outOdin = "/tmp/tide_parallel_compute_diff.odin";
       const outBin = "/tmp/tide_parallel_compute_diff_bin";
       fs.writeFileSync(outOdin, odin, "utf8");
-      execSync(`"${ODIN_BIN}" build "${outOdin}" -file -out:"${outBin}"`, { stdio: "pipe" });
+      execSync(`"${ODIN_BIN}" build "${outOdin}" -file ${ODIN_COLLECTION_FLAG} -out:"${outBin}"`, { stdio: "pipe" });
       const odinOut = execSync(`"${outBin}"`, { encoding: "utf8" });
       expect(odinOut).toBe(interp.stdout);
     }
   }, 20_000);
 });
 
-describe("Tide v2.0 — Language Ergonomics", () => {
+describe("Language Ergonomics", () => {
   const RUNTIME_DIR = path.resolve(import.meta.dir, "..", "runtime");
 
   function runDifferential(name: string, src: string, expectedStdout: string) {
@@ -2130,6 +2130,8 @@ line2\`;
       const rendered = formatDiagnostic(err, fs.readFileSync(mainPath, "utf8"), mainPath);
       expect(rendered).toContain("helper.tide:2:");
       expect(rendered).toContain(`let x: i32 = "not_an_int";`);
+      // The caret is under the value, which is what has the wrong type.
+      expect(err.span?.col).toBe(16);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -2536,5 +2538,257 @@ line2\`;
     `);
     expect(odin).toContain("live_helper :: proc");
     expect(odin).not.toContain("dead_helper :: proc");
+  });
+});
+
+// Strings built at run time live in scratch. A loop gives back the scratch
+// of each pass and keeps the strings that variables outside its body hold.
+describe("Strings and scratch", () => {
+  const KEEPS = `
+    struct Inner { label: string; n: i32; }
+    union MaybeStr { Some: string; None; }
+    struct Note { title: string; tags: [2]string; inner: Inner; best: MaybeStr; }
+
+    fn rename(out: &mut Note, k: i32): void {
+      for (i in 0..3) {
+        out.title = "title \${k}.\${i}";
+        out.inner.label = "label \${k}.\${i}";
+      }
+    }
+
+    fn first_long(n: i32): string {
+      var i: i32 = 0;
+      while i < n {
+        let s = "candidate \${i} xxxxxxxxxxxxxxxxxxxx";
+        if i == 7 {
+          return s;
+        }
+        i = i + 1;
+      }
+      return "none";
+    }
+
+    fn main(): void {
+      var last = "start";
+      var acc = "";
+      var note = Note { title: "t", tags: ["a", "b"], inner: Inner { label: "l", n: 0 }, best: MaybeStr.None };
+      var count: i32 = 0;
+      for (i in 0..400) {
+        let s = "item \${i} padded with some more text to move the allocator along";
+        if i % 3 == 0 {
+          continue;
+        }
+        if i % 7 == 0 {
+          last = s;
+        }
+        if i % 100 == 1 {
+          acc = acc + "[\${i}]";
+          note.tags[1] = "tag \${i}";
+          note.best = MaybeStr.Some("best \${i}");
+          rename(&mut note, i);
+        }
+        var j: i32 = 0;
+        while j < 5 {
+          let t = "inner \${i} \${j}";
+          if j == 3 {
+            note.tags[0] = t;
+            break;
+          }
+          j = j + 1;
+        }
+        count = count + 1;
+        if i == 390 {
+          break;
+        }
+      }
+      println(last);
+      println(acc);
+      println(note.title, note.tags[0], note.tags[1], note.inner.label);
+      match note.best {
+        case Some(b) { println(b); }
+        case None { println("none"); }
+      }
+      println(count, first_long(20));
+
+      pool mem {
+        var names = mem.list(string, 4);
+        for (i in 0..300) {
+          let n = "name \${i}";
+          if i % 100 == 0 {
+            names.push(n);
+          }
+        }
+        var joined = "";
+        for (let n of names) {
+          joined = joined + n + ";";
+        }
+        println(joined, names.len);
+      }
+    }
+  `;
+
+  function build(name: string, odin: string): string {
+    const outOdin = `/tmp/tide_scratch_${name}.odin`;
+    const outBin = `/tmp/tide_scratch_${name}_bin`;
+    fs.writeFileSync(outOdin, odin, "utf8");
+    execSync(`"${ODIN_BIN}" build "${outOdin}" -file ${ODIN_COLLECTION_FLAG} -out:"${outBin}"`, { stdio: "pipe" });
+    return outBin;
+  }
+
+  test("strings held outside a loop survive its releases, in every place one can be held", () => {
+    const { ast, odin } = compileTide(KEEPS);
+    const interp = interpretProgram(ast);
+    expect(interp.stdout).toBe(
+      [
+        "item 392 padded with some more text to move the allocator along",
+        "[1][101][301]",
+        "title 301.2 inner 398 3 tag 301 label 301.2",
+        "best 301",
+        "266 candidate 7 xxxxxxxxxxxxxxxxxxxx",
+        "name 0;name 100;name 200; 3",
+        "",
+      ].join("\n")
+    );
+    // Released scratch is zeroed, so a string freed too early prints wrong.
+    if (ODIN_BIN) {
+      expect(execSync(`"${build("keeps", odin)}"`, { encoding: "utf8" })).toBe(interp.stdout);
+    }
+  }, 30_000);
+
+  test("a loop that builds strings uses the same memory however long it runs", () => {
+    if (!ODIN_BIN) return;
+    const program = (passes: number) => `
+      fn main(): void {
+        var i: i32 = 0;
+        var total: i32 = 0;
+        var last = "";
+        while i < ${passes} {
+          let s = "note number \${i} of many";
+          total = total + (s[0] as i32);
+          if i % 1000 == 0 {
+            last = s;
+          }
+          i = i + 1;
+        }
+        println(total, last);
+      }
+    `;
+    const peak = (passes: number): number => {
+      const bin = build(`grow_${passes}`, compileTide(program(passes)).odin);
+      const run = Bun.spawnSync([bin]);
+      expect(run.exitCode).toBe(0);
+      return run.resourceUsage!.maxRSS;
+    };
+    const short = peak(20_000);
+    const long = peak(2_000_000);
+    // A hundred times the passes built about 50 MB of strings.
+    expect(long).toBeLessThan(short + 4 * 1024 * 1024);
+  }, 60_000);
+
+  test("a loop that puts strings in an outer List, Map or slice does not release", () => {
+    const { odin } = compileTide(`
+      fn main(): void {
+        pool mem {
+          var names = mem.list(string, 4);
+          var seen = mem.map(string, i32, 4);
+          for (i in 0..3) {
+            names.push("name \${i}");
+          }
+          for (i in 0..3) {
+            seen.set("key \${i}", i);
+          }
+          println(names.len);
+        }
+      }
+    `);
+    expect(odin).not.toContain("_tide_str.");
+  });
+
+  test("a loop that builds no strings is left as written", () => {
+    const { odin } = compileTide(`
+      fn main(): void {
+        var total: i32 = 0;
+        for (i in 0..10) {
+          if i == 3 { continue; }
+          total = total + i * 2;
+        }
+        println(total);
+      }
+    `);
+    expect(odin).not.toContain("tidestr");
+    expect(odin).toContain("continue");
+  });
+
+  test("reading an outer List in a loop does not stop the release", () => {
+    const { odin } = compileTide(`
+      fn main(): void {
+        pool mem {
+          var names = mem.list(string, 4);
+          names.push("a");
+          var out = "";
+          for (i in 0..3) {
+            out = out + names[0] + "\${names.len}";
+          }
+          println(out);
+        }
+      }
+    `);
+    expect(odin).toContain("_tide_str.keep(&_tide_m1, &out)");
+  });
+
+  test("a loop that may send to an isolate does not release", () => {
+    const { odin } = compileTide(`
+      union Msg { Say: string; Done; }
+      isolate W {
+        on (msg: Msg) {
+          match msg {
+            case Say(s) { println(s); }
+            case Done { stop_isolates(); }
+          }
+        }
+      }
+      fn tell(w: Handle<W>, k: i32): void {
+        send(w, Msg.Say("hello \${k}"));
+      }
+      isolate C {
+        w: Handle<W>;
+        init() {
+          self.w = spawn(W);
+          for (i in 0..3) {
+            tell(self.w, i);
+          }
+          send(self.w, Msg.Done);
+        }
+        on (msg: Msg) { }
+      }
+      fn main(): void { run_isolates(1, C); }
+    `);
+    expect(odin).not.toContain("_tide_str.");
+  });
+});
+
+describe("Namespaced imports of the standard library", () => {
+  test("an extern answers to the name it was declared with, and to its alias", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tide-ns-"));
+    try {
+      const mainPath = path.join(dir, "main.tide");
+      fs.writeFileSync(
+        mainPath,
+        [
+          `import "std/time" as time;`,
+          `fn main(): void {`,
+          `  time.sleep_ms(1);`,
+          `  println(time.unix_sec() > 0, time.time_unix_ms() > 0);`,
+          `}`,
+          ``,
+        ].join("\n")
+      );
+      const { odin } = compileTideFile(mainPath);
+      expect(odin).toContain("_tide_tide_tidetime.sleep_ms(1)");
+      expect(odin).toContain("_tide_tide_tidetime.unix_sec()");
+      expect(odin).toContain("_tide_tide_tidetime.unix_ms()");
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

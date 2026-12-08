@@ -172,28 +172,31 @@ _worker_thread_main :: proc(t: ^thread.Thread) {
 		_g_wp_count -= 1
 		sync.mutex_unlock(&_g_wp_mu)
 
-		// Reset per-request scratch arena in O(1)
+		// Reset per-request scratch arena in O(1). This thread is ours and no
+		// Tide frame is below, so freeing all of scratch is safe here.
 		free_all(scratch_alloc)
 		context.temp_allocator = scratch_alloc
 		context.allocator = scratch_alloc
 
+		// The request itself is kept out of scratch, in this thread's request arena.
+		req_arena_reset()
+		req_alloc := req_allocator()
+
 		g_req = Request_State {
 			started_at = time.now(),
-			headers    = make(map[string]string, 16, scratch_alloc),
-			params     = make(map[string]string, 8, scratch_alloc),
-			query_map  = make(map[string]string, 8, scratch_alloc),
+			headers    = make(map[string]string, 16, req_alloc),
+			params     = make(map[string]string, 8, req_alloc),
+			query_map  = make(map[string]string, 8, req_alloc),
 			status     = 404,
 			resp_body  = `{"error":"not found"}`,
 			resp_ctype = "application/json",
 			active     = true,
 		}
 
-		parse_raw_http(job.raw, &g_req, scratch_alloc)
+		parse_raw_http(job.raw, &g_req, req_alloc)
 		conn_hdr := g_req.headers["connection"] or_else ""
 		keep_alive := !strings_equal_fold_ascii(conn_hdr, "close")
 
-		g_sse_pending = false
-		g_sse_topic = ""
 		g_in_worker = true
 		if g_tina_handler != nil {
 			g_tina_handler(1)
@@ -215,7 +218,8 @@ _worker_thread_main :: proc(t: ^thread.Thread) {
 			res.resp_body = clone_str_heap(g_req.resp_body, heap)
 		}
 
-		// Free the request raw buffer
+		// Free the request raw buffer. g_req pointed into it, so clear that too.
+		g_req = {}
 		delete(job.raw, heap)
 
 		// Push completed result to target shard's done queue and wake shard

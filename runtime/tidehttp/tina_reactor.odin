@@ -423,6 +423,7 @@ _finish_upstream_callback :: proc(self: ^ConnIsolate, status: i32, body: string)
 	cb := self.on_fetch
 	self.on_fetch = nil
 
+	req_arena_reset()
 	g_req = Request_State {
 		started_at = time.now(),
 		status     = 200,
@@ -433,7 +434,8 @@ _finish_upstream_callback :: proc(self: ^ConnIsolate, status: i32, body: string)
 	if cb != nil {
 		prev_alloc := context.allocator
 		context.allocator = context.temp_allocator
-		cb(1, status, body)
+		// `body` points into a reactor buffer. Hand the callback a copy in scratch.
+		cb(1, status, to_scratch(body))
 		context.allocator = prev_alloc
 	}
 	return _flush_client_response(self)
@@ -578,7 +580,10 @@ _conn_handler :: proc(self_raw: rawptr, message: ^tina.Message) -> tina.Isolate_
 			extra_headers = res.extra_headers,
 			active        = true,
 		}
-		return _flush_client_response(self)
+		tr := _flush_client_response(self)
+		// `res` is freed on return. Leave nothing in g_req pointing at it.
+		g_req = {}
+		return tr
 
 	case tina.IO_TAG_CONNECT_COMPLETE:
 		if self.phase != .Upstream_Connect || message.io.result < 0 {

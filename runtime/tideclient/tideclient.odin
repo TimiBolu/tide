@@ -202,10 +202,11 @@ post :: proc(url: string, body: string, headers_nl: string, timeout_ms: i32) -> 
 	return request("POST", url, body, headers_nl, timeout_ms)
 }
 
+// The next request frees and replaces both of these, so callers get a copy in scratch.
 last_body :: proc() -> string {
-	return _tl_last_body
+	return strings.clone(_tl_last_body, context.temp_allocator)
 }
 
 last_error :: proc() -> string {
-	return _tl_last_error
+	return strings.clone(_tl_last_error, context.temp_allocator)
 }

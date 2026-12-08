@@ -46,12 +46,13 @@ res_static_dir :: proc(req_id: i32, root_dir: string) -> bool {
 
 	ta := context.temp_allocator
 	candidate := filepath.join({root_dir, rel}, ta)
-	data, ok := os.read_entire_file(candidate, ta)
+	// The body is kept until the response is sent, so read it into the request arena.
+	data, ok := os.read_entire_file(candidate, req_allocator())
 	if !ok {
 		// SPA fallback to index.html if path has no file extension
 		if len(filepath.ext(rel)) == 0 {
 			fallback := filepath.join({root_dir, "index.html"}, ta)
-			data, ok = os.read_entire_file(fallback, ta)
+			data, ok = os.read_entire_file(fallback, req_allocator())
 			if ok {
 				candidate = fallback
 			}
