@@ -243,14 +243,14 @@ function HomePage() {
             </a>
             . Write expressive services, databases, and CLI tools with explicit{" "}
             <strong style={{ color: "var(--text-contrast)" }}>arenas and reclaimable pools</strong>,{" "}
-            <Link to="/docs" hash="traits" className="tide-link">
+            <Link to="/docs" className="tide-link">
               traits and bounded generics
             </Link>
             , isolates, and capability-sandboxed packages.
           </p>
 
           <div className="flex flex-wrap items-center gap-3 pt-1">
-            <Link to="/docs" hash="install" className="tide-btn">
+            <Link to="/docs" className="tide-btn">
               Get Started
             </Link>
             <Link to="/playground" className="tide-btn-outline">
@@ -516,16 +516,16 @@ loggr-mcp      Go   [███████████████████�
               <li>Content-addressed store in <code className="tide-code">~/.tide/store</code> with SHA-256 verification.</li>
               <li>Zero post-install scripts. Monorepo Git/GitHub subdirectory imports with commit SHA pinning.</li>
               <li>
-                Database-ready stdlib: <Link to="/stdlib" className="tide-link">std/fs</Link>,{" "}
-                <Link to="/stdlib" className="tide-link">std/bytes</Link> (CRC32C), and{" "}
-                <Link to="/stdlib" className="tide-link">std/crypto</Link> (X25519 + XChaCha20-Poly1305).
+                Database-ready stdlib: <Link to="/docs" hash="std" className="tide-link">std/fs</Link>,{" "}
+                <Link to="/docs" hash="std" className="tide-link">std/bytes</Link> (CRC32C), and{" "}
+                <Link to="/docs" hash="std" className="tide-link">std/crypto</Link> (X25519 + XChaCha20-Poly1305).
               </li>
             </ul>
             <div className="flex flex-wrap items-center gap-3 pt-1">
               <Link to="/docs" className="tide-btn">
                 Read documentation
               </Link>
-              <Link to="/stdlib" className="tide-btn-outline">
+              <Link to="/docs" hash="std" className="tide-btn-outline">
                 Browse Stdlib
               </Link>
             </div>

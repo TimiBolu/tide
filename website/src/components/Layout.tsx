@@ -90,7 +90,6 @@ export function SiteShell({ children }: { children: React.ReactNode }) {
               {[
                 { to: "/", label: "Overview" },
                 { to: "/docs", label: "Docs" },
-                { to: "/stdlib", label: "Stdlib" },
                 { to: "/playground", label: "Playground" },
               ].map((item) => (
                 <Link
@@ -141,7 +140,7 @@ export function SiteShell({ children }: { children: React.ReactNode }) {
             <Link to="/playground" className="tide-btn-outline">
               Playground
             </Link>
-            <Link to="/docs" hash="install" className="tide-btn">
+            <Link to="/docs" className="tide-btn">
               Install Tide
             </Link>
           </div>
@@ -186,9 +185,9 @@ export function SiteShell({ children }: { children: React.ReactNode }) {
             <div className="p-6 flex flex-col gap-3" style={{ borderRight: "1px solid var(--border-primary)" }}>
               <div className="tide-eyebrow">Language</div>
               <div className="flex flex-col gap-1.5 text-sm">
-                <Link to="/docs" hash="invariants" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>INV-1..5 Safety</Link>
-                <Link to="/docs" hash="memory" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>Arenas & Pools</Link>
-                <Link to="/docs" hash="traits" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>Traits & Generics</Link>
+                <Link to="/docs" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>INV-1..5 Safety</Link>
+                <Link to="/docs" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>Arenas & Pools</Link>
+                <Link to="/docs" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>Traits & Generics</Link>
                 <Link to="/playground" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>Odin Lowering</Link>
               </div>
             </div>
@@ -196,10 +195,10 @@ export function SiteShell({ children }: { children: React.ReactNode }) {
             <div className="p-6 flex flex-col gap-3" style={{ borderRight: "1px solid var(--border-primary)" }}>
               <div className="tide-eyebrow">Toolchain</div>
               <div className="flex flex-col gap-1.5 text-sm">
-                <Link to="/docs" hash="install" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>Install CLI</Link>
-                <Link to="/docs" hash="docker" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>Docker Builder</Link>
-                <Link to="/docs" hash="packages" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>Package Sandbox</Link>
-                <Link to="/stdlib" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>Standard Library</Link>
+                <Link to="/docs" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>Install CLI</Link>
+                <Link to="/docs" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>Docker Builder</Link>
+                <Link to="/docs" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>Package Sandbox</Link>
+                <Link to="/docs" hash="std" className="no-underline hover:underline" style={{ color: "var(--text-primary)" }}>Standard Library</Link>
               </div>
             </div>
 

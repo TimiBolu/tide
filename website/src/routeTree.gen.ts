@@ -10,19 +10,15 @@
 
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
-import { Route as DocsRouteImport } from './routes/docs'
 import { Route as HealthCheckRouteImport } from './routes/health-check'
 import { Route as PlaygroundRouteImport } from './routes/playground'
 import { Route as StdlibRouteImport } from './routes/stdlib'
+import { Route as DocsIndexRouteImport } from './routes/docs.index'
+import { Route as DocsSectionSlugRouteImport } from './routes/docs.$section.$slug'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
   path: '/',
-  getParentRoute: () => rootRouteImport,
-} as any)
-const DocsRoute = DocsRouteImport.update({
-  id: '/docs',
-  path: '/docs',
   getParentRoute: () => rootRouteImport,
 } as any)
 const HealthCheckRoute = HealthCheckRouteImport.update({
@@ -40,43 +36,76 @@ const StdlibRoute = StdlibRouteImport.update({
   path: '/stdlib',
   getParentRoute: () => rootRouteImport,
 } as any)
+const DocsIndexRoute = DocsIndexRouteImport.update({
+  id: '/docs/',
+  path: '/docs/',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const DocsSectionSlugRoute = DocsSectionSlugRouteImport.update({
+  id: '/docs/$section/$slug',
+  path: '/docs/$section/$slug',
+  getParentRoute: () => rootRouteImport,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
-  '/docs': typeof DocsRoute
   '/health-check': typeof HealthCheckRoute
   '/playground': typeof PlaygroundRoute
   '/stdlib': typeof StdlibRoute
+  '/docs/': typeof DocsIndexRoute
+  '/docs/$section/$slug': typeof DocsSectionSlugRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
-  '/docs': typeof DocsRoute
   '/health-check': typeof HealthCheckRoute
   '/playground': typeof PlaygroundRoute
   '/stdlib': typeof StdlibRoute
+  '/docs': typeof DocsIndexRoute
+  '/docs/$section/$slug': typeof DocsSectionSlugRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
-  '/docs': typeof DocsRoute
   '/health-check': typeof HealthCheckRoute
   '/playground': typeof PlaygroundRoute
   '/stdlib': typeof StdlibRoute
+  '/docs/': typeof DocsIndexRoute
+  '/docs/$section/$slug': typeof DocsSectionSlugRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
-  fullPaths: '/' | '/docs' | '/health-check' | '/playground' | '/stdlib'
+  fullPaths:
+    | '/'
+    | '/health-check'
+    | '/playground'
+    | '/stdlib'
+    | '/docs/'
+    | '/docs/$section/$slug'
   fileRoutesByTo: FileRoutesByTo
-  to: '/' | '/docs' | '/health-check' | '/playground' | '/stdlib'
-  id: '__root__' | '/' | '/docs' | '/health-check' | '/playground' | '/stdlib'
+  to:
+    | '/'
+    | '/health-check'
+    | '/playground'
+    | '/stdlib'
+    | '/docs'
+    | '/docs/$section/$slug'
+  id:
+    | '__root__'
+    | '/'
+    | '/health-check'
+    | '/playground'
+    | '/stdlib'
+    | '/docs/'
+    | '/docs/$section/$slug'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
-  DocsRoute: typeof DocsRoute
   HealthCheckRoute: typeof HealthCheckRoute
   PlaygroundRoute: typeof PlaygroundRoute
   StdlibRoute: typeof StdlibRoute
+  DocsIndexRoute: typeof DocsIndexRoute
+  DocsSectionSlugRoute: typeof DocsSectionSlugRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -86,13 +115,6 @@ declare module '@tanstack/react-router' {
       path: '/'
       fullPath: '/'
       preLoaderRoute: typeof IndexRouteImport
-      parentRoute: typeof rootRouteImport
-    }
-    '/docs': {
-      id: '/docs'
-      path: '/docs'
-      fullPath: '/docs'
-      preLoaderRoute: typeof DocsRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/health-check': {
@@ -116,15 +138,30 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof StdlibRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/docs/': {
+      id: '/docs/'
+      path: '/docs'
+      fullPath: '/docs/'
+      preLoaderRoute: typeof DocsIndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/docs/$section/$slug': {
+      id: '/docs/$section/$slug'
+      path: '/docs/$section/$slug'
+      fullPath: '/docs/$section/$slug'
+      preLoaderRoute: typeof DocsSectionSlugRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
-  DocsRoute: DocsRoute,
   HealthCheckRoute: HealthCheckRoute,
   PlaygroundRoute: PlaygroundRoute,
   StdlibRoute: StdlibRoute,
+  DocsIndexRoute: DocsIndexRoute,
+  DocsSectionSlugRoute: DocsSectionSlugRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

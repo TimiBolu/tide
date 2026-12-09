@@ -1038,16 +1038,34 @@ The items below are behaviours of the current compiler that differ from what the
 Parsing:
 
 - `name<A, B>(...)` is read as a generic call when every argument is plainly a type: a name this file declares as a type, or a capitalised name this file does not declare as a constant. A comparison chain `a < LIMIT > (c)` where `LIMIT` is a constant imported from another file is therefore still read as a generic call.
+- Only a name can be called. The grammar of section 3.4 gives `( )` as a postfix of any expression, but `pick(true)(10)` and `table[0](3)` are `PARSE` errors, and a call through a function-typed field, `op.run(3, 4)`, is a `TYPE` error.
+- `let x: i32;` is refused by the parser with the code `PARSE`, though its message names INV-5.
+
+Checking:
+
+- An integer literal outside the range of its type (`let y: u8 = 256;`) passes the verifier. The Odin build refuses it.
+- A constant index outside a fixed array (`a[5]` on a `[3]i32`) passes the verifier. The Odin build refuses it.
+- `case Circle(r) | Square(r)` is accepted when the two payloads have different types.
+- `pub` is not enforced on methods. A method without `pub` on a `pub` struct can be called from another file.
+- An extern function passed as a value (`apply(math_sqrt, 4.0)`) passes the verifier and then fails in the interpreter and in the Odin build.
+- `spawn` and `send` outside `run_isolates` pass the verifier.
+- `impl Trait for Type` compares parameter and return types with the trait and reports a mismatch as `TYPE`. Section 5.10 says they are not compared.
 
 Generics:
 
 - Trait bounds on the parameters of a generic type alias are parsed and dropped. Bounds on functions, structs and unions are checked.
 - `impl Trait for Type` is compared with the trait as written. A method that spells a parameter type through a type alias where the trait spells the underlying type is reported as a mismatch.
+- A method with a type parameter of its own on a generic type cannot be called: `b.with("s")` reports a wrong number of type arguments, and `b.convert<string>(f)` is read as a field.
+- A type argument is not inferred through `&List<T>`, `&Map<K, V>`, a view of a list, or a parameter that appears only as the return type of a function type. It has to be written.
+- A trait implemented on an embedded struct (`use`) does not satisfy a bound for the outer struct, though the method can be called on it.
+- A struct literal and an `impl` cannot name a struct through a type alias (`type P = Point; P { x: 1, y: 2 }` is "Unknown struct").
 
 Modules:
 
 - Inside a module imported with `as alias`, a named function passed as a value (`apply(twice, 5)`) is not found. Calling it directly works.
 - `@embed` is not resolved inside a `match` guard or an isolate handler.
+- Importing one file both plainly and with `as` breaks the alias: `import "open"; import "open" as o; o.double(2)` is "Unknown function". The same happens when an aliased file imports a file the importer also imports plainly.
+- `import "std/text" as t;` does not compile: the constant that sizes its arrays is not found under the alias.
 - A `task` call through an alias needs the loader, so it works in a program built from files and not in source passed directly to the compiler API.
 
 The reference interpreter:
@@ -1056,11 +1074,77 @@ The reference interpreter:
 - Of the `std/io` externs it implements the string helpers only. A test that calls the others runs natively.
 - `json_try_parse` returns `Ok` with a default where a field has the wrong JSON type. A native build returns `Err`.
 - `a ?? b` evaluates `b` only when needed. A native build always evaluates it. The two differ only when `b` has a side effect.
+- Float division truncates when both operands hold whole numbers: `7.0 / 2.0` is `3`. A native build gives `3.5`.
+- Integers do not wrap at the width of their type, and a narrowing cast keeps the value: `250 + 10` in `u8` is `260`, and `200 as i8` is `200`.
+- `s.len`, `s[i]` and `index_of` count UTF-16 units, not bytes, so they differ from a native build for text outside ASCII. `upper` and case-insensitive comparison follow Unicode rules where a native build follows ASCII.
+- `parse_i64` accepts a leading integer and ignores the rest (`"12abc"` is 12, `"3.5"` is 3). A native build returns the fallback for those, and reads `"0x10"` as 16 and `"1_000"` as 1000.
+- An enum cast is wrong in both directions: `Color.Green as i32` is `NaN`, and `2 as Color` does not equal `Color.Blue`.
+- A method on an enum or union value does not run ("Unsupported member call").
+- The zero value of an enum or union field is the number 0, not the first variant, so a `match` on it finds no arm.
+- A `&mut self` method called on a nested field (`b.c.bump()`) changes a copy.
+- An omitted struct-typed field is all zeros. A native build applies the inner struct's field defaults.
+- `[N]T{}` with a constant for `N` fails ("consts is not defined").
+- The size of an arena is ignored. A native build gives an empty slice, a list that stops growing, or a map that stays empty when the arena is full, with no error (section 9.4).
+- An extern of a standard library module imported with `as` runs only under its `as` name: after `import "std/math" as math;`, `math.math_sqrt(9.0)` runs and `math.sqrt_f64(9.0)` does not.
+- The externs of `std/json_dyn` are not implemented.
+- A program stops after 100,000 steps ("Execution exceeded step limit").
+- Output printed before a run-time error or a failed `assert` is lost.
+- After `stop_isolates()` the handler and the code after `run_isolates` keep running. A native program exits at the call.
+- `tide run` exits with the value `main` returns. A native binary exits with 0.
+- Values print differently from a native build: `f64` (shortest form against 17 significant digits), unions, maps, handles, a struct holding a string or an enum, and a sequence of strings.
+- `json(...)` encodes differently from a native build for floats, enums, unions, `Option`, maps and a nested `Json` value. `json_parse` differs for a bare number, a fixed-array field and a field of the wrong type, and `Json` reads (`str`, `raw`, `is_valid`, `??`) differ for numbers and `null`.
+- Under `tide test`, a failed `assert` ends the test. A native test runs the rest of its body. Output printed by a test is hidden.
+- A test block that calls `main()` overflows the stack.
 
 Lowering:
 
 - A JSON `null` for an `Option` field decodes to `Some` of the zero value, not `None`.
 - A hoisted `?` or match expression is evaluated before the rest of the expression it is part of, so in `g() + f()?` the call to `f` runs first.
+- An array literal with no type annotation is emitted as `[N]i32` whatever its elements are, and `.len` on it does not build. `let a: [3]f64 = [...]` works.
+- An array literal cannot be sliced (`[5, 6][0..2]`) or walked (`for (let x of [1, 2, 3])`) directly.
+- `parallel for` over a fixed array does not build. Over a slice it does (section 8.3).
+- A cast or `~` applied to a literal (`3.99 as i32`, `~6`) does not build. From a variable it does. `- -x` is emitted as `--x`.
+- `'\0'` is an invalid rune literal in the Odin emitted.
+- A by-value parameter cannot be borrowed: calling a `&self` method on it, or passing `&p`, fails with "Cannot take the pointer address".
+- Chained `&self` methods that return a struct (`p.add(q).add(o)`) do not build.
+- A method call on a field whose type is written through a type alias is emitted unlowered.
+- A field default that calls a function fails with "Undeclared name" when nothing else calls that function.
+- A match expression over an enum or union with an unguarded `default` arm fails with "Unhandled switch cases". The statement form builds.
+- A match expression whose first arm is a payload binding gets an `i32` temporary unless the variable is annotated.
+- A method on an enum whose `match self` names every variant in expression form does not build.
+- A lambda with a value body used where `void` is expected (`let f = fn(x: i32) => x * 2; f(2);`) fails with "Expression is not used".
+- An arena named `mem`, and a function named after an Odin builtin or keyword (`make`, `distinct`), collide with Odin's own names.
+- A statement after `stop_isolates()` or `os_exit(n)` in the same block fails with "Statements after a diverging procedure call are never executed".
+- `as` on a C extern renames the linked symbol, so the program does not link. An unused C extern is still emitted, and `extern fn puts(s: string): i32;` from section 5.12 clashes with Odin's own declaration.
+- A `json { }` key that is not an identifier (`"full name"`) is emitted as an Odin field name, and `json { list: [1, 2] }` types the field as `i32`.
+- A struct with a `Json` field does not decode: the field and those after it stay empty.
+- `json_parse` on a field of the wrong type keeps the default, as section 6.10 says, and then stops decoding the members after it.
+- `compact()` on a member object can give its keys in a different order from the source.
+
+Packages and tools:
+
+- A dependency written as a bare path, `"mathx": "../mathx"` as in section 10, is refused. `"file:../mathx"` is accepted.
+- `tide audit` reads every `.tide` file of a package, and the build checks only the imported ones, so a package can build and still fail its audit on an example file.
+- `tide check` on a file with no `main` passes Tide's checks and then reports Odin's "Undefined entry point".
+- `tide test` runs in the interpreter unless `--native` is given. The help text says native.
+- `tide fmt` does not put spaces around `+ - * / < >`.
+
+The standard library:
+
+- `math_abs_f64` does not build natively.
+- `math_round(-2.5)` is `-2` in the interpreter and `-3` natively.
+- `http_fetch` and `http_fetch_post` do nothing: the callback never runs and the client is answered 404.
+- In the `http_listen` and `http_next` form, headers set with `res_set_header` are not sent, and a request larger than one receive of 16384 bytes is cut. A status code without a known reason is sent as `OK`.
+- `sse_publish` returns 1 when any subscriber exists, whatever the topic.
+- `fs_mkdir_all` returns `false` for a relative path, and for a directory that exists.
+- `fs_append` on a file opened without `FS_APPEND` writes at the start of the file.
+- `io_exec` with a bare program name works once in a process and returns -1 afterwards. Its timeout does not end a program whose standard output is open.
+- `crypto_b64_decode` and `crypto_buf_push_b64` never report bad input, and `crypto_b64_decode("=")` ends the program. `crypto_rand_hex` gives at most 256 bytes without saying so.
+- `json_is_valid("[ ]")` is `false`, and it accepts trailing commas, single quotes and comments. `json_get_raw` and `json_array_get` return an empty string for `null`.
+- `str_parse_i64` returns a wrapped number, not the fallback, for a value too large for `i64`.
+- `net_recv` after `net_recv_line` or `net_recv_exact` can wait forever for bytes already read into the socket's buffer.
+- `time_parse_rfc3339_unix` ignores the zone offset and returns 0 for invalid input.
+- `tina_start` does not return when every isolate has finished. A native program with isolates prints `[SYSTEM]` and `[WARN]` lines on standard output.
 
 `odin check` on the generated code is a second line of checking for type errors. It knows nothing of the aliasing, lifetime and data-race rules of this section.
 
