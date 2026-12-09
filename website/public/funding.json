@@ -1,0 +1,79 @@
+{
+  "$schema": "https://fundingjson.org/schema/v1.1.1.json",
+  "version": "v1.1.1",
+  "entity": {
+    "type": "individual",
+    "role": "owner",
+    "name": "Timi Adesina",
+    "email": "timiboluade@gmail.com",
+    "description": "Timi Adesina is the author and maintainer of Tide. Tide is independent: no company owns it and no part of it is kept behind a paywall.",
+    "webpageUrl": {
+      "url": "https://tidelang.org"
+    }
+  },
+  "projects": [
+    {
+      "guid": "tide",
+      "name": "Tide",
+      "description": "Tide is a systems language with no garbage collector that compiles to Odin. Memory lives in explicit arenas and pools, and a checker rejects dangling references and data races at compile time without lifetime annotations. It has traits, generics, isolates, native JSON and a package manager that sandboxes packages by capability.",
+      "webpageUrl": {
+        "url": "https://tidelang.org"
+      },
+      "repositoryUrl": {
+        "url": "https://github.com/TimiBolu/tide",
+        "wellKnown": "https://github.com/TimiBolu/tide/blob/main/.well-known/funding-manifest-urls"
+      },
+      "licenses": [
+        "spdx:MIT"
+      ],
+      "tags": [
+        "programming",
+        "developer-tools",
+        "software-engineering",
+        "development"
+      ]
+    }
+  ],
+  "funding": {
+    "channels": [
+      {
+        "guid": "github-sponsors",
+        "type": "payment-provider",
+        "address": "https://github.com/sponsors/TimiBolu",
+        "description": "GitHub Sponsors, monthly or once."
+      },
+      {
+        "guid": "bank",
+        "type": "bank",
+        "description": "Bank transfer. Write to the email address above for the account details."
+      }
+    ],
+    "plans": [
+      {
+        "guid": "one-year",
+        "status": "active",
+        "name": "A year of work on Tide",
+        "description": "Pays for a year of part-time work on Tide: the checker, the compiler and its runtime, the standard library, the language server, and the machines the tests run on.",
+        "amount": 10000,
+        "currency": "USD",
+        "frequency": "yearly",
+        "channels": [
+          "bank",
+          "github-sponsors"
+        ]
+      },
+      {
+        "guid": "any-amount",
+        "status": "active",
+        "name": "Any amount",
+        "description": "Pays for the time and the machines that building and testing the project takes.",
+        "amount": 0,
+        "currency": "USD",
+        "frequency": "monthly",
+        "channels": [
+          "github-sponsors"
+        ]
+      }
+    ]
+  }
+}
