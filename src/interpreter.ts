@@ -140,6 +140,23 @@ const DEFAULT_EXTERNS: Record<string, (...args: RuntimeVal[]) => RuntimeVal> = {
     if (needle.length === 0) return str.length + 1;
     return str.split(needle).length - 1;
   },
+  // std/io string helpers, as runtime/tideio defines them.
+  str_trim: (s) => (s as string).trim(),
+  str_lower: (s) => (s as string).toLowerCase(),
+  str_upper: (s) => (s as string).toUpperCase(),
+  str_slice: (s, start, end) => {
+    const str = s as string;
+    const st = Math.max(start as number, 0);
+    let en = end as number;
+    if (en < 0 || en > str.length) en = str.length;
+    if (st >= en) return "";
+    return str.slice(st, en);
+  },
+  str_split_len: (s, sep) => ((s as string).length === 0 ? 0 : (s as string).split(sep as string).length),
+  str_split_at: (s, sep, idx) => {
+    if ((s as string).length === 0 || (idx as number) < 0) return "";
+    return (s as string).split(sep as string)[idx as number] ?? "";
+  },
 };
 
 export function interpretProgram(
@@ -157,6 +174,7 @@ export function interpretProgram(
   ]);
   const enums = new Set((prog.enums ?? []).map((e) => e.name));
   const unions = new Set((prog.unions ?? []).map((u) => u.name));
+  const unionDecls = new Map((prog.unions ?? []).map((u) => [u.name, u] as const));
   const isolates = new Map<string, IsolateDecl>(
     (prog.isolates ?? []).map((iso) => [iso.name, iso])
   );
@@ -220,6 +238,17 @@ export function interpretProgram(
     }
   }
 
+  // The payload type of `Some` when a type is an Option: a union of exactly
+  // `Some` with a payload and `None` without one.
+  function optionInner(t: ValueType): ValueType | undefined {
+    if (t.kind !== "named") return undefined;
+    const u = unionDecls.get(t.name);
+    if (!u || u.variants.length !== 2) return undefined;
+    const some = u.variants.find((v) => v.name === "Some" && v.payload);
+    const none = u.variants.find((v) => v.name === "None" && !v.payload);
+    return some && none ? (some.payload as ValueType) : undefined;
+  }
+
   function defaultValueFor(t: ValueType): RuntimeVal {
     const rt = resolveValueType(t);
     if (rt.kind === "prim") {
@@ -247,6 +276,10 @@ export function interpretProgram(
         fields[f.name] = defaultValueFor(f.type as ValueType);
       }
       return { __kind: "struct", name: s.name, fields };
+    }
+    // An Option left out is None, as in a native build.
+    if (rt.kind === "named" && optionInner(rt)) {
+      return { __kind: "union", name: rt.name, variant: "None" };
     }
     return 0;
   }
@@ -398,6 +431,13 @@ export function interpretProgram(
       return typeof raw === "number" ? raw : 0;
     }
     if (rt.kind === "named") {
+      // A key that is present is Some, whatever it holds: a native build
+      // reads even a JSON null as Some of the zero value.
+      const inner = optionInner(rt);
+      if (inner) {
+        if (raw === undefined) return { __kind: "union", name: rt.name, variant: "None" };
+        return { __kind: "union", name: rt.name, variant: "Some", payload: hydrateFromJson(raw, inner) };
+      }
       const s = structs.get(rt.name);
       if (s && raw && typeof raw === "object") {
         const rec = raw as Record<string, unknown>;
@@ -1316,8 +1356,17 @@ export function interpretProgram(
             }
           }
         }
+        // json_try_parse yields a Result: Err when the text is not JSON, or
+        // is not an object where a struct is wanted.
+        const resultName = expr.fallible && expr.resultType?.kind === "named" ? expr.resultType.name : undefined;
+        const wrap = (variant: "Ok" | "Err", payload: RuntimeVal): RuntimeVal =>
+          resultName ? { __kind: "union", name: resultName, variant, payload } : payload;
         try {
           const parsed = JSON.parse(raw);
+          const wantsObject = base && typeof base === "object" && (base as any).__kind === "struct";
+          if (resultName && wantsObject && (!parsed || typeof parsed !== "object" || Array.isArray(parsed))) {
+            return wrap("Err", "invalid JSON");
+          }
           const hydrated = hydrateFromJson(parsed, expr.targetType);
           if (
             expr.targetType.kind === "named" &&
@@ -1338,15 +1387,15 @@ export function interpretProgram(
               }
             }
           }
-          return hydrated;
+          return wrap("Ok", hydrated);
         } catch {
-          return base;
+          return resultName ? wrap("Err", "invalid JSON") : base;
         }
       }
 
       case "coalesce": {
         const lv = evalExpr(expr.left, env) as any;
-        if (lv && typeof lv === "object" && lv.kind === "union") {
+        if (lv && typeof lv === "object" && lv.__kind === "union") {
           if (lv.variant === "Some" || lv.variant === "Ok") {
             return lv.payload;
           }

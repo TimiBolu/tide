@@ -94,6 +94,10 @@ export interface Token {
   kind: TokenKind;
   lexeme: string;
   span: Span;
+  // For a string with `${...}`: where the text of each interpolation starts
+  // in the file, in order. The lexeme has its escapes already replaced, so
+  // these positions cannot be worked out from it.
+  interps?: Span[];
 }
 
 export class LexError extends Error {
@@ -140,11 +144,14 @@ const KEYWORDS: Record<string, TokenKind> = {
   impl: "kw_impl",
 };
 
-export function tokenize(source: string, file?: string): Token[] {
+// `start` is the position of the first character of `source` in its file.
+// The parser gives it when it lexes the text of a `${...}` on its own, so
+// that the tokens carry file positions.
+export function tokenize(source: string, file?: string, start?: Span): Token[] {
   const tokens: Token[] = [];
   let i = 0;
-  let line = 1;
-  let col = 1;
+  let line = start?.line ?? 1;
+  let col = start?.col ?? 1;
 
   const peek = (offset = 0): string => source[i + offset] ?? "";
   const advance = (): string => {
@@ -226,6 +233,7 @@ export function tokenize(source: string, file?: string): Token[] {
       advance(); // consume opening `
       let value = "";
       let closed = false;
+      const interps: Span[] = [];
       while (i < source.length) {
         const c = advance();
         if (c === "`") {
@@ -240,6 +248,7 @@ export function tokenize(source: string, file?: string): Token[] {
         if (c === "$" && peek() === "{") {
           value += "${";
           advance(); // consume '{'
+          interps.push(file ? { line, col, file } : { line, col });
           let depth = 1;
           while (i < source.length && depth > 0) {
             const ic = advance();
@@ -276,7 +285,7 @@ export function tokenize(source: string, file?: string): Token[] {
       if (!closed) {
         throw new LexError(span, "Unterminated raw string literal");
       }
-      tokens.push({ kind: "raw_string", lexeme: value, span });
+      tokens.push({ kind: "raw_string", lexeme: value, span, ...(interps.length > 0 ? { interps } : {}) });
       continue;
     }
 
@@ -285,6 +294,7 @@ export function tokenize(source: string, file?: string): Token[] {
       advance(); // consume opening "
       let value = "";
       let closed = false;
+      const interps: Span[] = [];
       while (i < source.length) {
         const c = advance();
         if (c === '"') {
@@ -297,6 +307,7 @@ export function tokenize(source: string, file?: string): Token[] {
         if (c === "$" && peek() === "{") {
           value += "${";
           advance(); // consume '{'
+          interps.push(file ? { line, col, file } : { line, col });
           let depth = 1;
           while (i < source.length && depth > 0) {
             const ic = advance();
@@ -350,7 +361,7 @@ export function tokenize(source: string, file?: string): Token[] {
       if (!closed) {
         throw new LexError(span, "Unterminated string literal");
       }
-      tokens.push({ kind: "string", lexeme: value, span });
+      tokens.push({ kind: "string", lexeme: value, span, ...(interps.length > 0 ? { interps } : {}) });
       continue;
     }
 
@@ -494,6 +505,6 @@ export function tokenize(source: string, file?: string): Token[] {
     throw new LexError(span, `Unexpected character '${ch}'`);
   }
 
-  tokens.push({ kind: "eof", lexeme: "", span: { line, col } });
+  tokens.push({ kind: "eof", lexeme: "", span: file ? { line, col, file } : { line, col } });
   return tokens;
 }

@@ -83,12 +83,16 @@ interface VarEntry {
   mutable: boolean;
   declDepth: number;
   provenanceDepth: number;
+  // For a slice variable: the variables whose storage it may view.
+  origins?: Set<string>;
 }
 
 interface ExprInfo {
   type: ReturnType;
   provenanceDepth: number;
   isRef: boolean;
+  // A view into a List's storage, which moves when the list grows.
+  listView?: boolean;
 }
 
 class ScopeEnv {
@@ -97,7 +101,9 @@ class ScopeEnv {
   public scopeDepth = 0;
   public loopDepth = 0;
   public inDefer = false;
-  public parallelFor?: { seqName: string; indexVar?: string; minMutDepth: number };
+  public parallelFor?: { seqName: string; indexVar?: string; minMutDepth: number; loopDepth: number };
+  // Lists and maps being walked by a `for ... of`, by variable name.
+  public walking = new Map<string, number>();
 
   pushScope(): void {
     this.scopeDepth++;
@@ -159,6 +165,8 @@ const RESERVED_BUILTINS = new Set([
   "self_handle",
   "stop_isolates",
   "run_isolates",
+  "clamp",
+  "json_from",
 ]);
 
 // ============================================================================
@@ -460,6 +468,28 @@ export function verifyProgram(rawProg: Program): void {
 
   // 7. Verify function bodies & test blocks (collecting all diagnostics)
   const errors: VerificationError[] = [];
+
+  // A field default is part of the struct, not of the literal that uses it:
+  // it is checked here, where no local variable is in scope.
+  for (const s of prog.structs) {
+    for (const f of s.fields) {
+      if (!f.defaultValue) continue;
+      try {
+        const fieldType = ctx.resolveType(f.type);
+        const info = inferExpr(f.defaultValue, new ScopeEnv(), ctx, fieldType);
+        if (info.isRef || !typesEqual(ctx.resolveReturnType(info.type), fieldType, ctx.resolveSize)) {
+          throw new VerificationError(
+            "TYPE",
+            `Default of field '${f.name}' in struct '${s.name}' has type '${formatType(info.type)}', expected '${formatType(f.type)}'`,
+            f.span
+          );
+        }
+      } catch (err) {
+        if (!(err instanceof VerificationError)) throw err;
+        errors.push(err);
+      }
+    }
+  }
   for (const fn of prog.functions) {
     verifyFunction(fn, ctx, errors);
   }
@@ -472,7 +502,42 @@ export function verifyProgram(rawProg: Program): void {
   }
   for (const iso of prog.isolates ?? []) {
     if (iso.msgType) {
+      const mt = iso.msgType as TideType;
+      if (mt.kind === "slice" || mt.kind === "list" || mt.kind === "map" || mt.kind === "arena") {
+        errors.push(
+          new VerificationError(
+            "INV-1",
+            `Isolate '${iso.name}' cannot receive '${formatType(mt)}' (a message must be a pure value)`,
+            iso.span
+          )
+        );
+        continue;
+      }
       validateValueType(iso.msgType, ctx, iso.span);
+      // A handler's strings live in scratch memory that is reset when the
+      // handler returns, so none may cross to another isolate or stay in
+      // the isolate's fields.
+      if (holdsStrings(iso.msgType, ctx)) {
+        errors.push(
+          new VerificationError(
+            "INV-1",
+            `Isolate '${iso.name}' message type '${formatType(iso.msgType)}' holds a string, which cannot cross an isolate boundary`,
+            iso.span
+          )
+        );
+        continue;
+      }
+    }
+    const stringField = iso.fields.find((f) => holdsStrings(f.type, ctx));
+    if (stringField) {
+      errors.push(
+        new VerificationError(
+          "INV-1",
+          `Isolate '${iso.name}' field '${stringField.name}' holds a string, which does not outlive the handler that built it`,
+          stringField.span ?? iso.span
+        )
+      );
+      continue;
     }
     if (iso.initBody) {
       verifyFunction(
@@ -613,6 +678,8 @@ function checkTypeCycles(ctx: ProgramCtx): void {
     const s = ctx.structs.get(name);
     if (s) {
       for (const f of s.fields) visitType(f.type, f.span);
+      // `use Base;` puts Base's fields inside this struct.
+      for (const emb of s.embeds ?? []) dfs(emb.name, emb.span);
     }
     const u = ctx.unions.get(name);
     if (u) {
@@ -683,6 +750,206 @@ function validateTideType(t: TideType, ctx: ProgramCtx, span?: Span): void {
 // Function & Statement Verification
 // ============================================================================
 
+// Calls `visit` on every expression held directly in `node`, which may be
+// an expression, a list, or a plain record such as a struct literal's field.
+function walkCode(node: unknown, visit: (e: Expr) => void): void {
+  if (Array.isArray(node)) {
+    for (const n of node) walkCode(n, visit);
+    return;
+  }
+  if (!node || typeof node !== "object") return;
+  if (typeof (node as { kind?: unknown }).kind === "string") {
+    visit(node as Expr);
+    return;
+  }
+  for (const [key, value] of Object.entries(node)) {
+    if (key !== "span") walkCode(value, visit);
+  }
+}
+
+// The variable an expression reads through: `xs`, `xs[i]`, `xs[a..b]`,
+// `s.items`. Undefined when it is not a path from one variable.
+function exprRootName(e: Expr): string | undefined {
+  switch (e.kind) {
+    case "var":
+      return e.name;
+    case "field":
+    case "index":
+    case "slice_view":
+      return exprRootName(e.target);
+    default:
+      return undefined;
+  }
+}
+
+// The borrows one call makes, by root variable.
+type Borrows = Map<string, "shared" | "mut">;
+
+// A variable and the variables whose storage it may view: for
+// `var s = arr[0..4]`, both `s` and `arr`.
+function storageRoots(name: string, env: ScopeEnv): string[] {
+  const origins = env.lookup(name)?.origins;
+  return origins ? [name, ...origins] : [name];
+}
+
+function noteBorrow(borrows: Borrows, root: string, mut: boolean, env: ScopeEnv, span?: Span): void {
+  for (const name of storageRoots(root, env)) {
+    const existing = borrows.get(name);
+    if (existing === "mut" || (existing === "shared" && mut)) {
+      throw new VerificationError(
+        "INV-3",
+        `Aliasing violation: '${name}' cannot be borrowed with '&mut' alongside another borrow in the same call`,
+        span
+      );
+    }
+  }
+  for (const name of storageRoots(root, env)) {
+    borrows.set(name, mut ? "mut" : "shared");
+  }
+}
+
+// Records that `entry` now views what `value` views.
+function noteOrigins(entry: VarEntry, value: Expr, info: ExprInfo, env: ScopeEnv): void {
+  if (info.type.kind !== "slice") return;
+  const root = exprRootName(value);
+  if (root === undefined || !env.lookup(root)) return;
+  entry.origins ??= new Set();
+  for (const name of storageRoots(root, env)) entry.origins.add(name);
+}
+
+function isView(t: ReturnType): boolean {
+  return t.kind === "slice" || t.kind === "list" || t.kind === "map";
+}
+
+// A slice, list or map passed by value still points at its variable's
+// storage, so it counts as a shared borrow of that variable.
+function noteSharedValue(borrows: Borrows, arg: Expr, type: ReturnType, env: ScopeEnv): void {
+  if (!isView(type)) return;
+  const root = exprRootName(arg);
+  if (root !== undefined && env.lookup(root)) noteBorrow(borrows, root, false, env, arg.span);
+}
+
+// Whether `target` goes through `seq[i]` of the enclosing `parallel for`,
+// the one place its body may write outside itself.
+function isDisjointWrite(target: Expr | LValue, pf: NonNullable<ScopeEnv["parallelFor"]>): boolean {
+  let cur: Expr | LValue = target;
+  while (cur.kind === "field" || cur.kind === "index" || cur.kind === "slice_view") {
+    if (
+      cur.kind === "index" &&
+      cur.target.kind === "var" &&
+      cur.target.name === pf.seqName &&
+      pf.indexVar !== undefined &&
+      cur.index.kind === "var" &&
+      cur.index.name === pf.indexVar
+    ) {
+      return true;
+    }
+    cur = cur.target;
+  }
+  return false;
+}
+
+// Checks that the variable `target` is rooted at may be changed here.
+// `what` completes "Cannot <what> ...".
+function requireWritable(target: Expr | LValue, env: ScopeEnv, ctx: ProgramCtx, what: string, span?: Span): void {
+  const root = exprRootName(target as Expr);
+  if (root === undefined) return;
+  const entry = env.lookup(root);
+  if (!entry) {
+    if (ctx.consts.has(root)) {
+      throw new VerificationError("INV-2", `Cannot ${what} constant '${root}'`, span);
+    }
+    return;
+  }
+  if (!entry.mutable) {
+    throw new VerificationError("INV-2", `Cannot ${what} immutable binding '${root}'`, span);
+  }
+  if (env.walking.has(root)) {
+    throw new VerificationError(
+      "INV-4",
+      `Cannot ${what} '${root}' while a 'for ... of' loop is walking it`,
+      span
+    );
+  }
+  const pf = env.parallelFor;
+  if (pf && entry.declDepth < pf.minMutDepth && !isDisjointWrite(target, pf)) {
+    throw new VerificationError(
+      "INV-3",
+      `Data race in 'parallel for': cannot ${what} outer variable '${root}' (only disjoint '${pf.seqName}[${pf.indexVar ?? "i"}]' writes are allowed)`,
+      span
+    );
+  }
+}
+
+// What a variable may be given, beyond having the right type.
+function checkStored(
+  name: string,
+  mutable: boolean,
+  value: Expr,
+  info: ExprInfo,
+  env: ScopeEnv,
+  span?: Span
+): void {
+  if (!isView(info.type)) return;
+  if (info.listView) {
+    throw new VerificationError(
+      "INV-4",
+      `Cannot store a view of a List in '${name}': the list's storage moves when it grows. Use the view where it is written.`,
+      span
+    );
+  }
+  const root = exprRootName(value);
+  if (root === undefined) return;
+  const source = env.lookup(root);
+  if (!source) return;
+  if (value.kind === "var" && (info.type.kind === "list" || info.type.kind === "map")) {
+    throw new VerificationError(
+      "INV-4",
+      `Cannot copy ${info.type.kind === "list" ? "List" : "Map"} '${root}' into '${name}': both would grow the same storage. Pass it with '&' or '&mut' instead.`,
+      span
+    );
+  }
+  if (mutable && !source.mutable) {
+    throw new VerificationError(
+      "INV-2",
+      `Cannot bind storage of immutable binding '${root}' to mutable '${name}'`,
+      span
+    );
+  }
+}
+
+// Whether a type holds a `string` or `Json` anywhere inside it.
+function holdsStrings(t: TideType | ReturnType, ctx: ProgramCtx, seen = new Set<string>()): boolean {
+  switch (t.kind) {
+    case "prim":
+      return t.name === "string" || t.name === "Json";
+    case "array":
+    case "slice":
+    case "list":
+      return holdsStrings(t.elem, ctx, seen);
+    case "map":
+      return holdsStrings(t.key, ctx, seen) || holdsStrings(t.value, ctx, seen);
+    case "named": {
+      if (seen.has(t.name)) return false;
+      seen.add(t.name);
+      const alias = ctx.typeAliases.get(t.name);
+      if (alias) return holdsStrings(alias.target as ValueType, ctx, seen);
+      const s = ctx.structs.get(t.name);
+      if (s) {
+        return (
+          s.fields.some((f) => holdsStrings(f.type, ctx, seen)) ||
+          (s.embeds ?? []).some((e) => holdsStrings({ kind: "named", name: e.name }, ctx, seen))
+        );
+      }
+      const u = ctx.unions.get(t.name);
+      if (u) return u.variants.some((v) => v.payload !== undefined && holdsStrings(v.payload, ctx, seen));
+      return false;
+    }
+    default:
+      return false;
+  }
+}
+
 function verifyFunction(
   fn: FuncDecl,
   ctx: ProgramCtx,
@@ -703,7 +970,10 @@ function verifyFunction(
         paramType: resolvedParam,
         mutable: isMut,
         declDepth: 0,
-        provenanceDepth: 0,
+        // A slice, list or map parameter points at storage the caller owns,
+        // which may be gone before another parameter is: depth 1, like an
+        // arena parameter, so it cannot be assigned into a `&mut T[]` one.
+        provenanceDepth: isView(resolvedParam.type) ? 1 : 0,
       },
       p.span
     );
@@ -830,6 +1100,7 @@ function verifyStmt(
         }
         resolvedVarType = ctx.resolveType(initInfo.type);
       }
+      checkStored(stmt.name, stmt.mutable, stmt.init, initInfo, env, stmt.span);
       if (env.scopeDepth < initInfo.provenanceDepth) {
         throw new VerificationError(
           "INV-4",
@@ -837,16 +1108,14 @@ function verifyStmt(
           stmt.span
         );
       }
-      env.declare(
-        stmt.name,
-        {
-          paramType: { kind: "value", type: resolvedVarType },
-          mutable: stmt.mutable,
-          declDepth: env.scopeDepth,
-          provenanceDepth: initInfo.provenanceDepth,
-        },
-        stmt.span
-      );
+      const declared: VarEntry = {
+        paramType: { kind: "value", type: resolvedVarType },
+        mutable: stmt.mutable,
+        declDepth: env.scopeDepth,
+        provenanceDepth: initInfo.provenanceDepth,
+      };
+      noteOrigins(declared, stmt.init, initInfo, env);
+      env.declare(stmt.name, declared, stmt.span);
       return false;
     }
 
@@ -872,33 +1141,14 @@ function verifyStmt(
         );
       }
 
-      // INV-3: Data-race check inside `parallel for`
-      if (env.parallelFor && rootEntry.declDepth < env.parallelFor.minMutDepth) {
-        const pf = env.parallelFor;
-        // Walk to the first index on `seq` (allows `seq[i] = ...` or `seq[i].field = ...`)
-        let cur: LValue = stmt.target;
-        let isDisjointWrite = false;
-        while (cur.kind !== "var") {
-          if (
-            cur.kind === "index" &&
-            cur.target.kind === "var" &&
-            cur.target.name === pf.seqName &&
-            pf.indexVar !== undefined &&
-            cur.index.kind === "var" &&
-            cur.index.name === pf.indexVar
-          ) {
-            isDisjointWrite = true;
-            break;
-          }
-          cur = cur.target;
-        }
-        if (!isDisjointWrite) {
-          throw new VerificationError(
-            "INV-3",
-            `Data race in 'parallel for': cannot mutate outer variable '${rootName}' (only disjoint '${pf.seqName}[${pf.indexVar ?? "i"}]' writes are allowed)`,
-            stmt.span
-          );
-        }
+      // INV-3: a `parallel for` body writes outside itself only through `seq[i]`.
+      const pf = env.parallelFor;
+      if (pf && rootEntry.declDepth < pf.minMutDepth && !isDisjointWrite(stmt.target, pf)) {
+        throw new VerificationError(
+          "INV-3",
+          `Data race in 'parallel for': cannot mutate outer variable '${rootName}' (only disjoint '${pf.seqName}[${pf.indexVar ?? "i"}]' writes are allowed)`,
+          stmt.span
+        );
       }
 
       const targetType = resolveLValueType(stmt.target, env, ctx);
@@ -938,6 +1188,10 @@ function verifyStmt(
         );
       }
 
+      if (stmt.target.kind === "var") {
+        checkStored(rootName, true, stmt.value, valInfo, env, stmt.span);
+        noteOrigins(rootEntry, stmt.value, valInfo, env);
+      }
       // INV-4: No dangling arena or stack-view memory when assigning arena-backed values
       if (stmt.target.kind === "var" && (targetType.kind === "slice" || targetType.kind === "list" || targetType.kind === "map")) {
         if (rootEntry.declDepth < valInfo.provenanceDepth) {
@@ -989,23 +1243,7 @@ function verifyStmt(
       }
       env.pushScope();
       env.loopDepth++;
-      const prevParallelFor = env.parallelFor;
-      if (stmt.parallel) {
-        if (stmt.iterable.kind !== "var" || (iterType.kind !== "slice" && iterType.kind !== "array")) {
-          throw new VerificationError(
-            "TYPE",
-            `'parallel for' requires a slice or fixed-array variable as the iterable`,
-            stmt.span
-          );
-        }
-        env.parallelFor = {
-          seqName: stmt.iterable.name,
-          indexVar: stmt.indexVar,
-          minMutDepth: env.scopeDepth,
-        };
-      }
       verifyBlock(stmt.body, fn, env, ctx);
-      env.parallelFor = prevParallelFor;
       env.loopDepth--;
       env.popScope();
       return false;
@@ -1015,65 +1253,56 @@ function verifyStmt(
       const mutRoots = new Map<string, number>(); // root -> task index
       const readRoots = new Map<string, number>(); // root -> task index
 
+      const readVar = (name: string, taskIdx: number, span?: Span) => {
+        for (const root of storageRoots(name, env)) {
+          const prevMut = mutRoots.get(root);
+          if (prevMut !== undefined && prevMut !== taskIdx) {
+            throw new VerificationError(
+              "INV-3",
+              `Data race in 'parallel' block: '${root}' is mutably borrowed in one task and read in another`,
+              span
+            );
+          }
+          readRoots.set(root, taskIdx);
+        }
+      };
+      const writeVar = (name: string, taskIdx: number, span?: Span) => {
+        for (const root of storageRoots(name, env)) {
+          const prevMut = mutRoots.get(root);
+          const prevRead = readRoots.get(root);
+          if (
+            (prevMut !== undefined && prevMut !== taskIdx) ||
+            (prevRead !== undefined && prevRead !== taskIdx)
+          ) {
+            throw new VerificationError(
+              "INV-3",
+              `Data race in 'parallel' block: conflicting '&mut ${root}' borrow across tasks`,
+              span
+            );
+          }
+          mutRoots.set(root, taskIdx);
+        }
+      };
+
       const collectReadVars = (e: Expr, taskIdx: number) => {
         switch (e.kind) {
           case "var": {
-            if (env.lookup(e.name)) {
-              const prevMut = mutRoots.get(e.name);
-              if (prevMut !== undefined && prevMut !== taskIdx) {
-                throw new VerificationError(
-                  "INV-3",
-                  `Data race in 'parallel' block: '${e.name}' is mutably borrowed in one task and read in another`,
-                  e.span
-                );
-              }
-              readRoots.set(e.name, taskIdx);
-            }
+            if (env.lookup(e.name)) readVar(e.name, taskIdx, e.span);
             break;
           }
           case "borrow": {
             const root = lvalueRootName(e.target);
-            if (e.mut) {
-              const prevMut = mutRoots.get(root);
-              const prevRead = readRoots.get(root);
-              if (
-                (prevMut !== undefined && prevMut !== taskIdx) ||
-                (prevRead !== undefined && prevRead !== taskIdx)
-              ) {
-                throw new VerificationError(
-                  "INV-3",
-                  `Data race in 'parallel' block: conflicting '&mut ${root}' borrow across tasks`,
-                  e.span
-                );
-              }
-              mutRoots.set(root, taskIdx);
-            } else {
-              const prevMut = mutRoots.get(root);
-              if (prevMut !== undefined && prevMut !== taskIdx) {
-                throw new VerificationError(
-                  "INV-3",
-                  `Data race in 'parallel' block: '${root}' cannot be borrowed as both '&mut' and '&' across tasks`,
-                  e.span
-                );
-              }
-              readRoots.set(root, taskIdx);
-            }
+            if (e.mut) writeVar(root, taskIdx, e.span);
+            else readVar(root, taskIdx, e.span);
             break;
           }
-          case "unary": collectReadVars(e.operand, taskIdx); break;
-          case "binary": collectReadVars(e.left, taskIdx); collectReadVars(e.right, taskIdx); break;
-          case "cast": collectReadVars(e.expr, taskIdx); break;
-          case "field": collectReadVars(e.target, taskIdx); break;
-          case "index": collectReadVars(e.target, taskIdx); collectReadVars(e.index, taskIdx); break;
-          case "slice_view": collectReadVars(e.target, taskIdx); collectReadVars(e.start, taskIdx); collectReadVars(e.end, taskIdx); break;
-          case "call": for (const a of e.args) collectReadVars(a, taskIdx); break;
-          case "member_call": collectReadVars(e.target, taskIdx); for (const a of e.args) collectReadVars(a, taskIdx); break;
-          case "array_lit": for (const el of e.elements) collectReadVars(el, taskIdx); break;
-          case "struct_init": for (const f of e.fields) collectReadVars(f.value, taskIdx); break;
-          case "json_obj": for (const f of e.fields) collectReadVars(f.value, taskIdx); break;
-          case "json_encode": collectReadVars(e.value, taskIdx); break;
-          case "json_parse": collectReadVars(e.source, taskIdx); break;
-          case "interp": for (const p of e.parts) if (typeof p !== "string") collectReadVars(p, taskIdx); break;
+          default:
+            // Every other expression: look inside whatever it holds, so
+            // that no form of argument hides a borrow.
+            for (const [key, value] of Object.entries(e)) {
+              if (key === "kind" || key === "span") continue;
+              walkCode(value, (inner) => collectReadVars(inner, taskIdx));
+            }
         }
       };
 
@@ -1100,101 +1329,9 @@ function verifyStmt(
       }
       verifyStmt(stmt.step, fn, env, ctx);
       env.loopDepth++;
-      const prevParallelFor = env.parallelFor;
-      if (stmt.parallel) {
-        if (stmt.iterable.kind !== "var" || (iterType.kind !== "slice" && iterType.kind !== "array")) {
-          throw new VerificationError(
-            "TYPE",
-            `'parallel for' requires a slice or fixed-array variable as the iterable`,
-            stmt.span
-          );
-        }
-        env.parallelFor = {
-          seqName: stmt.iterable.name,
-          indexVar: stmt.indexVar,
-          minMutDepth: env.scopeDepth,
-        };
-      }
       verifyBlock(stmt.body, fn, env, ctx);
-      env.parallelFor = prevParallelFor;
       env.loopDepth--;
       env.popScope();
-      return false;
-    }
-
-    case "parallel": {
-      const mutRoots = new Map<string, number>(); // root -> task index
-      const readRoots = new Map<string, number>(); // root -> task index
-
-      const collectReadVars = (e: Expr, taskIdx: number) => {
-        switch (e.kind) {
-          case "var": {
-            if (env.lookup(e.name)) {
-              const prevMut = mutRoots.get(e.name);
-              if (prevMut !== undefined && prevMut !== taskIdx) {
-                throw new VerificationError(
-                  "INV-3",
-                  `Data race in 'parallel' block: '${e.name}' is mutably borrowed in one task and read in another`,
-                  e.span
-                );
-              }
-              readRoots.set(e.name, taskIdx);
-            }
-            break;
-          }
-          case "borrow": {
-            const root = lvalueRootName(e.target);
-            if (e.mut) {
-              const prevMut = mutRoots.get(root);
-              const prevRead = readRoots.get(root);
-              if (
-                (prevMut !== undefined && prevMut !== taskIdx) ||
-                (prevRead !== undefined && prevRead !== taskIdx)
-              ) {
-                throw new VerificationError(
-                  "INV-3",
-                  `Data race in 'parallel' block: conflicting '&mut ${root}' borrow across tasks`,
-                  e.span
-                );
-              }
-              mutRoots.set(root, taskIdx);
-            } else {
-              const prevMut = mutRoots.get(root);
-              if (prevMut !== undefined && prevMut !== taskIdx) {
-                throw new VerificationError(
-                  "INV-3",
-                  `Data race in 'parallel' block: '${root}' cannot be borrowed as both '&mut' and '&' across tasks`,
-                  e.span
-                );
-              }
-              readRoots.set(root, taskIdx);
-            }
-            break;
-          }
-          case "unary": collectReadVars(e.operand, taskIdx); break;
-          case "binary": collectReadVars(e.left, taskIdx); collectReadVars(e.right, taskIdx); break;
-          case "cast": collectReadVars(e.expr, taskIdx); break;
-          case "field": collectReadVars(e.target, taskIdx); break;
-          case "index": collectReadVars(e.target, taskIdx); collectReadVars(e.index, taskIdx); break;
-          case "slice_view": collectReadVars(e.target, taskIdx); collectReadVars(e.start, taskIdx); collectReadVars(e.end, taskIdx); break;
-          case "call": for (const a of e.args) collectReadVars(a, taskIdx); break;
-          case "member_call": collectReadVars(e.target, taskIdx); for (const a of e.args) collectReadVars(a, taskIdx); break;
-          case "array_lit": for (const el of e.elements) collectReadVars(el, taskIdx); break;
-          case "struct_init": for (const f of e.fields) collectReadVars(f.value, taskIdx); break;
-          case "json_obj": for (const f of e.fields) collectReadVars(f.value, taskIdx); break;
-          case "json_encode": collectReadVars(e.value, taskIdx); break;
-          case "json_parse": collectReadVars(e.source, taskIdx); break;
-          case "interp": for (const p of e.parts) if (typeof p !== "string") collectReadVars(p, taskIdx); break;
-        }
-      };
-
-      for (let i = 0; i < stmt.tasks.length; i++) {
-        const t = stmt.tasks[i]!;
-        inferExpr(t, env, ctx);
-        for (const arg of t.args) {
-          collectReadVars(arg, i);
-        }
-      }
       return false;
     }
 
@@ -1238,8 +1375,28 @@ function verifyStmt(
             stmt.span
           );
         }
-        verifyBlock(stmt.body, fn, env, ctx, true);
-        env.popScope();
+        if (stmt.parallel) {
+          throw new VerificationError(
+            "TYPE",
+            `'parallel for' requires a slice or fixed-array variable as the iterable`,
+            stmt.span
+          );
+        }
+        // Setting a key can rehash the map under the walk.
+        const walkedMap = exprRootName(stmt.iterable);
+        if (walkedMap) env.walking.set(walkedMap, (env.walking.get(walkedMap) ?? 0) + 1);
+        env.loopDepth++;
+        try {
+          verifyBlock(stmt.body, fn, env, ctx);
+        } finally {
+          env.loopDepth--;
+          if (walkedMap) {
+            const n = env.walking.get(walkedMap)! - 1;
+            if (n === 0) env.walking.delete(walkedMap);
+            else env.walking.set(walkedMap, n);
+          }
+          env.popScope();
+        }
         return false;
       }
       let elemType: TideType;
@@ -1291,87 +1448,23 @@ function verifyStmt(
           seqName: stmt.iterable.name,
           indexVar: stmt.indexVar,
           minMutDepth: env.scopeDepth,
+          loopDepth: env.loopDepth,
         };
       }
-      verifyBlock(stmt.body, fn, env, ctx);
-      env.parallelFor = prevParallelFor;
-      env.loopDepth--;
-      env.popScope();
-      return false;
-    }
-
-    case "parallel": {
-      const mutRoots = new Map<string, number>(); // root -> task index
-      const readRoots = new Map<string, number>(); // root -> task index
-
-      const collectReadVars = (e: Expr, taskIdx: number) => {
-        switch (e.kind) {
-          case "var": {
-            if (env.lookup(e.name)) {
-              const prevMut = mutRoots.get(e.name);
-              if (prevMut !== undefined && prevMut !== taskIdx) {
-                throw new VerificationError(
-                  "INV-3",
-                  `Data race in 'parallel' block: '${e.name}' is mutably borrowed in one task and read in another`,
-                  e.span
-                );
-              }
-              readRoots.set(e.name, taskIdx);
-            }
-            break;
-          }
-          case "borrow": {
-            const root = lvalueRootName(e.target);
-            if (e.mut) {
-              const prevMut = mutRoots.get(root);
-              const prevRead = readRoots.get(root);
-              if (
-                (prevMut !== undefined && prevMut !== taskIdx) ||
-                (prevRead !== undefined && prevRead !== taskIdx)
-              ) {
-                throw new VerificationError(
-                  "INV-3",
-                  `Data race in 'parallel' block: conflicting '&mut ${root}' borrow across tasks`,
-                  e.span
-                );
-              }
-              mutRoots.set(root, taskIdx);
-            } else {
-              const prevMut = mutRoots.get(root);
-              if (prevMut !== undefined && prevMut !== taskIdx) {
-                throw new VerificationError(
-                  "INV-3",
-                  `Data race in 'parallel' block: '${root}' cannot be borrowed as both '&mut' and '&' across tasks`,
-                  e.span
-                );
-              }
-              readRoots.set(root, taskIdx);
-            }
-            break;
-          }
-          case "unary": collectReadVars(e.operand, taskIdx); break;
-          case "binary": collectReadVars(e.left, taskIdx); collectReadVars(e.right, taskIdx); break;
-          case "cast": collectReadVars(e.expr, taskIdx); break;
-          case "field": collectReadVars(e.target, taskIdx); break;
-          case "index": collectReadVars(e.target, taskIdx); collectReadVars(e.index, taskIdx); break;
-          case "slice_view": collectReadVars(e.target, taskIdx); collectReadVars(e.start, taskIdx); collectReadVars(e.end, taskIdx); break;
-          case "call": for (const a of e.args) collectReadVars(a, taskIdx); break;
-          case "member_call": collectReadVars(e.target, taskIdx); for (const a of e.args) collectReadVars(a, taskIdx); break;
-          case "array_lit": for (const el of e.elements) collectReadVars(el, taskIdx); break;
-          case "struct_init": for (const f of e.fields) collectReadVars(f.value, taskIdx); break;
-          case "json_obj": for (const f of e.fields) collectReadVars(f.value, taskIdx); break;
-          case "json_encode": collectReadVars(e.value, taskIdx); break;
-          case "json_parse": collectReadVars(e.source, taskIdx); break;
-          case "interp": for (const p of e.parts) if (typeof p !== "string") collectReadVars(p, taskIdx); break;
+      // A list must not grow while it is walked: growth moves its storage.
+      const walked = !stmt.parallel && iterType.kind === "list" ? exprRootName(stmt.iterable) : undefined;
+      if (walked) env.walking.set(walked, (env.walking.get(walked) ?? 0) + 1);
+      try {
+        verifyBlock(stmt.body, fn, env, ctx);
+      } finally {
+        if (walked) {
+          const n = env.walking.get(walked)! - 1;
+          if (n === 0) env.walking.delete(walked);
+          else env.walking.set(walked, n);
         }
-      };
-
-      for (let i = 0; i < stmt.tasks.length; i++) {
-        const t = stmt.tasks[i]!;
-        inferExpr(t, env, ctx);
-        for (const arg of t.args) {
-          collectReadVars(arg, i);
-        }
+        env.parallelFor = prevParallelFor;
+        env.loopDepth--;
+        env.popScope();
       }
       return false;
     }
@@ -1413,7 +1506,9 @@ function verifyStmt(
           stmt.span
         );
       }
-      if (stmt.kind === "break" && env.parallelFor) {
+      // An ordinary loop inside the parallel body may break; the parallel
+      // loop itself may not, since its passes run at once.
+      if (stmt.kind === "break" && env.parallelFor && env.loopDepth === env.parallelFor.loopDepth) {
         throw new VerificationError(
           "INV-5",
           `'break' is forbidden inside a 'parallel for' loop`,
@@ -1670,8 +1765,15 @@ function verifyMatchStmt(
           arm.span
         );
       }
-      covered.add(vName);
+      // A guarded arm may not run, so it covers nothing.
+      if (!arm.guard) covered.add(vName);
       env.pushScope();
+      if (arm.guard) {
+        const gInfo = inferExpr(arm.guard, env, ctx, { kind: "prim", name: "bool" });
+        if (gInfo.isRef || !typesEqual(gInfo.type, { kind: "prim", name: "bool" })) {
+          throw new VerificationError("TYPE", `Match guard must be 'bool', got '${formatType(gInfo.type)}'`, arm.guard.span);
+        }
+      }
       const r = verifyBlock(arm.body, fn, env, ctx);
       env.popScope();
       if (!r) allReturn = false;
@@ -2253,22 +2355,32 @@ function inferExpr(
           if (expr.args.length !== 1) {
             throw new VerificationError("TYPE", `string.index_of(s) expects 1 string argument`, expr.span);
           }
-          inferExpr(expr.args[0]!, env, ctx, { kind: "prim", name: "string" });
+          const a0 = inferExpr(expr.args[0]!, env, ctx, { kind: "prim", name: "string" });
+          if (a0.isRef || !typesEqual(a0.type, { kind: "prim", name: "string" })) {
+            throw new VerificationError("TYPE", `string.index_of() expects 'string', got '${formatType(a0.type)}'`, expr.args[0]!.span);
+          }
           return { type: { kind: "prim", name: "i32" }, provenanceDepth: 0, isRef: false };
         }
         if (m === "slice") {
           if (expr.args.length !== 2) {
             throw new VerificationError("TYPE", `string.slice(start, end) expects 2 integer arguments`, expr.span);
           }
-          inferExpr(expr.args[0]!, env, ctx, { kind: "prim", name: "i32" });
-          inferExpr(expr.args[1]!, env, ctx, { kind: "prim", name: "i32" });
+          for (const a of expr.args) {
+            const aInfo = inferExpr(a, env, ctx, { kind: "prim", name: "i32" });
+            if (aInfo.isRef || !isIntType(aInfo.type)) {
+              throw new VerificationError("TYPE", `string.slice() expects integer bounds, got '${formatType(aInfo.type)}'`, a.span);
+            }
+          }
           return { type: { kind: "prim", name: "string" }, provenanceDepth: 0, isRef: false };
         }
         if (m === "parse_i64") {
           if (expr.args.length !== 1) {
             throw new VerificationError("TYPE", `string.parse_i64(fallback) expects 1 i64 argument`, expr.span);
           }
-          inferExpr(expr.args[0]!, env, ctx, { kind: "prim", name: "i64" });
+          const a0 = inferExpr(expr.args[0]!, env, ctx, { kind: "prim", name: "i64" });
+          if (a0.isRef || !typesEqual(a0.type, { kind: "prim", name: "i64" })) {
+            throw new VerificationError("TYPE", `string.parse_i64() expects an 'i64' fallback, got '${formatType(a0.type)}'`, expr.args[0]!.span);
+          }
           return { type: { kind: "prim", name: "i64" }, provenanceDepth: 0, isRef: false };
         }
       }
@@ -2276,18 +2388,8 @@ function inferExpr(
       // User `impl StructName` method call (including promoted methods from `use Base;` embeds)
       if (targetInfo.type.kind === "list") {
         const elemT = ctx.resolveType(targetInfo.type.elem);
-        const requireMutTarget = () => {
-          if (expr.target.kind === "var") {
-            const ve = env.lookup(expr.target.name);
-            if (ve && !ve.mutable) {
-              throw new VerificationError(
-                "INV-2",
-                `Cannot call mutating method '.${expr.member}()' on immutable binding '${expr.target.name}'`,
-                expr.span
-              );
-            }
-          }
-        };
+        const requireMutTarget = () =>
+          requireWritable(expr.target, env, ctx, `call mutating method '.${expr.member}()' on`, expr.span);
         if (expr.member === "push") {
           requireMutTarget();
           if (expr.args.length !== 1) {
@@ -2322,18 +2424,8 @@ function inferExpr(
       if (targetInfo.type.kind === "map") {
         const keyT = ctx.resolveType(targetInfo.type.key);
         const valT = ctx.resolveType(targetInfo.type.value);
-        const requireMutTarget = () => {
-          if (expr.target.kind === "var") {
-            const ve = env.lookup(expr.target.name);
-            if (ve && !ve.mutable) {
-              throw new VerificationError(
-                "INV-2",
-                `Cannot call mutating method '.${expr.member}()' on immutable binding '${expr.target.name}'`,
-                expr.span
-              );
-            }
-          }
-        };
+        const requireMutTarget = () =>
+          requireWritable(expr.target, env, ctx, `call mutating method '.${expr.member}()' on`, expr.span);
         if (expr.member === "set") {
           requireMutTarget();
           if (expr.args.length !== 2) {
@@ -2398,17 +2490,16 @@ function inferExpr(
               expr.span
             );
           }
-          if (hasSelf && mFn.params[0]!.type.kind === "ref" && mFn.params[0]!.type.mut) {
-            // Ensure target root binding is mutable (INV-2)
-            if (expr.target.kind === "var") {
-              const ve = env.lookup(expr.target.name);
-              if (ve && !ve.mutable) {
-                throw new VerificationError(
-                  "INV-2",
-                  `Cannot call '&mut self' method '${expr.member}' on immutable binding '${expr.target.name}'`,
-                  expr.span
-                );
-              }
+          // The receiver is borrowed for the call, like any other argument.
+          const borrows: Borrows = new Map();
+          if (hasSelf && mFn.params[0]!.type.kind === "ref") {
+            const selfMut = mFn.params[0]!.type.mut;
+            if (selfMut) {
+              requireWritable(expr.target, env, ctx, `call '&mut self' method '${expr.member}' on`, expr.span);
+            }
+            const recvRoot = exprRootName(expr.target);
+            if (recvRoot !== undefined && env.lookup(recvRoot)) {
+              noteBorrow(borrows, recvRoot, selfMut, env, expr.span);
             }
           }
           const offset = hasSelf ? 1 : 0;
@@ -2418,6 +2509,13 @@ function inferExpr(
             if (p.type.kind === "value") {
               const expectedT = ctx.resolveType(p.type.type);
               const aInfo = inferExpr(a, env, ctx, expectedT);
+              if (aInfo.isRef) {
+                throw new VerificationError(
+                  "INV-1",
+                  `Cannot pass borrowed reference by value to '${p.name}'`,
+                  a.span
+                );
+              }
               if (!typesEqual(ctx.resolveReturnType(aInfo.type), expectedT, ctx.resolveSize)) {
                 throw new VerificationError(
                   "TYPE",
@@ -2425,6 +2523,7 @@ function inferExpr(
                   a.span
                 );
               }
+              noteSharedValue(borrows, a, aInfo.type, env);
             } else {
               // Ref parameter (&T or &mut T) in `impl` method call
               const expectedT = ctx.resolveType(p.type.type);
@@ -2436,19 +2535,16 @@ function inferExpr(
                     a.span
                   );
                 }
-                const borrowedType = resolveLValueType(a.target, env, ctx);
-                if (a.mut) {
-                  let root: LValue = a.target;
-                  while (root.kind !== "var") root = root.target;
-                  const rootEntry = env.lookup(root.name);
-                  if (rootEntry && !rootEntry.mutable) {
-                    throw new VerificationError(
-                      "INV-2",
-                      `Cannot mutably borrow immutable binding '${root.name}'`,
-                      a.span
-                    );
-                  }
+                if (!p.type.mut && a.mut) {
+                  throw new VerificationError(
+                    "TYPE",
+                    `Method '${expr.member}' arg '${p.name}' takes '&', got '&mut'`,
+                    a.span
+                  );
                 }
+                const borrowedType = resolveLValueType(a.target, env, ctx);
+                if (a.mut) requireWritable(a.target, env, ctx, "mutably borrow", a.span);
+                noteBorrow(borrows, lvalueRootName(a.target), a.mut, env, a.span);
                 if (!typesEqual(ctx.resolveType(borrowedType), expectedT, ctx.resolveSize)) {
                   throw new VerificationError(
                     "TYPE",
@@ -2472,6 +2568,8 @@ function inferExpr(
                     a.span
                   );
                 }
+                if (p.type.mut) requireWritable(a, env, ctx, "mutably borrow", a.span);
+                noteBorrow(borrows, a.name, p.type.mut, env, a.span);
                 if (!typesEqual(ctx.resolveType(entry.paramType.type), expectedT, ctx.resolveSize)) {
                   throw new VerificationError(
                     "TYPE",
@@ -2556,7 +2654,9 @@ function inferExpr(
       if (targetInfo.type.kind === "array") {
         if (expr.target.kind === "var") {
           const entry = env.lookup(expr.target.name);
-          provDepth = entry ? entry.declDepth : env.scopeDepth;
+          // An array parameter is the caller's array or a copy of it;
+          // either may be gone before another parameter is.
+          provDepth = entry ? Math.max(entry.declDepth, 1) : env.scopeDepth;
         } else {
           provDepth = env.scopeDepth;
         }
@@ -2565,6 +2665,7 @@ function inferExpr(
         type: { kind: "slice", elem: (targetInfo.type as { elem: ValueType }).elem },
         provenanceDepth: provDepth,
         isRef: false,
+        listView: targetInfo.type.kind === "list" || targetInfo.listView,
       };
     }
 
@@ -2923,6 +3024,7 @@ function inferExpr(
         throw new VerificationError("TYPE", `Cannot match on type '${formatType(subjType)}'`, expr.span);
       }
       let hasDefault = false;
+      let seenDefault = false;
       const covered = new Set<string>();
       let resultType: ReturnType | undefined;
       for (const arm of expr.arms) {
@@ -2935,7 +3037,6 @@ function inferExpr(
             if (!vDecl) {
               throw new VerificationError("TYPE", `Union '${unionDecl.name}' has no variant '${arm.variant}'`, arm.span);
             }
-            if (!arm.guard) covered.add(arm.variant);
             if (arm.binding && vDecl.payload) {
               const pType = ctx.resolveType(vDecl.payload);
               env.declare(arm.binding, {
@@ -2949,8 +3050,41 @@ function inferExpr(
             if (!enumDecl.variants.some((v) => v.name === arm.variant)) {
               throw new VerificationError("TYPE", `Enum '${enumDecl.name}' has no variant '${arm.variant}'`, arm.span);
             }
-            if (!arm.guard) covered.add(arm.variant);
+          } else if (isPrim && subjType.kind === "prim" && arm.literal) {
+            const lit = arm.literal;
+            const matchesType =
+              (lit.kind === "int" && isIntType(subjType)) ||
+              (lit.kind === "char" && subjType.name === "u8") ||
+              (lit.kind === "string" && subjType.name === "string") ||
+              (lit.kind === "bool" && subjType.name === "bool");
+            if (!matchesType) {
+              throw new VerificationError(
+                "TYPE",
+                `Match case literal '${lit.kind}' does not match subject type '${formatType(subjType)}'`,
+                arm.span
+              );
+            }
+          } else {
+            throw new VerificationError(
+              "TYPE",
+              `Match arm does not fit subject type '${formatType(subjType)}'`,
+              arm.span
+            );
           }
+          if (arm.kind !== "default" && !arm.guard) {
+            const key = arm.variant ?? `${arm.literal!.kind}:${String(arm.literal!.value)}`;
+            if (covered.has(key)) {
+              throw new VerificationError(
+                "INV-5",
+                `Duplicate match case '${arm.variant ?? String(arm.literal!.value)}'`,
+                arm.span
+              );
+            }
+            covered.add(key);
+          } else if (arm.kind === "default" && seenDefault) {
+            throw new VerificationError("INV-5", "Duplicate 'default' arm in match", arm.span);
+          }
+          if (arm.kind === "default") seenDefault = true;
           if (arm.guard) {
             const gInfo = inferExpr(arm.guard, env, ctx, { kind: "prim", name: "bool" });
             if (gInfo.isRef || !typesEqual(gInfo.type, { kind: "prim", name: "bool" })) {
@@ -2973,7 +3107,9 @@ function inferExpr(
         }
       }
       if (!hasDefault) {
-        if (isPrim) {
+        const boolComplete =
+          subjType.kind === "prim" && subjType.name === "bool" && covered.has("bool:true") && covered.has("bool:false");
+        if (isPrim && !boolComplete) {
           throw new VerificationError("INV-5", `Non-exhaustive match expression on '${formatType(subjType)}': add a 'default => ...' arm`, expr.span);
         }
         if (enumDecl && enumDecl.variants.some((v) => !covered.has(v.name))) {
@@ -3103,6 +3239,28 @@ function inferExpr(
             `Cannot send '${formatType(msgInfo.type)}' across isolate boundary (must be a pure value)`,
             expr.args[1]!.span
           );
+        }
+        if (holdsStrings(msgInfo.type, ctx)) {
+          throw new VerificationError(
+            "INV-1",
+            `Cannot send '${formatType(msgInfo.type)}' across isolate boundary: it holds a string, which lives in the sender's scratch memory`,
+            expr.args[1]!.span
+          );
+        }
+        if (!expectedMsgType) {
+          // An `i64` target names no isolate, so the message must at least
+          // be one that some isolate receives.
+          const sent = ctx.resolveReturnType(msgInfo.type);
+          const received = [...ctx.isolates.values()].some(
+            (iso) => iso.msgType && typesEqual(ctx.resolveValueType(iso.msgType), sent, ctx.resolveSize)
+          );
+          if (!received) {
+            throw new VerificationError(
+              "TYPE",
+              `Cannot send '${formatType(msgInfo.type)}': no isolate has an 'on' handler for it`,
+              expr.args[1]!.span
+            );
+          }
         }
         if (expectedMsgType && !typesEqual(ctx.resolveReturnType(msgInfo.type), expectedMsgType, ctx.resolveSize)) {
           throw new VerificationError(
@@ -3242,7 +3400,7 @@ function inferExpr(
       }
 
       // INV-3: Aliasing XOR Mutability within a single call frame
-      const activeBorrows = new Map<string, "shared" | "mut">();
+      const activeBorrows: Borrows = new Map();
 
       for (let idx = 0; idx < expr.args.length; idx++) {
         const arg = expr.args[idx]!;
@@ -3287,25 +3445,11 @@ function inferExpr(
             );
           }
 
-          // INV-2: Cannot mutably borrow an immutable variable or its fields/elements
-          if (arg.mut && !varEntry.mutable) {
-            throw new VerificationError(
-              "INV-2",
-              `Cannot mutably borrow immutable binding '${rootName}'`,
-              arg.span
-            );
-          }
+          // INV-2, INV-3, INV-4: the root must be writable here.
+          if (arg.mut) requireWritable(arg.target, env, ctx, "mutably borrow", arg.span);
 
           // INV-3: Single writer check on root binding
-          const existing = activeBorrows.get(rootName);
-          if (existing === "mut" || (existing === "shared" && arg.mut)) {
-            throw new VerificationError(
-              "INV-3",
-              `Aliasing violation: '${rootName}' cannot be borrowed with '&mut' alongside another borrow in the same call`,
-              arg.span
-            );
-          }
-          activeBorrows.set(rootName, arg.mut ? "mut" : "shared");
+          noteBorrow(activeBorrows, rootName, arg.mut, env, arg.span);
 
           if (expectedParam.type.kind !== "ref") {
             throw new VerificationError(
@@ -3343,15 +3487,8 @@ function inferExpr(
                     arg.span
                   );
                 }
-                const existing = activeBorrows.get(arg.name);
-                if (existing === "mut" || (existing === "shared" && expectedParam.type.mut)) {
-                  throw new VerificationError(
-                    "INV-3",
-                    `Aliasing violation: '${arg.name}' cannot be borrowed with '&mut' alongside another borrow in the same call`,
-                    arg.span
-                  );
-                }
-                activeBorrows.set(arg.name, expectedParam.type.mut ? "mut" : "shared");
+                if (expectedParam.type.mut) requireWritable(arg, env, ctx, "mutably borrow", arg.span);
+                noteBorrow(activeBorrows, arg.name, expectedParam.type.mut, env, arg.span);
                 const actualResolved = ctx.resolveType(varEntry.paramType.type);
                 const expectedResolved = ctx.resolveType(expectedParam.type.type);
                 if (!typesEqual(actualResolved, expectedResolved, ctx.resolveSize)) {
@@ -3386,6 +3523,7 @@ function inferExpr(
               arg.span
             );
           }
+          noteSharedValue(activeBorrows, arg, argInfo.type, env);
         }
       }
 

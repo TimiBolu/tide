@@ -1,5 +1,7 @@
 import {
+  formatParamType,
   formatType,
+  typesEqual,
   type Expr,
   type FuncDecl,
   type IsolateDecl,
@@ -193,8 +195,38 @@ export function monomorphizeProgram(rawProg: Program): Program {
     }
     traitMap.set(tr.name, tr);
   }
-  const allFnNames = new Set(prog.functions.map((f) => f.name));
+  const fnByName = new Map(prog.functions.map((f) => [f.name, f]));
   const traitImplSet = new Set<string>();
+
+  // `Self` in a trait's signature stands for the type the impl is for.
+  function replaceSelf<T extends TideType | ReturnType>(t: T, self: ValueType): T {
+    switch (t.kind) {
+      case "named":
+        if (t.name === "Self" && (!t.typeArgs || t.typeArgs.length === 0)) return self as T;
+        return (t.typeArgs ? { ...t, typeArgs: t.typeArgs.map((a) => replaceSelf(a, self)) } : t) as T;
+      case "array":
+      case "slice":
+      case "list":
+        return { ...t, elem: replaceSelf(t.elem, self) } as T;
+      case "map":
+        return { ...t, key: replaceSelf(t.key, self), value: replaceSelf(t.value, self) } as T;
+      case "fn":
+        return {
+          ...t,
+          params: t.params.map((p) => replaceSelf(p, self)),
+          returnType: replaceSelf(t.returnType, self),
+        } as T;
+      default:
+        return t;
+    }
+  }
+
+  function receiverLabel(p: ParamDecl | undefined): string {
+    if (!p || p.name !== "self") return "no receiver";
+    if (p.type.kind === "value") return "'self'";
+    return p.type.mut ? "'&mut self'" : "'&self'";
+  }
+
   for (const ti of prog.traitImpls ?? []) {
     const tr = traitMap.get(ti.traitName);
     if (!tr) {
@@ -202,11 +234,66 @@ export function monomorphizeProgram(rawProg: Program): Program {
     }
     for (const req of tr.methods) {
       const mangled = `${ti.targetType}__${req.name}`;
-      if (!allFnNames.has(mangled)) {
+      const impl = fnByName.get(mangled);
+      if (!impl) {
         throw new VerificationError(
           "TYPE",
           `Type '${ti.targetType}' is missing required method '${req.name}' for trait '${ti.traitName}'`,
           ti.span
+        );
+      }
+      // The method must have the signature the trait declares: the same
+      // receiver, the same parameter types in order, the same return type.
+      const self: ValueType = {
+        kind: "named",
+        name: ti.targetType,
+        ...(ti.targetTypeArgs && ti.targetTypeArgs.length > 0
+          ? { typeArgs: ti.targetTypeArgs.map((n): ValueType => ({ kind: "named", name: n })) }
+          : {}),
+      };
+      const where = `Method '${req.name}' of '${ti.targetType}'`;
+      const span = impl.span ?? ti.span;
+      const wantRecv = receiverLabel(req.params[0]);
+      const gotRecv = receiverLabel(impl.params[0]);
+      if (wantRecv !== gotRecv) {
+        throw new VerificationError(
+          "TYPE",
+          `${where} has ${gotRecv}, but trait '${ti.traitName}' declares ${wantRecv}`,
+          span
+        );
+      }
+      if (impl.params.length !== req.params.length) {
+        const own = (ps: ParamDecl[]) => ps.filter((q) => q.name !== "self").length;
+        throw new VerificationError(
+          "TYPE",
+          `${where} takes ${own(impl.params)} parameter(s), but trait '${ti.traitName}' declares ${own(req.params)}`,
+          span
+        );
+      }
+      for (let i = 0; i < req.params.length; i++) {
+        const want = req.params[i]!;
+        const got = impl.params[i]!;
+        if (want.name === "self") continue; // the receiver was compared above
+        const wantType = replaceSelf(want.type.type, self);
+        const same =
+          want.type.kind === got.type.kind &&
+          (want.type.kind !== "ref" || got.type.kind !== "ref" || want.type.mut === got.type.mut) &&
+          typesEqual(wantType, got.type.type);
+        if (!same) {
+          const wantText = formatParamType({ ...want.type, type: wantType });
+          throw new VerificationError(
+            "TYPE",
+            `${where}: parameter '${got.name}' has type '${formatParamType(got.type)}', but trait '${ti.traitName}' declares '${wantText}'`,
+            got.span ?? span
+          );
+        }
+      }
+      const wantRet = replaceSelf(req.returnType, self);
+      if (!typesEqual(wantRet, impl.returnType)) {
+        throw new VerificationError(
+          "TYPE",
+          `${where} returns '${formatType(impl.returnType)}', but trait '${ti.traitName}' declares '${formatType(wantRet)}'`,
+          span
         );
       }
     }
@@ -951,6 +1038,8 @@ export function monomorphizeProgram(rawProg: Program): Program {
             }
             return {
               ...arm,
+              // The guard sees the arm's binding, like the body.
+              guard: arm.guard ? substExpr(arm.guard, subst, inner) : undefined,
               body: arm.body.map((s) => substStmt(s, subst, inner)),
             };
           }),

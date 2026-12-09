@@ -1,7 +1,7 @@
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { Expr, ExternFuncDecl, LValue, Program, Stmt } from "./ast";
+import type { Expr, ExternFuncDecl, LValue, ParamDecl, Program, ReturnType, Stmt, TideType } from "./ast";
 import { parseSource } from "./parser";
 import {
   CapabilityError,
@@ -154,6 +154,7 @@ export function loadProgramFromFile(entryPath: string): Program {
   const ordered: Program[] = [];
   const modulePrefixes = new Map<string, string>(); // resolvedPath -> prefix (if aliased)
   const modulePrivateSymbols = new Map<string, Set<string>>(); // resolvedPath -> private symbol names (when module uses `pub`)
+  const modulePrivateTypes = new Map<string, Set<string>>(); // resolvedPath -> private type names (when module uses `pub`)
   let nextModId = 0;
 
   function getOrAssignPrefix(resolved: string, alias: string): string {
@@ -199,9 +200,11 @@ export function loadProgramFromFile(entryPath: string): Program {
 
     const aliasMap = new Map<string, { prefix: string; targetPath: string }>(); // local alias -> target info
     const flatImports: string[] = [];
+    const allImports = new Set<string>();
 
     for (const imp of prog.imports ?? []) {
       const target = resolveImportPath(dir, imp.path);
+      allImports.add(target);
       if (imp.alias) {
         if (aliasMap.has(imp.alias)) {
           throw new LoadError(`Duplicate import alias '${imp.alias}' in '${path.basename(resolved)}'`);
@@ -220,6 +223,15 @@ export function loadProgramFromFile(entryPath: string): Program {
       const privates = modulePrivateSymbols.get(target);
       if (privates && privates.size > 0) {
         checkNoPrivateAccess(prog, privates, path.basename(target));
+      }
+    }
+
+    // A type has one global name whichever way its module is imported, so a
+    // private type is checked the same way for both kinds of import.
+    for (const target of allImports) {
+      const privateTypes = modulePrivateTypes.get(target);
+      if (privateTypes && privateTypes.size > 0) {
+        checkNoPrivateTypes(prog, privateTypes, path.basename(target));
       }
     }
 
@@ -246,6 +258,18 @@ export function loadProgramFromFile(entryPath: string): Program {
         if (!d.exported && d.name !== "main") privSet.add(d.name);
       }
       modulePrivateSymbols.set(resolved, privSet);
+
+      const privTypes = new Set<string>();
+      const typeDecls: { name: string; exported?: boolean }[] = [
+        ...prog.structs,
+        ...(prog.enums ?? []),
+        ...(prog.unions ?? []),
+        ...(prog.typeAliases ?? []),
+      ];
+      for (const d of typeDecls) {
+        if (!d.exported) privTypes.add(d.name);
+      }
+      modulePrivateTypes.set(resolved, privTypes);
     }
 
     // If this module was imported under a namespace prefix, mangle its top-level functions, externs, and consts
@@ -376,8 +400,16 @@ function rewriteExpr(expr: Expr, fn: (e: Expr) => Expr): Expr {
       e = {
         ...e,
         subject: rewriteExpr(e.subject, fn),
-        arms: e.arms.map((a) => ({ ...a, value: rewriteExpr(a.value, fn) })),
+        arms: e.arms.map((a) => ({
+          ...a,
+          guard: a.guard ? rewriteExpr(a.guard, fn) : undefined,
+          value: rewriteExpr(a.value, fn),
+        })),
       };
+      break;
+    case "list_new":
+    case "map_new":
+      e = { ...e, cap: e.cap ? rewriteExpr(e.cap, fn) : undefined };
       break;
   }
   return fn(e);
@@ -444,8 +476,20 @@ function rewriteStmts(stmts: Stmt[], fn: (e: Expr) => Expr): Stmt[] {
         return {
           ...s,
           subject: rewriteExpr(s.subject, fn),
-          arms: s.arms.map((arm) => ({ ...arm, body: rewriteStmts(arm.body, fn) })),
+          arms: s.arms.map((arm) => ({
+            ...arm,
+            guard: arm.guard ? rewriteExpr(arm.guard, fn) : undefined,
+            body: rewriteStmts(arm.body, fn),
+          })),
         };
+      case "parallel":
+        // A task stays a call: the rewriters only give a call another name.
+        return {
+          ...s,
+          tasks: s.tasks.map((t) => rewriteExpr(t, fn) as Extract<Expr, { kind: "call" }>),
+        };
+      case "discard":
+        return { ...s, expr: rewriteExpr(s.expr, fn) };
       case "arena":
         return { ...s, body: rewriteStmts(s.body, fn) };
       case "defer":
@@ -460,6 +504,42 @@ function rewriteStmts(stmts: Stmt[], fn: (e: Expr) => Expr): Stmt[] {
   });
 }
 
+// Applies `fn` to every expression of the program that can name a function
+// or a constant: constant values, struct field defaults, function bodies,
+// test blocks and the three handlers of an isolate.
+function rewriteProgramExprs(prog: Program, fn: (e: Expr) => Expr): void {
+  for (const c of prog.consts ?? []) {
+    c.value = rewriteExpr(c.value, fn);
+  }
+  for (const s of prog.structs) {
+    for (const f of s.fields) {
+      if (f.defaultValue) f.defaultValue = rewriteExpr(f.defaultValue, fn);
+    }
+  }
+  for (const f of prog.functions) {
+    f.body = rewriteStmts(f.body, fn);
+  }
+  for (const t of prog.tests ?? []) {
+    t.body = rewriteStmts(t.body, fn);
+  }
+  for (const iso of prog.isolates ?? []) {
+    if (iso.initBody) iso.initBody = rewriteStmts(iso.initBody, fn);
+    if (iso.onBody) iso.onBody = rewriteStmts(iso.onBody, fn);
+    if (iso.timerBody) iso.timerBody = rewriteStmts(iso.timerBody, fn);
+  }
+}
+
+function privateError(name: string, targetFile: string, what = "Symbol"): LoadError {
+  return new LoadError(`${what} '${name}' in '${targetFile}' is private; mark it 'pub' to export`);
+}
+
+// `task alias.work(x)` reaches the loader as a call to the name "alias.work".
+function splitQualified(func: string): { alias: string; name: string } | undefined {
+  const dot = func.indexOf(".");
+  if (dot < 0) return undefined;
+  return { alias: func.slice(0, dot), name: func.slice(dot + 1) };
+}
+
 function checkNoPrivateAccess(
   prog: Program,
   privates: Set<string>,
@@ -467,19 +547,155 @@ function checkNoPrivateAccess(
 ): void {
   const inspect = (e: Expr): Expr => {
     if (e.kind === "call" && privates.has(e.func)) {
-      throw new LoadError(
-        `Symbol '${e.func}' in '${targetFile}' is private; mark it 'pub' to export`
-      );
+      throw privateError(e.func, targetFile);
     }
     if (e.kind === "var" && privates.has(e.name)) {
-      throw new LoadError(
-        `Symbol '${e.name}' in '${targetFile}' is private; mark it 'pub' to export`
-      );
+      throw privateError(e.name, targetFile);
     }
     return e;
   };
-  for (const c of prog.consts ?? []) rewriteExpr(c.value, inspect);
-  for (const fn of prog.functions) rewriteStmts(fn.body, inspect);
+  rewriteProgramExprs(prog, inspect);
+}
+
+function forEachStmt(stmts: Stmt[], visit: (s: Stmt) => void): void {
+  for (const s of stmts) {
+    visit(s);
+    switch (s.kind) {
+      case "if":
+        forEachStmt(s.thenBranch, visit);
+        if (s.elseBranch) forEachStmt(s.elseBranch, visit);
+        break;
+      case "while":
+      case "for_of":
+      case "arena":
+      case "defer":
+        forEachStmt(s.body, visit);
+        break;
+      case "for":
+        visit(s.init);
+        forEachStmt(s.body, visit);
+        break;
+      case "match":
+        for (const arm of s.arms) forEachStmt(arm.body, visit);
+        break;
+    }
+  }
+}
+
+// Rejects any place where `prog` names a private type of the file it
+// imports: in a declared type, a struct literal, type arguments, or as the
+// owner in `Type.Variant` and `Type.method(...)`.
+function checkNoPrivateTypes(prog: Program, privates: Set<string>, targetFile: string): void {
+  const name = (n: string): void => {
+    if (privates.has(n)) throw privateError(n, targetFile, "Type");
+  };
+  const type = (t: TideType | ReturnType | undefined): void => {
+    if (!t) return;
+    switch (t.kind) {
+      case "named":
+        name(t.name);
+        for (const a of t.typeArgs ?? []) type(a);
+        break;
+      case "array":
+      case "slice":
+      case "list":
+        type(t.elem);
+        break;
+      case "map":
+        type(t.key);
+        type(t.value);
+        break;
+      case "fn":
+        for (const p of t.params) type(p);
+        type(t.returnType);
+        break;
+    }
+  };
+  const params = (ps: ParamDecl[]): void => {
+    for (const p of ps) type(p.type.type);
+  };
+  const inspect = (e: Expr): Expr => {
+    switch (e.kind) {
+      case "var":
+        for (const a of e.typeArgs ?? []) type(a);
+        break;
+      case "call":
+        for (const a of e.typeArgs ?? []) type(a);
+        break;
+      case "field":
+      case "member_call":
+        if (e.target.kind === "var") name(e.target.name);
+        break;
+      case "struct_init":
+        name(e.name);
+        for (const a of e.typeArgs ?? []) type(a);
+        break;
+      case "cast":
+        type(e.targetType);
+        break;
+      case "alloc":
+      case "list_new":
+      case "array_zero":
+        type(e.elemType);
+        break;
+      case "map_new":
+        type(e.keyType);
+        type(e.valType);
+        break;
+      case "json_parse":
+        type(e.targetType);
+        break;
+    }
+    return e;
+  };
+  const body = (stmts: Stmt[] | undefined): void => {
+    if (!stmts) return;
+    forEachStmt(stmts, (s) => {
+      if (s.kind === "var") type(s.type);
+    });
+    rewriteStmts(stmts, inspect);
+  };
+
+  for (const c of prog.consts ?? []) {
+    type(c.type);
+    rewriteExpr(c.value, inspect);
+  }
+  for (const a of prog.typeAliases ?? []) type(a.target);
+  for (const s of prog.structs) {
+    for (const emb of s.embeds ?? []) name(emb.name);
+    for (const f of s.fields) {
+      type(f.type);
+      if (f.defaultValue) rewriteExpr(f.defaultValue, inspect);
+    }
+  }
+  for (const u of prog.unions ?? []) {
+    for (const v of u.variants) type(v.payload);
+  }
+  for (const tr of prog.traits ?? []) {
+    for (const m of tr.methods) {
+      params(m.params);
+      type(m.returnType);
+    }
+  }
+  for (const ti of prog.traitImpls ?? []) name(ti.targetType);
+  for (const ex of prog.externs ?? []) {
+    params(ex.params);
+    type(ex.returnType);
+  }
+  for (const f of prog.functions) {
+    if (f.implFor) name(f.implFor);
+    params(f.params);
+    type(f.returnType);
+    body(f.body);
+  }
+  for (const t of prog.tests ?? []) body(t.body);
+  for (const iso of prog.isolates ?? []) {
+    for (const f of iso.fields) type(f.type);
+    type(iso.msgType);
+    body(iso.initBody);
+    body(iso.onBody);
+    body(iso.timerBody);
+  }
 }
 
 function rewriteQualifiedRefs(
@@ -487,43 +703,32 @@ function rewriteQualifiedRefs(
   aliasMap: Map<string, { prefix: string; targetPath: string }>,
   modulePrivateSymbols: Map<string, Set<string>>
 ): void {
+  const resolve = (alias: string, name: string): string | undefined => {
+    const info = aliasMap.get(alias);
+    if (!info) return undefined;
+    if (modulePrivateSymbols.get(info.targetPath)?.has(name)) {
+      throw privateError(name, path.basename(info.targetPath));
+    }
+    return `${info.prefix}${name}`;
+  };
   const transform = (e: Expr): Expr => {
     if (e.kind === "member_call" && e.target.kind === "var") {
-      const info = aliasMap.get(e.target.name);
-      if (info) {
-        const privs = modulePrivateSymbols.get(info.targetPath);
-        if (privs?.has(e.member)) {
-          throw new LoadError(
-            `Symbol '${e.member}' in '${path.basename(info.targetPath)}' is private; mark it 'pub' to export`
-          );
-        }
-        return { kind: "call", func: `${info.prefix}${e.member}`, args: e.args, span: e.span };
-      }
+      const func = resolve(e.target.name, e.member);
+      if (func) return { kind: "call", func, args: e.args, span: e.span };
     }
     if (e.kind === "field" && e.target.kind === "var") {
-      const info = aliasMap.get(e.target.name);
-      if (info) {
-        const privs = modulePrivateSymbols.get(info.targetPath);
-        if (privs?.has(e.field)) {
-          throw new LoadError(
-            `Symbol '${e.field}' in '${path.basename(info.targetPath)}' is private; mark it 'pub' to export`
-          );
-        }
-        return { kind: "var", name: `${info.prefix}${e.field}`, span: e.span };
-      }
+      const name = resolve(e.target.name, e.field);
+      if (name) return { kind: "var", name, span: e.span };
+    }
+    if (e.kind === "call") {
+      const q = splitQualified(e.func);
+      const func = q ? resolve(q.alias, q.name) : undefined;
+      if (func) return { ...e, func };
     }
     return e;
   };
 
-  for (const c of prog.consts ?? []) {
-    c.value = rewriteExpr(c.value, transform);
-  }
-  for (const fn of prog.functions) {
-    fn.body = rewriteStmts(fn.body, transform);
-  }
-  for (const t of prog.tests ?? []) {
-    t.body = rewriteStmts(t.body, transform);
-  }
+  rewriteProgramExprs(prog, transform);
 }
 
 function mangleModuleSymbols(prog: Program, prefix: string): void {
@@ -561,6 +766,12 @@ function mangleModuleSymbols(prog: Program, prefix: string): void {
   }
   prog.externs?.push(...declared);
   for (const fn of prog.functions) {
+    // A method keeps its name. Its type is not renamed, and `value.method()`
+    // is looked up as `Type__method`.
+    if (fn.implFor) continue;
+    // A lifted lambda already has a name of its own, and it is used as a
+    // value, which the renaming below does not follow.
+    if (fn.name.startsWith("__tide_lambda_")) continue;
     if (fn.name !== "main") {
       renamedFuncs.add(fn.name);
       fn.name = `${prefix}${fn.name}`;
@@ -577,13 +788,5 @@ function mangleModuleSymbols(prog: Program, prefix: string): void {
     return e;
   };
 
-  for (const c of prog.consts ?? []) {
-    c.value = rewriteExpr(c.value, transform);
-  }
-  for (const fn of prog.functions) {
-    fn.body = rewriteStmts(fn.body, transform);
-  }
-  for (const t of prog.tests ?? []) {
-    t.body = rewriteStmts(t.body, transform);
-  }
+  rewriteProgramExprs(prog, transform);
 }

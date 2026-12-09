@@ -23,6 +23,7 @@ import {
   type Span,
   type Stmt,
   type StructDecl,
+  type StructField,
   type TestDecl,
   type TideType,
   type TraitDecl,
@@ -56,6 +57,84 @@ function parseIntLexeme(lexeme: string): number {
   return Number(lexeme);
 }
 
+// The literal in decimal, when a 64-bit float cannot hold it exactly.
+// The emitter prints this text, so an i64 or u64 literal reaches Odin whole.
+function exactIntText(lexeme: string): string | undefined {
+  if (Number.isSafeInteger(parseIntLexeme(lexeme))) return undefined;
+  return BigInt(lexeme).toString();
+}
+
+function intLiteral(lexeme: string, negative = false): { kind: "int"; value: number; raw?: string } {
+  const value = parseIntLexeme(lexeme);
+  const exact = exactIntText(lexeme);
+  return {
+    kind: "int",
+    value: negative ? -value : value,
+    ...(exact ? { raw: negative ? `-${exact}` : exact } : {}),
+  };
+}
+
+// What a parser of `${...}` text shares with the parser of the file.
+interface ParseContext {
+  // Lambdas lifted to top-level functions. One list, so that a lambda
+  // written inside `${...}` is declared with the rest.
+  liftedLambdas: FuncDecl[];
+  // Names this file declares as types or type parameters, and as constants.
+  // They tell `f<T>(x)` from the comparison `a < b > (x)`.
+  typeNames: Set<string>;
+  constNames: Set<string>;
+  // Names given by `import "..." as name`.
+  importAliases: Set<string>;
+}
+
+// Reads the declared names off the token stream before parsing starts.
+function scanDeclaredNames(tokens: Token[]): ParseContext {
+  const ctx: ParseContext = {
+    liftedLambdas: [],
+    typeNames: new Set(),
+    constNames: new Set(),
+    importAliases: new Set(),
+  };
+  const kindAt = (i: number): TokenKind | undefined => tokens[i]?.kind;
+  for (let i = 0; i < tokens.length; i++) {
+    const k = tokens[i]!.kind;
+    let paramsAt = -1;
+    if (k === "kw_struct" || k === "kw_enum" || k === "kw_union" || k === "kw_type" || k === "kw_isolate") {
+      if (kindAt(i + 1) === "ident") {
+        ctx.typeNames.add(tokens[i + 1]!.lexeme);
+        paramsAt = i + 2;
+      }
+    } else if (k === "kw_fn" && kindAt(i + 1) === "ident") {
+      paramsAt = i + 2;
+    } else if (k === "kw_impl") {
+      paramsAt = i + 1;
+    } else if (k === "kw_const" && kindAt(i + 1) === "ident") {
+      ctx.constNames.add(tokens[i + 1]!.lexeme);
+    } else if (k === "kw_import" && kindAt(i + 2) === "kw_as" && kindAt(i + 3) === "ident") {
+      ctx.importAliases.add(tokens[i + 3]!.lexeme);
+    }
+    // Type parameters: `<T, U: Bound + Other>`.
+    if (paramsAt >= 0 && kindAt(paramsAt) === "lt") {
+      let j = paramsAt + 1;
+      while (kindAt(j) === "ident") {
+        ctx.typeNames.add(tokens[j]!.lexeme);
+        j++;
+        if (kindAt(j) === "colon") {
+          j++;
+          while (kindAt(j) === "ident") {
+            j++;
+            if (kindAt(j) !== "plus") break;
+            j++;
+          }
+        }
+        if (kindAt(j) !== "comma") break;
+        j++;
+      }
+    }
+  }
+  return ctx;
+}
+
 function parseCharLexeme(raw: string): number {
   if (raw.startsWith("\\")) {
     switch (raw[1]) {
@@ -75,7 +154,7 @@ let GLOBAL_LAMBDA_ID = 0;
 class Parser {
   private pos = 0;
   private noStructLit = false;
-  private liftedLambdas: FuncDecl[] = [];
+  private readonly ctx: ParseContext;
 
   private parseExprNoStructLit(): Expr {
     const prev = this.noStructLit;
@@ -97,7 +176,9 @@ class Parser {
     }
   }
 
-  constructor(private readonly tokens: Token[]) {}
+  constructor(private readonly tokens: Token[], ctx?: ParseContext) {
+    this.ctx = ctx ?? scanDeclaredNames(tokens);
+  }
 
   private peek(offset = 0): Token {
     const idx = Math.min(this.pos + offset, this.tokens.length - 1);
@@ -212,7 +293,7 @@ class Parser {
       }
     }
 
-    for (const lam of this.liftedLambdas) functions.push(lam);
+    for (const lam of this.ctx.liftedLambdas) functions.push(lam);
     return { imports, consts, typeAliases, structs, enums, unions, traits, traitImpls, isolates, externs, functions, tests };
   }
 
@@ -390,8 +471,13 @@ class Parser {
         this.pos = savedPos;
         return undefined;
       }
-      // Only commit as generic type args if immediately followed by '(', '{', or '.'
-      if (this.check("lparen") || this.check("lbrace") || this.check("dot")) {
+      // Type arguments are followed by '(', '{' or '.', and each of them is
+      // plainly a type. Without the second test `f(a < b, c > (d))` and
+      // `a < b > (c)` would be read as generic calls.
+      if (
+        (this.check("lparen") || this.check("lbrace") || this.check("dot")) &&
+        args.every((a) => this.isPlainlyType(a))
+      ) {
         return args;
       }
       this.tokens.splice(savedPos, savedTokens.length, ...savedTokens);
@@ -404,10 +490,21 @@ class Parser {
     }
   }
 
+  // Whether a type argument can only be a type. A bare name is one when this
+  // file declares it as a type or type parameter. A name from another file is
+  // not known here, so it is taken for a type when it starts with a capital
+  // letter, as every type does, and this file does not declare it a constant.
+  private isPlainlyType(t: ValueType): boolean {
+    if (t.kind !== "named") return true;
+    if (t.typeArgs && t.typeArgs.length > 0) return true;
+    if (this.ctx.typeNames.has(t.name)) return true;
+    return /^[A-Z]/.test(t.name) && !this.ctx.constNames.has(t.name);
+  }
+
   private parseStructDecl(): StructDecl {
     const kw = this.expect("kw_struct");
     const name = this.expect("ident", "Expected struct name").lexeme;
-    const typeParams = this.parseTypeParams();
+    const { params: typeParams, bounds: typeBounds } = this.parseTypeParamsWithBounds();
     this.expect("lbrace", "Expected '{' after struct name");
 
     const fields: FieldDecl[] = [];
@@ -432,7 +529,14 @@ class Parser {
     }
 
     this.expect("rbrace", "Expected '}' to close struct declaration");
-    return { name, typeParams, fields, embeds: embeds.length > 0 ? embeds : undefined, span: kw.span };
+    return {
+      name,
+      typeParams,
+      ...(typeBounds ? { typeBounds } : {}),
+      fields,
+      embeds: embeds.length > 0 ? embeds : undefined,
+      span: kw.span,
+    };
   }
 
   private parseEnumDecl(): EnumDecl {
@@ -454,7 +558,7 @@ class Parser {
   private parseUnionDecl(): UnionDecl {
     const kw = this.expect("kw_union");
     const name = this.expect("ident", "Expected union name").lexeme;
-    const typeParams = this.parseTypeParams();
+    const { params: typeParams, bounds: typeBounds } = this.parseTypeParamsWithBounds();
     this.expect("lbrace", "Expected '{' after union name");
 
     const variants: VariantDecl[] = [];
@@ -469,7 +573,7 @@ class Parser {
     }
 
     this.expect("rbrace", "Expected '}' to close union declaration");
-    return { name, typeParams, variants, span: kw.span };
+    return { name, typeParams, ...(typeBounds ? { typeBounds } : {}), variants, span: kw.span };
   }
 
   private parseExternFuncDecl(): ExternFuncDecl {
@@ -831,7 +935,23 @@ class Parser {
       if (tTok.lexeme !== "task") {
         throw new ParseError(tTok.span, `Expected 'task' inside 'parallel' block, got '${tTok.lexeme}'`);
       }
-      const callExpr = this.parseExpr();
+      let callExpr = this.parseExpr();
+      // `task alias.work(x)` names a function of a module imported with an
+      // alias. It is kept as a call to the dotted name, and the loader puts
+      // the module's real name for it.
+      if (
+        callExpr.kind === "member_call" &&
+        callExpr.target.kind === "var" &&
+        !callExpr.target.typeArgs &&
+        this.ctx.importAliases.has(callExpr.target.name)
+      ) {
+        callExpr = {
+          kind: "call",
+          func: `${callExpr.target.name}.${callExpr.member}`,
+          args: callExpr.args,
+          span: callExpr.target.span,
+        };
+      }
       if (callExpr.kind !== "call") {
         throw new ParseError(tTok.span, "'task' inside 'parallel' block must be a function call");
       }
@@ -959,10 +1079,10 @@ class Parser {
           let literal: MatchLiteral | undefined;
 
           if (this.check("int")) {
-            literal = { kind: "int", value: parseIntLexeme(this.advance().lexeme) };
+            literal = intLiteral(this.advance().lexeme);
           } else if (this.check("minus") && this.check("int", 1)) {
             this.advance();
-            literal = { kind: "int", value: -parseIntLexeme(this.advance().lexeme) };
+            literal = intLiteral(this.advance().lexeme, true);
           } else if (this.check("char")) {
             const raw = this.advance().lexeme;
             literal = { kind: "char", value: parseCharLexeme(raw), raw };
@@ -1260,7 +1380,7 @@ class Parser {
 
     if (tok.kind === "int") {
       this.advance();
-      return { kind: "int", value: parseIntLexeme(tok.lexeme), span: tok.span };
+      return { ...intLiteral(tok.lexeme), span: tok.span };
     }
 
     if (tok.kind === "float") {
@@ -1280,7 +1400,7 @@ class Parser {
 
     if (tok.kind === "raw_string" || tok.kind === "string") {
       this.advance();
-      return this.parseStringOrInterp(tok.lexeme, tok.span);
+      return this.parseStringOrInterp(tok.lexeme, tok.span, tok.interps);
     }
 
     // Compile-time directives: @embed("path")
@@ -1441,7 +1561,7 @@ class Parser {
 
       if (this.check("raw_string") && (!typeArgs || typeArgs.length === 0)) {
         const rawTok = this.advance();
-        return this.parseTaggedTemplate(tok.lexeme, rawTok.lexeme, tok.span);
+        return this.parseTaggedTemplate(tok.lexeme, rawTok.lexeme, tok.span, rawTok.interps);
       }
 
       if (this.match("lparen")) {
@@ -1512,7 +1632,7 @@ class Parser {
       body = this.parseBlock();
     }
     const name = `__tide_lambda_${GLOBAL_LAMBDA_ID++}`;
-    this.liftedLambdas.push({
+    this.ctx.liftedLambdas.push({
       name,
       params,
       returnType,
@@ -1537,10 +1657,10 @@ class Parser {
           let binding: string | undefined;
           let literal: MatchLiteral | undefined;
           if (this.check("int")) {
-            literal = { kind: "int", value: parseIntLexeme(this.advance().lexeme) };
+            literal = intLiteral(this.advance().lexeme);
           } else if (this.check("minus") && this.check("int", 1)) {
             this.advance();
-            literal = { kind: "int", value: -parseIntLexeme(this.advance().lexeme) };
+            literal = intLiteral(this.advance().lexeme, true);
           } else if (this.check("char")) {
             const raw = this.advance().lexeme;
             literal = { kind: "char", value: parseCharLexeme(raw), raw };
@@ -1687,6 +1807,7 @@ class Parser {
       const body = this.parseBlock();
       methods.push({
         name: `${typeName}__${mName}`,
+        implFor: typeName,
         typeParams,
         ...(typeBounds ? { typeBounds } : {}),
         params,
@@ -1699,7 +1820,16 @@ class Parser {
     this.expect("rbrace", "Expected '}' to close impl block");
     return {
       methods,
-      ...(traitName ? { traitImpl: { traitName, targetType: typeName, span: implKw.span } } : {}),
+      ...(traitName
+        ? {
+            traitImpl: {
+              traitName,
+              targetType: typeName,
+              ...(selfTypeArgs ? { targetTypeArgs: (targetTypeArgs ?? implTypeParams)! } : {}),
+              span: implKw.span,
+            },
+          }
+        : {}),
     };
   }
 
@@ -1729,11 +1859,13 @@ class Parser {
   private parseTaggedTemplate(
     tag: string,
     raw: string,
-    span: Span
+    span: Span,
+    interps?: Span[]
   ): Extract<Expr, { kind: "tagged_template" }> {
     const restoreDollar = (s: string) => s.replaceAll("\u0000ESC_DOLLAR\u0000", "$");
     const parts: string[] = [];
     const values: Expr[] = [];
+    let nth = 0;
     let i = 0;
     let literalBuf = "";
     while (i < raw.length) {
@@ -1780,8 +1912,7 @@ class Parser {
         if (depth !== 0) {
           throw new ParseError(span, "Unterminated '${...}' in tagged template");
         }
-        const subParser = new Parser(tokenize(exprSrc));
-        values.push(subParser.parseExpr());
+        values.push(this.parseInterpolation(exprSrc, span, interps?.[nth++]));
       } else {
         literalBuf += raw[i]!;
         i++;
@@ -1791,13 +1922,30 @@ class Parser {
     return { kind: "tagged_template", tag, parts, values, span };
   }
 
-  private parseStringOrInterp(raw: string, span: Span): Expr {
+  // Parses the text of one `${...}`. `start` is where that text begins in
+  // the file, so tokens and errors carry file positions. The whole text must
+  // be one expression. Lambdas in it join the file's lifted lambdas.
+  private parseInterpolation(exprSrc: string, strSpan: Span, start?: Span): Expr {
+    const sub = new Parser(tokenize(exprSrc, strSpan.file, start ?? strSpan), this.ctx);
+    const expr = sub.parseExpr();
+    const rest = sub.peek();
+    if (rest.kind !== "eof") {
+      throw new ParseError(
+        rest.span,
+        `Expected '}' after the expression in '\${...}', got '${rest.lexeme || rest.kind}'`
+      );
+    }
+    return expr;
+  }
+
+  private parseStringOrInterp(raw: string, span: Span, interps?: Span[]): Expr {
     const restoreDollar = (s: string) => s.replaceAll("\u0000ESC_DOLLAR\u0000", "$");
     if (!raw.includes("${")) {
       return { kind: "string", value: restoreDollar(raw), span };
     }
 
     const parts: (string | Expr)[] = [];
+    let nth = 0;
     let i = 0;
     let lit = "";
 
@@ -1844,8 +1992,7 @@ class Parser {
         if (depth !== 0) {
           throw new ParseError(span, "Unterminated '${...}' in string interpolation");
         }
-        const innerExpr = new Parser(tokenize(restoreDollar(exprSrc))).parseExpr();
-        parts.push(innerExpr);
+        parts.push(this.parseInterpolation(restoreDollar(exprSrc), span, interps?.[nth++]));
       } else {
         lit += raw[i++]!;
       }

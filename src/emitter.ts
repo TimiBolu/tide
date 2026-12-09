@@ -1369,6 +1369,33 @@ function isPlace(e: Expr): boolean {
   return e.kind === "var" || (e.kind === "field" && isPlace(e.target));
 }
 
+// Whether an expression holds a `?` or a match expression, which are
+// lowered to statements written before the expression's own statement.
+function needsHoist(node: unknown): boolean {
+  if (Array.isArray(node)) return node.some(needsHoist);
+  if (!node || typeof node !== "object") return false;
+  const kind = (node as { kind?: unknown }).kind;
+  if (kind === "try" || kind === "match_expr") return true;
+  for (const [key, value] of Object.entries(node)) {
+    if (key !== "span" && needsHoist(value)) return true;
+  }
+  return false;
+}
+
+// The test of a loop whose condition needs statements of its own. It is
+// written at the top of each pass, outside the block the body's `continue`
+// leaves through, so it runs after the release of the pass before and what
+// it builds lives until the release of this one.
+function emitLoopCond(cond: Expr, ctx: EmitCtx, inner: string, lines: string[]): void {
+  const c = hoistTryExpr(cond, ctx, inner, lines);
+  lines.push(`${inner}if !(${emitExpr(c, ctx)}) { break }`);
+}
+
+// Odin spells XOR-assign `~=`.
+function assignOp(op: string | undefined): string {
+  return op === "^=" ? "~=" : op ?? "=";
+}
+
 function hoistTryExpr(
   expr: Expr,
   ctx: EmitCtx,
@@ -1483,7 +1510,7 @@ function hoistTryExpr(
                   ? JSON.stringify(arm.literal.value)
                   : arm.literal.kind === "char"
                   ? `u8(${arm.literal.value})`
-                  : String(arm.literal.value);
+                  : (arm.literal.kind === "int" ? arm.literal.raw : undefined) ?? String(arm.literal.value);
               cond = `${subjTmp} == ${litStr}`;
             } else if (enumName && arm.variant) {
               cond = `${subjTmp} == .${arm.variant}`;
@@ -1522,7 +1549,7 @@ function hoistTryExpr(
                 ? JSON.stringify(arm.literal.value)
                 : arm.literal.kind === "char"
                 ? `u8(${arm.literal.value})`
-                : String(arm.literal.value);
+                : (arm.literal.kind === "int" ? arm.literal.raw : undefined) ?? String(arm.literal.value);
             lines.push(`${indent}case ${litStr}:`);
           } else if (enumName && arm.variant) {
             lines.push(`${indent}case .${arm.variant}:`);
@@ -1537,8 +1564,26 @@ function hoistTryExpr(
     }
     case "unary":
       return { ...expr, operand: hoistTryExpr(expr.operand, ctx, indent, lines) };
-    case "binary":
-      return { ...expr, left: hoistTryExpr(expr.left, ctx, indent, lines), right: hoistTryExpr(expr.right, ctx, indent, lines) };
+    case "binary": {
+      const left = hoistTryExpr(expr.left, ctx, indent, lines);
+      if (expr.op !== "&&" && expr.op !== "||") {
+        return { ...expr, left, right: hoistTryExpr(expr.right, ctx, indent, lines) };
+      }
+      // The right side runs only when the left does not decide the result,
+      // so what is hoisted out of it must sit behind the same test.
+      const rightLines: string[] = [];
+      const right = hoistTryExpr(expr.right, ctx, `${indent}    `, rightLines);
+      if (rightLines.length === 0) return { ...expr, left, right };
+      const counter = ctx.tryCounter ?? (ctx.tryCounter = { n: 0 });
+      const tmp = `_tide_sc_${counter.n++}`;
+      lines.push(`${indent}${tmp}: bool = ${emitExpr(left, ctx)}`);
+      lines.push(`${indent}if ${expr.op === "&&" ? "" : "!"}${tmp} {`);
+      lines.push(...rightLines);
+      lines.push(`${indent}    ${tmp} = ${emitExpr(right, ctx)}`);
+      lines.push(`${indent}}`);
+      ctx.varTypes.set(tmp, { kind: "prim", name: "bool" });
+      return { kind: "var", name: tmp, span: expr.span };
+    }
     case "coalesce":
       return { ...expr, left: hoistTryExpr(expr.left, ctx, indent, lines), right: hoistTryExpr(expr.right, ctx, indent, lines) };
     case "cast":
@@ -1597,14 +1642,13 @@ function emitStmt(
       const valExpr = hoistTryExpr(stmt.value, ctx, indent, lines);
       const lhs = emitLValue(stmt.target, ctx, true);
       const rhs = emitExpr(valExpr, ctx);
-      const rawOp = stmt.op ?? "=";
-      const op = rawOp === "^=" ? "~=" : rawOp;
-      lines.push(`${indent}${lhs} ${op} ${rhs}`);
+      lines.push(`${indent}${lhs} ${assignOp(stmt.op)} ${rhs}`);
       break;
     }
 
     case "if": {
-      lines.push(`${indent}if ${emitExpr(stmt.cond, ctx)} {`);
+      const cond = hoistTryExpr(stmt.cond, ctx, indent, lines);
+      lines.push(`${indent}if ${emitExpr(cond, ctx)} {`);
       emitBlock(stmt.thenBranch, ctx, indent + "    ", lines);
       if (stmt.elseBranch) {
         lines.push(`${indent}} else {`);
@@ -1617,36 +1661,71 @@ function emitStmt(
     case "while": {
       const plan = planLoop(ctx, stmt.body, { exprs: [stmt.cond] });
       emitMark(plan, indent, lines);
-      lines.push(`${indent}for ${emitExpr(stmt.cond, ctx)} {`);
+      if (needsHoist(stmt.cond)) {
+        // The condition is evaluated again on every pass, inside the loop.
+        lines.push(`${indent}for {`);
+        emitLoopCond(stmt.cond, ctx, indent + "    ", lines);
+      } else {
+        lines.push(`${indent}for ${emitExpr(stmt.cond, ctx)} {`);
+      }
       emitLoopBody(plan, stmt.body, ctx, indent + "    ", lines);
       lines.push(`${indent}}`);
       break;
     }
 
     case "for": {
-      const initType = stmt.init.type ?? guessExprType(stmt.init.init, ctx);
+      // A step that needs statements of its own cannot sit in Odin's loop
+      // header. The loop is then written in a block of its own, and the
+      // step runs at the top of every pass but the first, which is also
+      // where a `continue` arrives.
+      const split = needsHoist(stmt.step.value);
+      const at = split ? indent + "    " : indent;
+      const inner = at + "    ";
+      if (split) lines.push(`${indent}{`);
+      const initExpr = hoistTryExpr(stmt.init.init, ctx, at, lines, stmt.init.type);
+      const initType = stmt.init.type ?? guessExprType(initExpr, ctx);
       if (initType) ctx.varTypes.set(stmt.init.name, initType);
       // The loop variable is declared outside the body and may hold a string.
       ctx.scopes?.push(new Map());
       declareVar(ctx, stmt.init.name, initType, stmt.init.mutable);
       const plan = planLoop(ctx, stmt.body, { exprs: [stmt.cond], stmts: [stmt.step] });
       const initStr = initType
-        ? `${stmt.init.name}: ${emitTideType(initType)} = ${emitExpr(stmt.init.init, ctx, initType)}`
-        : `${stmt.init.name} := ${emitExpr(stmt.init.init, ctx)}`;
-      const condStr = emitExpr(stmt.cond, ctx);
-      const stepStr = `${emitLValue(stmt.step.target, ctx, true)} ${stmt.step.op ?? "="} ${emitExpr(stmt.step.value, ctx)}`;
-      emitMark(plan, indent, lines);
-      lines.push(`${indent}for ${initStr}; ${condStr}; ${stepStr} {`);
-      emitLoopBody(plan, stmt.body, ctx, indent + "    ", lines);
-      lines.push(`${indent}}`);
+        ? `${stmt.init.name}: ${emitTideType(initType)} = ${emitExpr(initExpr, ctx, initType)}`
+        : `${stmt.init.name} := ${emitExpr(initExpr, ctx)}`;
+      const stepStr = (value: Expr): string =>
+        `${emitLValue(stmt.step.target, ctx, true)} ${assignOp(stmt.step.op)} ${emitExpr(value, ctx)}`;
+      if (split) {
+        const first = `_tide_f${(ctx.tryCounter ?? (ctx.tryCounter = { n: 0 })).n++}`;
+        lines.push(`${at}${initStr}`);
+        lines.push(`${at}${first} := true`);
+        emitMark(plan, at, lines);
+        lines.push(`${at}for {`);
+        lines.push(`${inner}if !${first} {`);
+        const stepValue = hoistTryExpr(stmt.step.value, ctx, inner + "    ", lines);
+        lines.push(`${inner}    ${stepStr(stepValue)}`);
+        lines.push(`${inner}}`);
+        lines.push(`${inner}${first} = false`);
+        emitLoopCond(stmt.cond, ctx, inner, lines);
+      } else if (needsHoist(stmt.cond)) {
+        emitMark(plan, at, lines);
+        lines.push(`${at}for ${initStr}; ; ${stepStr(stmt.step.value)} {`);
+        emitLoopCond(stmt.cond, ctx, inner, lines);
+      } else {
+        emitMark(plan, at, lines);
+        lines.push(`${at}for ${initStr}; ${emitExpr(stmt.cond, ctx)}; ${stepStr(stmt.step.value)} {`);
+      }
+      emitLoopBody(plan, stmt.body, ctx, inner, lines);
+      lines.push(`${at}}`);
+      if (split) lines.push(`${indent}}`);
       ctx.scopes?.pop();
       break;
     }
 
     case "for_of": {
-      const iterType = guessExprType(stmt.iterable, ctx);
+      const iterable = hoistTryExpr(stmt.iterable, ctx, indent, lines);
+      const iterType = guessExprType(iterable, ctx);
       const isRef = stmt.iterable.kind === "var" && ctx.refParams.has(stmt.iterable.name);
-      const rawIter = `${emitExpr(stmt.iterable, ctx)}${isRef ? "^" : ""}`;
+      const rawIter = `${emitExpr(iterable, ctx)}${isRef ? "^" : ""}`;
       // What is iterated is evaluated once. If that allocates, the first
       // release would free it under the loop.
       const plan = !stmt.parallel && isPlace(stmt.iterable) ? planLoop(ctx, stmt.body) : undefined;
@@ -1682,7 +1761,12 @@ function emitStmt(
       if (elemType) ctx.varTypes.set(stmt.itemVar, elemType);
       if (stmt.indexVar) ctx.varTypes.set(stmt.indexVar, { kind: "prim", name: "i32" });
 
-      const iterExpr = isStr ? `transmute([]u8)${rawIter}` : rawIter;
+      // A string literal is untyped in Odin and cannot be transmuted as it is.
+      const iterExpr = !isStr
+        ? rawIter
+        : iterable.kind === "string"
+        ? `transmute([]u8)string(${rawIter})`
+        : `transmute([]u8)${rawIter}`;
 
       if (stmt.parallel && stmt.iterable.kind === "var") {
         emitParallelForStmt(stmt, ctx, indent, lines);
@@ -1714,7 +1798,8 @@ function emitStmt(
     }
 
     case "match": {
-      emitMatchStmt(stmt, ctx, indent, lines);
+      const subject = hoistTryExpr(stmt.subject, ctx, indent, lines);
+      emitMatchStmt(subject === stmt.subject ? stmt : { ...stmt, subject }, ctx, indent, lines);
       break;
     }
 
@@ -1999,7 +2084,8 @@ function emitMatchStmt(
       } else if (arm.literal) {
         const lit = arm.literal;
         let litStr = "";
-        if (lit.kind === "int" || lit.kind === "bool") litStr = `${lit.value}`;
+        if (lit.kind === "int") litStr = lit.raw ?? `${lit.value}`;
+        else if (lit.kind === "bool") litStr = `${lit.value}`;
         else if (lit.kind === "char") litStr = `u8('${lit.raw}')`;
         else if (lit.kind === "string") litStr = JSON.stringify(lit.value);
         const cond = arm.guard
@@ -2062,7 +2148,8 @@ function emitMatchStmt(
       } else if (arm.literal) {
         const lit = arm.literal;
         let litStr = "";
-        if (lit.kind === "int" || lit.kind === "bool") litStr = `${lit.value}`;
+        if (lit.kind === "int") litStr = lit.raw ?? `${lit.value}`;
+        else if (lit.kind === "bool") litStr = `${lit.value}`;
         else if (lit.kind === "char") litStr = `u8('${lit.raw}')`;
         else if (lit.kind === "string") litStr = JSON.stringify(lit.value);
         lines.push(`${indent}case ${litStr}:`);
@@ -2306,7 +2393,8 @@ function ensureJsonTryParser(
 function emitExpr(expr: Expr, ctx: EmitCtx, expected?: TideType): string {
   switch (expr.kind) {
     case "int":
-      return `${expr.value}`;
+      // `raw` is set when the value is too large for a JavaScript number.
+      return expr.raw ?? `${expr.value}`;
     case "float":
       return expr.raw ?? `${expr.value}`;
     case "char":

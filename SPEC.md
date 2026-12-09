@@ -51,7 +51,7 @@ struct  test  true  type  union  var  while
 
 **Contextual words.** These are ordinary identifiers that the parser treats specially in one position: `trait`, `use`, `pool`, `in`, `of`, `task`, `init`, `on`, `on_timer`, `self`, `void`, `Arena`, `List`, `Map`, `Handle`, and `_` (in `_ = expr;` and as a match binding).
 
-**Integer literals.** Decimal (`42`), hexadecimal (`0xFF`), binary (`0b1010`). `_` may separate digits (`1_000_000`). There is no sign in the literal; `-` is a unary operator. The compiler holds literals as 64-bit floating-point numbers, so an integer literal above 2^53 loses precision.
+**Integer literals.** Decimal (`42`), hexadecimal (`0xFF`), binary (`0b1010`). `_` may separate digits (`1_000_000`). There is no sign in the literal; `-` is a unary operator. A literal of any size up to the range of its type reaches the native build exactly. The reference interpreter holds numbers as 64-bit floating point, so under `tide run` an integer above 2^53 is rounded.
 
 **Float literals.** Digits, a `.`, and at least one digit (`3.14`). There is no exponent form. `1.` and `.5` are not floats.
 
@@ -325,7 +325,7 @@ Notes:
 - An array literal may be written empty, but the verifier rejects it.
 - The `&` borrow form parses anywhere an expression can appear. The verifier accepts it only as a call argument (INV-1).
 - `..` is not an operator. It appears only in slice views and range `for` headers.
-- The source text inside `${...}` is parsed as an `Expr` by a separate parser instance. Text after the first complete expression is ignored (section 9.6).
+- The source text inside `${...}` is parsed as one `Expr`. Anything after the expression is an error, and errors are reported at their position in the file.
 
 ---
 
@@ -412,7 +412,7 @@ With `as alias`, the functions, extern functions and constants of the imported f
 
 `pub` marks a declaration as exported. Visibility is opt-in per file: a file with no `pub` on any constant, type or function exports everything. In a file that uses `pub` at least once, the constants, functions and extern functions without `pub` are private, and another file that names them gets a load error. `main` is never private.
 
-The loader enforces `pub` only for functions, extern functions and constants. `pub` on a type is recorded but a private type can still be named from another file. Section 9.6 lists further gaps in alias rewriting.
+The loader enforces `pub` for functions, extern functions, constants, structs, enums, unions and type aliases, in every place a name can appear, including test blocks and isolate handlers. A value of a private type can be held without naming the type, for example as the result of a public function. `pub` is not enforced for isolates and traits.
 
 ### 5.2 Constants
 
@@ -454,7 +454,7 @@ A field has a name, a type and an optional default expression. Field types must 
 2. Otherwise, if the field's type is a primitive, an array, a struct, an enum, or a union with a payload-free variant named `None`, the field is zero: `0`, `false`, `""`, the first enum variant, each array element and struct field zero in turn, or `None`.
 3. Otherwise the literal is rejected (INV-5).
 
-A default expression is type-checked at each struct literal that relies on it, in the scope of that literal. A default that no literal uses is not checked.
+A default expression is type-checked where the struct is declared. It can name constants and functions. It cannot name a local variable of the function that writes the literal.
 
 **Embedding.** `use Base;` embeds the struct `Base`. The fields and methods of `Base` are reachable directly on the outer struct (`svc.env`), and a literal of the outer struct may set them. A field or method declared on the outer struct hides an embedded one of the same name. A struct cannot embed itself.
 
@@ -655,7 +655,7 @@ let label = match status {
 };
 ```
 
-A match expression is lowered correctly when it is the initializer of a variable, the right side of an assignment, a returned value, or part of an expression statement. In the condition of `if`, `while` or `for` it is not lowered (section 9.6).
+A match expression can stand wherever an expression can, including the condition of `if`, `while` or `for`.
 
 ### 6.6 `defer`
 
@@ -667,7 +667,7 @@ A match expression is lowered correctly when it is the initializer of a variable
 
 `a ?? b` yields the payload of `a` when `a` is `Some` or `Ok`, and `b` otherwise. `b` has the payload type. On a `Json` value, `a ?? b` reads `a` as the type of `b` (`string`, an integer type or `bool`) and yields `b` when the value is missing or of another kind.
 
-`?` is lowered correctly in the same positions as a match expression (section 6.5).
+`?` can stand wherever an expression can, including a condition, the init or step of a `for`, and the subject of a `match`. On the right of `&&` or `||` it runs only when the left side lets the right side run.
 
 ### 6.8 Lambdas
 
@@ -819,7 +819,7 @@ A string built at run time is allocated in the *scratch* region of the thread th
 
 **When a loop does not release.** A loop that builds strings still does not release in these cases:
 
-- Its body can write strings into storage the compiler cannot walk cheaply: a `List`, `Map` or slice of strings declared outside the loop, or a message sent to an isolate.
+- Its body can write strings into storage the compiler cannot walk cheaply: a `List`, `Map` or slice of strings declared outside the loop.
 - It is a `for ... of` loop over something other than a plain variable or field path. An iterable expression could itself allocate in scratch.
 - It is inside the body of a `parallel for`.
 
@@ -834,7 +834,6 @@ Such a loop still runs correctly. Its scratch is held until an enclosing loop re
 **Not covered.**
 
 - Recursion that builds strings without a loop. Nothing releases between the calls; the scratch grows until an enclosing loop releases or the thread ends.
-- Strings sent to isolates. A sent string is carried by pointer into the sender's scratch. The sending loop does not release, but nothing checks how long the receiver uses the string or that the sender's scratch still holds it then.
 
 ---
 
@@ -882,9 +881,11 @@ In every handler `self` is a mutable reference to the isolate's fields. Handlers
 | `run_isolates(shards, Root)` | Start the runtime on `shards` threads with one `Root` isolate; does not return until the runtime stops |
 | `stop_isolates()` | Stop the runtime and exit the process |
 
-When `target` is a `Handle<Iso>`, `msg` must have the message type of `Iso`, and `Iso` must have an `on` handler. When `target` is an `i64`, such as `sender`, the message type is not checked against the receiver at compile time. At run time the receiver drops a message that is smaller than its message type and reads any other as its message type.
+When `target` is a `Handle<Iso>`, `msg` must have the message type of `Iso`, and `Iso` must have an `on` handler. When `target` is an `i64`, such as `sender`, the compiler cannot know which isolate it names. It checks that `msg` has the message type of at least one isolate in the program. At run time the receiver drops a message that is smaller than its message type and reads any other as its message type.
 
-A message is copied by value into the receiver's mailbox. The verifier rejects a slice, list, map, arena or reference as a message. A `string` or `Json`, alone or inside a struct or union, is accepted, and the copy holds the same pointer as the original: the receiving isolate reads the sender's bytes. The verifier does not check that those bytes stay valid or that the sender does not release them. Section 7.5 states how loops treat a body that sends and what remains unchecked.
+A message is copied by value into the receiver's mailbox. The verifier rejects a slice, list, map, arena or reference as a message.
+
+A message type cannot hold a `string` or a `Json`, alone or inside a struct, union or array. Neither can the fields of an isolate. A handler builds its strings in scratch memory that the runtime resets when the handler returns, so a string would not outlive the handler that built it, and a copy of it in another isolate's mailbox would point at memory the sender has given back. Messages and isolate state carry numbers, enums, handles, and structs and unions made of them. A handler can still build and print strings while it runs.
 
 The runtime uses at most 8 shards. Each isolate type has room for 64 instances and each mailbox holds 64 messages.
 
@@ -913,11 +914,9 @@ parallel for (let i, x of data) {
 
 In the body:
 
-- An assignment to a variable declared outside the loop is rejected, unless the target is the element `seq[i]` (or a field of it), where `seq` is the iterable and `i` is the loop's own index variable.
-- `return` and `break` are rejected.
-- Outer variables that the body reads are copied into each thread. A slice, list or map copied this way still shares its storage with the original.
-
-Section 9.3 says what this check does not cover.
+- A variable declared outside the loop cannot be changed: not assigned, not borrowed with `&mut`, not the receiver of a `&mut self` method, and not grown or shrunk with `push`, `pop`, `clear`, `set` or `del`. The exception is the element `seq[i]` (or a field of it), where `seq` is the iterable and `i` is the loop's own index variable.
+- `return` is rejected, and so is a `break` that would leave the `parallel for`. An ordinary loop inside the body can `break`.
+- Outer variables that the body reads are copied into each thread. A slice, list or map copied this way still shares its storage with the original, which is why the body may only read it.
 
 ---
 
@@ -936,16 +935,13 @@ Enforced:
 - A borrow, `&x` or `&mut x`, is accepted only as an argument of a function call or a method call. In any other position it is an error.
 - A reference parameter cannot be copied. It cannot initialize a variable, be assigned to something, be returned, be stored in a struct or union, be passed where a value is expected, be cast, or be an operand of a unary or binary operator.
 - What a reference parameter can do: have a field read, be indexed, have `.len` read, be the receiver of a method call, be the subject of `match` or `for ... of`, be passed on to another reference parameter, and, when it is `&mut`, be assigned to.
-- The message argument of `send` cannot be a reference, slice, list, map or arena.
+- The message argument of `send` cannot be a reference, slice, list, map or arena. The message type of an `on` handler cannot be one either.
+- A message type and the fields of an isolate cannot hold a `string` or a `Json`, directly or inside a struct, union or array (section 8.1).
 
 Because nothing can hold a reference, a borrow lasts exactly as long as the call it is passed to.
 
 A consequence: a `&i32` or `&mut i32` parameter cannot be read in an expression such as `x + 1`. A reference to a primitive can only be assigned to or passed on.
 
-Not enforced:
-
-- The `on` handler of an isolate may declare a `List` or `Map` parameter type. The parser rejects only slices and arenas there, and the verifier does not check further.
-- Strings and `Json` values in messages (section 8.1).
 
 ### 9.2 INV-2: bindings are immutable unless declared mutable
 
@@ -956,41 +952,35 @@ Enforced:
 - The root variable of an assignment target must be mutable. Assigning to a constant is an error.
 - The root variable of a `&mut` borrow must be mutable. A constant cannot be borrowed at all.
 - A `&T` parameter cannot be passed on as `&mut T`.
-- `push`, `pop`, `clear`, `set`, `del` and `&mut self` methods need a mutable receiver.
+- `push`, `pop`, `clear`, `set`, `del` and `&mut self` methods need a mutable receiver. The receiver is followed to its root variable, so `o.inner.bump()` is rejected when `o` is a `let`.
 - `.len` cannot be assigned.
-
-Not enforced:
-
-- The receiver check looks only at receivers that are a plain variable. `o.inner.bump()` is accepted when `o` is a `let` and `bump` takes `&mut self`.
-- Immutability of a slice is shallow. A slice received by value, or bound with `let`, can be copied into a `var`, and elements can be written through the copy. The same storage is then changed under the immutable binding.
+- The storage of an immutable binding cannot be bound to a mutable one. A slice, list or map that is a `let`, a by-value parameter, or a view of an immutable array cannot initialize a `var` or be assigned to one. Without this rule elements could be written through the copy.
 
 ### 9.3 INV-3: one writer at a time
 
-Enforced, within the arguments of one function call:
+Enforced, within one call of a function or a method:
 
-- Borrows are tracked by root variable. `&mut x`, `&mut x.f` and `&mut x[i]` all borrow `x`.
+- Borrows are tracked by root variable. `&mut x`, `&mut x.f` and `&mut x[i]` all borrow `x`. A slice variable made by `var s = x[lo..hi]` borrows `x` as well as `s`.
 - A variable borrowed with `&mut` cannot be borrowed again in the same call, with `&` or `&mut`. Any number of `&` borrows may coexist.
+- The receiver of a method call is a borrow of its root variable: `&mut` when the method takes `&mut self`, `&` when it takes `&self`. `a.set(&mut a)` is rejected.
+- A slice, list or map passed by value still points at its variable's storage, so it counts as a `&` borrow of that variable. `f(&mut xs, xs)` and `f(&mut xs, xs[0..2])` are rejected.
 - An arena or pool can be passed as `&mut Arena` once per call.
 - Passing a reference parameter on counts as a borrow of that parameter.
 
 Enforced, across the tasks of a `parallel { }` block:
 
-- A variable borrowed with `&mut` in one task cannot be named in the arguments of another task, as a borrow or as a value.
+- A variable borrowed with `&mut` in one task cannot be named anywhere in the arguments of another task, as a borrow or as a value. Every expression in the arguments is examined, whatever its form.
 
 Enforced, in the body of a `parallel for`:
 
-- The rules of section 8.3 for assignments, `return` and `break`.
+- A variable declared outside the body cannot be assigned, borrowed with `&mut`, be the receiver of a `&mut self` method, or have `push`, `pop`, `clear`, `set` or `del` called on it. The one exception is the element of this pass, `seq[i]`, where `seq` is the sequence and `i` the index variable of the loop.
+- `return` is rejected. `break` is rejected when it would leave the `parallel for` itself; in an ordinary loop inside the body it is allowed.
+- The sequence is a slice or a fixed array held in a variable. A `List` or a `Map` is rejected.
 
 Not enforced:
 
-- Method calls are not checked for aliasing. `a.set(&mut a)` is accepted, and the method receives two mutable references to `a`.
-- A slice, list or map passed by value is not counted as a borrow. `f(&mut xs, xs)` is accepted.
-- In a `parallel { }` block only the argument expressions are examined, and the check does not look inside `??`, `?`, match expressions, tagged templates or allocation expressions.
-- In a `parallel for` body only assignment statements are checked. A call that passes `&mut outer`, and `push`, `set` and similar calls on an outer list or map, are accepted. A write through `&mut outer` lands in the thread's own copy and is lost. A `push` on a copied list writes into storage shared with the other threads.
-- A `parallel for` over a `Map` is accepted with none of these checks (section 9.6).
-- `break` is rejected in any loop nested inside a `parallel for`, including an ordinary inner loop where it would be harmless.
-
-Data-race freedom therefore holds for programs that keep to assignments in `parallel for` bodies and to plain functions in `parallel` tasks. It is not established for the cases above.
+- The check follows a slice variable to the arrays, slices and lists it was made from, so two views of one array count as one variable. It does not compare ranges: `arr[0..2]` and `arr[2..4]` do not overlap, and passing one with `&mut` beside the other is still rejected.
+- A task of a `parallel { }` block is checked through its arguments. What the called function does with a constant or with another function is not examined, and needs no check: neither can be written.
 
 ### 9.4 INV-4: no value outlives the memory it points into
 
@@ -1000,19 +990,23 @@ Every slice, list and map value has a provenance depth:
 
 - `alloc`, `.list` and `.map` give the depth of the arena or pool.
 - A view `s[lo..hi]` of a slice or list has the provenance of `s`.
-- A view of a fixed-array variable has the depth at which the array is declared.
+- A slice, list or map parameter has depth 1, by value or by reference. Its storage belongs to the caller and may end before another parameter's does.
+- A view of a fixed-array variable has the depth at which the array is declared. A view of an array parameter has depth 1.
 - A view of a fixed array reached any other way, such as through a field, has the depth of the current scope.
 - A copy keeps the provenance of its source.
 
 Enforced:
 
 - An assignment to a slice, list or map variable is rejected when the value's provenance is deeper than the variable's declaration. The variable's provenance is raised to that of each value assigned to it.
-- With INV-1, this is the whole rule: these values cannot be returned or stored, so a variable is the only place one can be kept.
+- With INV-1, a variable is the only place one of these values can be kept: they cannot be returned or stored.
+- Nothing of depth 1 or more can be assigned to a `&mut T[]`, `&mut List<T>` or `&mut Map<K, V>` parameter, which is at depth 0. A function can change the elements such a parameter points at, and can grow a list or map through it, but cannot make it point at other storage.
+- A list cannot grow while something else points into it:
+  - Inside `for ... of` over a list or a map, the variable walked cannot have `push`, `pop`, `clear`, `set` or `del` called on it and cannot be borrowed with `&mut`.
+  - A view `xs[lo..hi]` of a list cannot be stored in a variable. It can be used where it is written: indexed, walked, or passed to a function. Passed alongside `&mut xs` it is rejected by INV-3.
+  - A list or map variable cannot be copied into another variable. Two copies would grow the same storage, each without the other's knowledge. Pass it with `&` or `&mut`.
 
 Not enforced:
 
-- **References hide depth.** All parameters are at depth 0, so inside a function `out = a[0..2]` is accepted when `a` is `&mut [4]i32` and `out` is `&mut i32[]`. A caller can pass an array declared in an inner block and a slice variable declared in an outer block. After the inner block ends, the outer slice points at dead stack memory. The verifier accepts this program.
-- **Views do not follow list growth.** A view of a list, and a `for ... of` loop over a list, are not invalidated by `push`. In a `pool`, growth frees the old storage and the view dangles. In an `arena`, the old storage stays allocated and the view reads stale elements.
 - **Bounds and capacity are run-time matters.** Index and slice bounds are checked when the program runs. The size of an `arena` is not checked against what is allocated from it.
 - **Strings are outside this invariant.** A `string` has no provenance. Section 7.5 describes where strings live.
 
@@ -1022,59 +1016,53 @@ Enforced:
 
 - Every `let` and `var` has an initializer of its declared type. A type cannot be inferred from a `void` expression.
 - A struct literal gives every field a value, a default or a zero value (section 5.4). Unknown and repeated fields are errors.
-- A `match` statement on a union or enum covers every variant with an unguarded arm or has `default`. A repeated unguarded arm is an error. A match on a primitive has `default`, or is a `bool` match with both values.
-- A match expression has at least one arm, is exhaustive in the same sense, and all its arms have one type.
+- A `match` statement on a union or enum covers every variant with an unguarded arm or has `default`. A guarded arm never counts toward coverage. A repeated unguarded arm is an error. A match on a primitive has `default`, or is a `bool` match with both values. A literal pattern has the subject's type, and a guard is a `bool`.
+- A match expression has at least one arm, follows the same rules, and all its arms have one type.
 - `break` and `continue` appear only inside a loop.
 - `return`, `break` and `continue` do not appear inside `defer`.
 - A non-`void` function returns on every path. A path returns when it ends in `return`, in an `if`/`else` whose branches both return, in a `match` whose arms all return, or in an `arena` or `pool` block whose body returns. A loop never counts as returning.
 - `?` appears only in a function whose return type can carry the failure.
 - Names are unique: types, constants, functions, parameters within a function, fields within a struct, variants within an enum or union, and variables within a scope.
-- Type aliases do not form a cycle. Structs and unions do not contain themselves by value. Files do not import each other in a cycle.
+- Type aliases do not form a cycle. Structs and unions do not contain themselves by value, through a field or through a `use` embedding. Files do not import each other in a cycle.
+- The arguments of every built-in method have the types the method takes.
+- A struct field default is checked once, where the struct is declared. It can name constants and functions, not local variables.
 
 Not enforced:
 
-- A guarded arm on an **enum** counts toward exhaustiveness in a `match` statement, and its guard is not type-checked. `match c { case A if cond { ... } case B { ... } }` is accepted; when `c` is `A` and `cond` is `false`, no arm runs, and a function that relied on the match to return stops at run time.
-- In a match expression, literal patterns are not checked against the subject type and repeated arms are not reported. `odin check` catches a mismatched literal.
-- The argument types of the string methods `index_of`, `slice` and `parse_i64` are not checked. `odin check` catches them.
-- A cycle of `use` embeddings between structs is not detected and overflows the compiler's stack.
 - There is no check for unreachable code or unused variables.
 
 ### 9.6 Known gaps and defects
 
 The items below are behaviours of the current compiler that differ from what the rest of this document would lead a reader to expect. Each is a defect to fix, not a language rule.
 
-Checking:
-
-- A verification error inside the body of a `for ... of` loop over a `Map` crashes the compiler with an internal error instead of a diagnostic. `break` and `continue` in such a loop are reported as outside a loop.
-- `parallel for` over a `Map` skips the checks of section 8.3.
-- The INV-1 to INV-5 gaps listed under "Not enforced" above.
-- `impl Trait for Type` is checked by method name only.
-- Trait bounds on struct and union type parameters are parsed and dropped.
-- A `match` statement guard inside a generic function is not rewritten for the instantiation.
-- A struct field default is checked only where a literal uses it, in that literal's scope.
-
 Parsing:
 
-- In `${...}`, tokens after the first complete expression are ignored: `"${a b}"` is read as `"${a}"`.
-- A lambda written inside `${...}` or a tagged template is lost and its use is reported as an undefined variable.
-- Error positions inside `${...}` are relative to the interpolation, not the file.
-- `a < b > (c)` parses as a generic call.
-- Integer literals above 2^53 lose precision.
+- `name<A, B>(...)` is read as a generic call when every argument is plainly a type: a name this file declares as a type, or a capitalised name this file does not declare as a constant. A comparison chain `a < LIMIT > (c)` where `LIMIT` is a constant imported from another file is therefore still read as a generic call.
+
+Generics:
+
+- Trait bounds on the parameters of a generic type alias are parsed and dropped. Bounds on functions, structs and unions are checked.
+- `impl Trait for Type` is compared with the trait as written. A method that spells a parameter type through a type alias where the trait spells the underlying type is reported as a mismatch.
 
 Modules:
 
-- A method of a type in a module imported with `as alias` cannot be called: the method is renamed with the alias prefix and the call no longer finds it.
-- `alias.name` is not rewritten in `_ = expr;` statements, in `match` guards, in struct field defaults, or in isolate handlers.
-- A `task` cannot call a function through a module alias, and a `task` inside an aliased module does not find a function of its own module.
-- `pub` is not enforced for types, and private names are not checked in test blocks or isolate handlers.
+- Inside a module imported with `as alias`, a named function passed as a value (`apply(twice, 5)`) is not found. Calling it directly works.
+- `@embed` is not resolved inside a `match` guard or an isolate handler.
+- A `task` call through an alias needs the loader, so it works in a program built from files and not in source passed directly to the compiler API.
+
+The reference interpreter:
+
+- Integers above 2^53 are rounded (section 2).
+- Of the `std/io` externs it implements the string helpers only. A test that calls the others runs natively.
+- `json_try_parse` returns `Ok` with a default where a field has the wrong JSON type. A native build returns `Err`.
+- `a ?? b` evaluates `b` only when needed. A native build always evaluates it. The two differ only when `b` has a side effect.
 
 Lowering:
 
-- `?` and match expressions in the condition of `if`, `while` or `for` are emitted without their control flow. The generated Odin fails `odin check`.
-- `^=` as the step of a C-style `for` is emitted unchanged, which is not valid Odin.
-- The reference interpreter evaluates `??` on `Option` and `Result` to the fallback even when the left side is `Some` or `Ok`. Native builds are correct.
+- A JSON `null` for an `Option` field decodes to `Some` of the zero value, not `None`.
+- A hoisted `?` or match expression is evaluated before the rest of the expression it is part of, so in `g() + f()?` the call to `f` runs first.
 
-`odin check` on the generated code is a second line of checking. It catches several of the type gaps above. It does not catch the aliasing, lifetime or data-race gaps.
+`odin check` on the generated code is a second line of checking for type errors. It knows nothing of the aliasing, lifetime and data-race rules of this section.
 
 ---
 

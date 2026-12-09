@@ -2369,8 +2369,7 @@ line2\`;
           xs.push(30);
           xs.push(99);
           let popped = xs.pop();
-          let sub = xs[0..2];
-          let sub_sum = sum_slice(sub);
+          let sub_sum = sum_slice(xs[0..2]);
 
           var m = p.map(string, i32, 4);
           m.set("a", 5);
@@ -2736,8 +2735,8 @@ describe("Strings and scratch", () => {
     expect(odin).toContain("_tide_str.keep(&_tide_m1, &out)");
   });
 
-  test("a loop that may send to an isolate does not release", () => {
-    const { odin } = compileTide(`
+  test("a string cannot be sent to an isolate", () => {
+    expectInvariant(`
       union Msg { Say: string; Done; }
       isolate W {
         on (msg: Msg) {
@@ -2762,8 +2761,7 @@ describe("Strings and scratch", () => {
         on (msg: Msg) { }
       }
       fn main(): void { run_isolates(1, C); }
-    `);
-    expect(odin).not.toContain("_tide_str.");
+    `, "INV-1");
   });
 });
 

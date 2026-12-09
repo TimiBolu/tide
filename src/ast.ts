@@ -104,6 +104,13 @@ export interface FieldDecl {
   span?: Span;
 }
 
+// A field of an isolate's state. It has a name and a type, and no default.
+export interface StructField {
+  name: string;
+  type: TideType;
+  span?: Span;
+}
+
 export interface StructDecl {
   name: string;
   typeParams?: string[];
@@ -160,6 +167,10 @@ export interface FuncDecl {
   returnType: ReturnType;
   body: Stmt[];
   exported?: boolean;
+  // Set on a method of an `impl` block: the type the method belongs to.
+  // The loader keeps such a function under its type's name in a module
+  // imported with an alias, because method calls look it up by type.
+  implFor?: string;
   span?: Span;
 }
 
@@ -180,6 +191,9 @@ export interface TraitDecl {
 export interface TraitImplDecl {
   traitName: string;
   targetType: string;
+  // The type parameters of the target, as in `impl<T> Show for Box<T>`.
+  // `Self` in the trait stands for the target with these arguments.
+  targetTypeArgs?: string[];
   span?: Span;
 }
 
@@ -240,7 +254,7 @@ export type LValue =
   | { kind: "index"; target: LValue; index: Expr; span?: Span };
 
 export type MatchLiteral =
-  | { kind: "int"; value: number }
+  | { kind: "int"; value: number; raw?: string }
   | { kind: "char"; value: number; raw: string }
   | { kind: "string"; value: string }
   | { kind: "bool"; value: boolean };
@@ -376,7 +390,9 @@ export type BinaryOp =
 export type UnaryOp = "-" | "!" | "~";
 
 export type Expr =
-  | { kind: "int"; value: number; span?: Span }
+  // `raw` is the literal in decimal, with its sign in a match pattern. It is
+  // set only when `value`, a 64-bit float, cannot hold the literal exactly.
+  | { kind: "int"; value: number; raw?: string; span?: Span }
   | { kind: "float"; value: number; raw?: string; span?: Span }
   | { kind: "char"; value: number; raw: string; span?: Span }
   | { kind: "string"; value: string; span?: Span }

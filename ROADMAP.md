@@ -78,16 +78,9 @@ Version 0.1. This file lists what exists in the repository and what does not. Ea
 - [ ] **CI that runs the Odin-backed tests.** The CI job installs only Bun. Without Odin, the `odin check` oracle and the native-binary differential tests in `tests/compiler.test.ts` return early and count as passing, and `tide test examples` runs on the interpreter instead of native code
 - [ ] **Bring the interpreter level with the compiler, or narrow what it claims.** The interpreter lags the compiler: three of the five `packages/nats` tests fail under it and pass natively, and it evaluates `??` on `Option` and `Result` to the fallback. `tide run` and the default mode of `tide test` use it
 - [ ] **`odin check` on the generated fuzz programs.** The 200 generated valid programs are verified and emitted but are not passed to `odin check`
-- [ ] **Close the checking gaps listed in `SPEC.md` section 9.** The ones that affect safety claims:
-  - references passed to a function can carry a stack view out of its block (INV-4)
-  - slice views and loops over a `List` are not invalidated by `push` (INV-4)
-  - `parallel for` checks assignments only; calls with `&mut`, list and map methods, and `Map` iterables are unchecked (INV-3)
-  - method calls are not checked for aliasing (INV-3)
-  - a guarded enum arm counts as exhaustive (INV-5)
-  - strings in isolate messages are carried by pointer into the sender's scratch, and the receiver's use of them is not checked
-  - recursion that builds strings without a loop never releases scratch
-  - `impl Trait for Type` is checked by method name only
-- [ ] **Fix the defects listed in `SPEC.md` section 9.6**: the compiler crash on an error inside a `for ... of` over a `Map`, methods and `task` calls across `import ... as`, `?` and match expressions in conditions, lambdas inside interpolation, `??` on `Option` in the interpreter
+- [ ] **Strings in isolate messages and isolate state.** The verifier now refuses both, because a handler's strings live in scratch that is reset when the handler returns. Allowing them needs the runtime to copy a string into the mailbox and into storage the isolate owns
+- [ ] **Recursion that builds strings without a loop** never releases scratch
+- [ ] **Fix the defects listed in `SPEC.md` section 9.6**: a comparison chain with an imported constant, bounds on generic type aliases, a function passed as a value inside an aliased module, `@embed` in guards and isolate handlers, JSON `null` for an `Option` field, and the places where the interpreter and a native build differ
 
 ### Housekeeping
 
