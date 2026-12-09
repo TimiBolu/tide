@@ -160,7 +160,7 @@ const TAB_DATA: Record<
       "Isolates own private state and communicate only via typed Handle<T> mailboxes carrying pure values (INV-1), backed by Tina's Grand Arena, generational handles, and Timer Wheel. No async/await function coloring, and INV-3 verifies data-race freedom statically.",
     diagram: ASCII_ISOLATES,
     code: `isolate Worker {
-    processed: i64 = 0;
+    processed: i64;
     on (msg: Job) {
         self.processed += 1;
         if (self.processed % 1000 == 0) {

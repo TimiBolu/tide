@@ -73,7 +73,6 @@ tide audit                                              # Verify SHA-256 lockfil
     rows.push(10);
     rows.push(20);
     let last = rows.pop();       // 20
-    let view = rows[0..rows.len]; // i32[] slice view
 
     idx.set("a", 1);
     for (let k, v of idx) {
@@ -138,7 +137,7 @@ fn classify(code: i32): string {
 }
 
 isolate Counter {
-    total: i32 = 0;
+    total: i32;
 
     on (msg: CounterMsg) {
         match (msg) {
